@@ -257,26 +257,31 @@ impl BucketCandidate {
 }
 
 /// Reason a candidate bucket could not be reserved at the evaluated timestamp.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "skip_reason", rename_all = "snake_case")]
 pub enum SkipReason {
     Cooldown {
         kind: CooldownKind,
         until: DateTime<Utc>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<CooldownReason>,
     },
     HourlyCapExceeded {
         count: usize,
         cap: NonZeroU32,
+        #[serde(skip_serializing_if = "Option::is_none")]
         ready_at: Option<DateTime<Utc>>,
     },
     Rolling7dCapExceeded {
         count: usize,
         cap: NonZeroU32,
+        #[serde(skip_serializing_if = "Option::is_none")]
         ready_at: Option<DateTime<Utc>>,
     },
     MonthlyCapExceeded {
         used: u32,
         cap: NonZeroU32,
+        #[serde(skip_serializing_if = "Option::is_none")]
         ready_at: Option<DateTime<Utc>>,
     },
 }
@@ -782,6 +787,12 @@ impl FileLocalStore {
     #[must_use]
     pub fn lock_path(&self) -> &Path {
         &self.lock_path
+    }
+
+    /// Returns the current UTC timestamp from this store's injected [`Clock`].
+    #[must_use]
+    pub fn now(&self) -> DateTime<Utc> {
+        self.clock.now()
     }
 
     /// Loads [`LocalState`] without modifying the filesystem (read-only).
