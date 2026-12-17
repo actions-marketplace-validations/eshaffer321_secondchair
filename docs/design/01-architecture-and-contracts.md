@@ -2,144 +2,102 @@
 
 ## 1. Crate & Module Layout
 
-Single package (`secondchair`), binary + unstable library crate (`src/lib.rs` + `src/main.rs`), **Rust Edition 2024**. `src/lib.rs` is marked `#[doc(hidden)]` / **unstable until `1.0`** (so types like `reqwest::Client` in `AdapterRuntime` do not leak into a semver promise while still allowing integration tests and `FakeAdapter` injection).
+Single package (`secondchair`), **Rust Edition 2024**, `rust-version = "1.89"`. `src/lib.rs` exists for internal modularity and integration testing—it is **not** a stable third-party adapter API until `1.0`.
+
+Local execution (`LocalAdapter`) and remote PR orchestration (`PrAdapter`) are **separate internal traits** so M1A compiles with zero `reqwest`, zero GitHub types, and zero PR state, and neither interface carries impossible outcomes.
 
 ```text
 secondchair/
 ├── Cargo.toml                  # rust-version = "1.89", edition = "2024"
 ├── clippy.toml                 # disallowed-types: HashMap/HashSet in state & compiler
-├── action.yml                  # Reusable composite GitHub Action (release binary + checksum + source fallback)
-├── checksums/SHA256SUMS        # Pinned SHA-256 digests (alongside immutable release + provenance attestation)
+├── action.yml                  # Composite GitHub Action (Linux musl binary + attestation + source fallback)
 ├── docs/design/                # This design suite (00..06)
 ├── src/
-│   ├── lib.rs                  # Internal/unstable public exports for bin & integration tests
+│   ├── lib.rs                  # Internal module exports for bin & integration tests
 │   ├── main.rs                 # Thin entrypoint: tracing stderr init, clap parse, exit-code mapping
-│   ├── types.rs                # Validated newtypes (RepoSlug, CommitSha, PrNumber, ProviderName, ResetDay) & enums
+│   ├── types.rs                # Validated newtypes (BucketId, ProviderName, ResetDay, RepoSlug, CommitSha, PrNumber) & enums
+│   ├── quota.rs                # Shared rolling 1h/7d & UTC reset_day math (checked arithmetic)
 │   ├── error.rs                # Domain error taxonomy (thiserror) + ExitCode mapping
 │   ├── clock.rs                # Clock trait, SystemClock
-│   ├── env.rs                  # EnvLookup trait, OsEnv (avoids global env mutation in tests)
+│   ├── env.rs                  # EnvLookup trait, OsEnv
 │   ├── config/
-│   │   ├── mod.rs              # Config structs (tagged #[serde(tag = "kind")] ProviderConfig), TOML load()
-│   │   ├── validate.rs         # Cross-field validation
-│   │   └── detect.rs           # Read-only detector for active native auto-review in existing vendor configs (v0.1)
-│   ├── state/
-│   │   ├── mod.rs              # StateStore trait, State structs, ProviderHealth evaluation
-│   │   ├── quota.rs            # Rolling 1h/7d windows & UTC reset_day billing-cycle math
-│   │   ├── compact.rs          # Deterministic 4-step compaction
-│   │   ├── file.rs             # FileStateStore (XDG default, mandatory File::lock reservation, atomic rename, 0600)
-│   │   └── github_var.rs       # GithubActionsVarStore (REST GET/POST/PATCH, never ${{ vars.* }})
-│   ├── github/
-│   │   ├── mod.rs              # GitHubClient trait, normalized DTOs, marker format/parse
-│   │   ├── client.rs           # ReqwestGitHubClient (pagination, rel="last" tail walk, 429/5xx backoff)
+│   │   ├── mod.rs              # UserConfig (~/.config/secondchair/config.toml) + RepoConfig (.secondchair.toml)
+│   │   ├── validate.rs         # Cross-field validation (NonZeroU32 caps, bounded durations, HTTPS URLs)
+│   │   └── detect.rs           # (M1B) Read-only detector for active native auto-review in existing vendor configs
+│   ├── local/                  # (M1A) Pure local CLI execution — zero GitHub/reqwest
+│   │   ├── mod.rs              # LocalAdapter trait, LocalRuntime, LocalOutcome, run_local()
+│   │   ├── state.rs            # LocalState, LocalReservation, FileLocalStore (spawn_blocking File::lock + atomic rename)
+│   │   ├── subprocess.rs       # env_clear() allowlist, process-group killpg, 10 MiB cap, stdin_mode
+│   │   ├── coderabbit_cli.rs   # Structured `coderabbit review --agent` NDJSON adapter (15m default timeout)
+│   │   └── command.rs          # Generic user-profile command adapter
+│   ├── github/                 # (M1B) Dual-token GitHub REST client
+│   │   ├── mod.rs              # GitHubReadClient, GitHubWriteClient, typed DTOs, marker format/parse
+│   │   ├── client.rs           # Reqwest client (per-endpoint pagination, rel="last", since - 1s, filter=all)
 │   │   └── retry.rs            # Retry-After & X-RateLimit-Reset header parsing
-│   ├── engine/
-│   │   ├── mod.rs              # Engine struct, constructor, report enums, shared routing helpers
-│   │   ├── local.rs            # Local synchronous run_local() with lock→reserve→unlock→run→settle (M1A)
-│   │   ├── ops.rs              # status() & reset() (M1A)
-│   │   ├── dispatch.rs         # PR dispatch flow (live head_sha, skip rules, marker idempotency, cascade) (M1B)
-│   │   └── reconcile.rs        # Single-PR & --all-pending reconcile, live PR check, timeout & late-success (M1B)
-│   ├── adapters/
-│   │   ├── mod.rs              # ReviewAdapter trait, registry builder, AdapterRuntime
-│   │   ├── duration.rs         # Dedicated human-duration parser (not chrono, 24h clamp)
-│   │   ├── subprocess.rs       # Explicit argv, shell denylist, env_clear() allowlist, timeout (M1A)
-│   │   ├── coderabbit_cli.rs   # M1A (local CLI, independent bucket)
-│   │   ├── command.rs          # M1A (restricted local-only fallback)
-│   │   ├── probe_helpers.rs    # floor_whole_second, author/app.slug checks, anchored templates (M1B)
-│   │   ├── coderabbit.rs       # M1B (Web/GitHub App)
-│   │   ├── greptile.rs         # M1B (REST v1 + comment fallback)
-│   │   ├── cubic.rs            # M2 (v0.1.1)
-│   │   └── sourcery.rs         # M2 (v0.1.1)
-│   ├── compiler/               # M3 (v0.2.0, compiled unconditionally — no Cargo feature flag)
+│   ├── pr/                     # (M1B) Remote PR failover engine
+│   │   ├── mod.rs              # PrAdapter trait, PrRuntime, EvidenceRequirements, PrEvidence, report enums
+│   │   ├── state.rs            # PrState, PrProviderState, PendingReceipt, AttemptLedgerEntry
+│   │   ├── compact.rs          # 4-step deterministic compaction (never deletes pending_dispatches)
+│   │   ├── github_var.rs       # GithubActionsVarStore (REST-only, exclusive CI writer)
+│   │   ├── transitions.rs      # Pure state-machine transition functions (unit & property-tested)
+│   │   ├── dispatch.rs         # Durable Submitting -> trigger -> Pending/Unconfirmed/cascade
+│   │   ├── reconcile.rs        # Live PR check, declared-evidence fetch, disposition settlement
+│   │   ├── probe_helpers.rs    # Whole-second floor, anchored templates, same-endpoint ID tie-break
+│   │   ├── duration.rs         # Linear ASCII human-duration parser (24h clamp, no chrono)
+│   │   ├── coderabbit.rs       # (M1B) Comment-only trigger (@coderabbitai review)
+│   │   ├── greptile.rs         # (M1B) REST API v1 trigger + polling + billableCredits settlement
+│   │   ├── cubic.rs            # (M2 / v0.1.1) Comment-only trigger
+│   │   └── sourcery.rs         # (M2 / v0.1.1) Comment-only trigger + commit status
+│   ├── compiler/               # (M3 / v0.2.0) Unconditional — no Cargo feature flag
 │   │   ├── mod.rs              # VendorConfigKind, vendor_config_kind(), plan_sync(), apply_sync()
-│   │   ├── lockfile.rs         # .secondchair/sync.lock SHA-256 manifest read/write/verify
+│   │   ├── lockfile.rs         # .secondchair/sync.lock SHA-256 manifest (staged writes, manifest-last, --prune)
 │   │   ├── merge.rs            # Canonical [overrides.<vendor>] recursive deep-merge & rule ID slugifier
 │   │   └── emitters.rs         # Per-VendorConfigKind deterministic renderers
 │   └── cli/
-│       ├── mod.rs              # clap definitions, subcommand dispatch
+│       ├── mod.rs              # clap definitions & command/backend compatibility checks
 │       ├── output.rs           # Uniform --json envelope & human table formatters
-│       └── init.rs             # Starter .secondchair.toml & .github/workflows/secondchair.yml templates
+│       └── init.rs             # (M1B) Starter .secondchair.toml & rendered .github/workflows/secondchair.yml
 └── tests/
     ├── fixtures/               # Sanitized vendor JSON payloads (captured in Milestone 0)
     ├── golden/                 # Expected compiled vendor configs (Milestone 3)
-    └── *.rs                    # Integration, wiremock, and stub-CLI tests
+    └── *.rs                    # Integration, wiremock, stub-CLI, and property-based tests
 ```
 
 ## 2. Toolchain & Dependency Plan
 
-* **MSRV:** `rust-version = "1.89"` (required for stable `std::fs::File::lock` / `try_lock` in M1A and `serde-saphyr` `3.1` in M3).
-* **Edition:** `edition = "2024"`.
-* **Static `musl` constraint:** Zero OpenSSL or `libyaml` C-FFI dependencies. Supported prebuilt targets: Linux (`x86_64`, `aarch64` `musl`) and macOS (`x86_64`, `aarch64`).
-* Exact patch versions live in `Cargo.lock` (checked by the MSRV CI job); table lists major.minor floors only.
+* **MSRV:** `rust-version = "1.89"` (stable `std::fs::File::lock` in M1A; `serde-saphyr` `3.1` in M3).
+* **Edition:** `edition = "2024"`, `#![forbid(unsafe_code)]` (using safe `std::os::unix::process::CommandExt::process_group` and `rustix::process::kill_process_group` on Unix).
+* Exact patch versions live in `Cargo.lock`.
 
 | Crate | Floor | MSRV | Features / Constraints | Introduced | Purpose |
 | :--- | :--- | :--- | :--- | :---: | :--- |
-| `serde` | `1` | `1.31` | `["derive"]` | M1A | Serialization of config, state, DTOs, JSON output |
-| `serde_json` | `1` | `1.56` | default (`BTreeMap` backing; do **not** enable `preserve_order`) | M1A | State JSON, REST APIs, `--json` envelope, merge |
-| `toml` | `1.2` | `1.85` | `["parse", "display", "serde"]` | M1A | `.secondchair.toml` parsing (TOML-only input in v1) |
-| `tokio` | `1.54` | `1.85` | `["rt-multi-thread", "macros", "process", "time", "io-util", "fs", "sync"]` | M1A | Async runtime, subprocesses, timeouts |
-| `clap` | `4.6` | `1.85` | `["derive", "env", "wrap_help"]` | M1A | CLI parsing (exit code `2` on usage error) |
-| `chrono` | `0.4` | `1.62` | `default-features = false, features = ["clock", "serde", "std"]` | M1A | UTC timestamps, RFC 3339 parsing/formatting |
-| `thiserror` | `2` | `1.68` | default | M1A | Typed library error enums |
-| `async-trait` | `0.1` | `1.56` | default | M1A | Dyn-compatible `ReviewAdapter`, `StateStore`, `GitHubClient` |
-| `tracing` | `0.1` | `1.65` | default | M1A | Structured diagnostic logs |
-| `tracing-subscriber` | `0.3` | `1.65` | `["env-filter", "fmt"]` | M1A | Always writes to `stderr` so `stdout` stays clean |
-| `tempfile` | `3` | `1.63` | default | M1A | Atomic temp-file creation in `FileStateStore` |
-| `reqwest` | `0.13` | `1.85` | `default-features = false, features = ["rustls", "json", "query", "http2", "charset", "system-proxy"]` | M1B | HTTPS client (`rustls` + non-FIPS `aws-lc-rs`, `query` is opt-in in `0.13`) |
-| `serde-saphyr` | `3.1` | `1.89` | `default-features = false, features = ["serialize"]` *(emit-only; excludes `deserialize` and `include`)* | M3 | Pure-Rust YAML emission (`#![forbid(unsafe_code)]`) |
+| `serde` | `1` | `1.31` | `["derive"]` | M1A | Serialization |
+| `serde_json` | `1` | `1.56` | default (`BTreeMap` backing; **no** `preserve_order`) | M1A | State JSON, NDJSON, REST, `--json` |
+| `toml` | `1.2` | `1.85` | `["parse", "display", "serde"]` | M1A | TOML-only config parsing |
+| `tokio` | `1.54` | `1.85` | `["rt-multi-thread", "macros", "process", "time", "io-util", "fs", "sync"]` | M1A | Async runtime, subprocesses, `spawn_blocking` |
+| `clap` | `4.6` | `1.85` | `["derive", "env", "wrap_help"]` | M1A | CLI parsing (exit `2` on usage error) |
+| `chrono` | `0.4` | `1.62` | `default-features = false, features = ["clock", "serde", "std"]` | M1A | UTC timestamps, RFC 3339 |
+| `thiserror` | `2` | `1.68` | default | M1A | Typed error enums |
+| `async-trait` | `0.1` | `1.56` | default | M1A | Internal `LocalAdapter` / `PrAdapter` / GitHub traits |
+| `tracing` | `0.1` | `1.65` | default | M1A | Structured diagnostics |
+| `tracing-subscriber` | `0.3` | `1.65` | `["env-filter", "fmt"]` | M1A | Writes strictly to `stderr` |
+| `tempfile` | `3` | `1.63` | default | M1A | Atomic temp-file writes |
+| `rustix` *(unix)* | `1` | `1.74` | `default-features = false, features = ["process", "std"]` | M1A | Safe `kill_process_group` (`#![forbid(unsafe_code)]`) |
+| `reqwest` | `0.13` | `1.85` | `default-features = false, features = ["rustls", "json", "query", "http2", "charset", "system-proxy"]` | M1B | HTTPS (`rustls` + non-FIPS `aws-lc-rs`, explicit `query`) |
+| `serde-saphyr` | `3.1` | `1.89` | `default-features = false, features = ["serialize"]` | M3 | Pure-Rust YAML emission only |
 | `similar` | `3.2` | `1.85` | `["inline", "text"]` | M3 | Unified diffs for `sync --dry-run` |
 | `sha2` | `0.10` | `1.60` | default | M3 | SHA-256 digests for `.secondchair/sync.lock` |
-| `wiremock` *(dev)* | `0.6` | — | default | M1B | Local HTTP mocking of GitHub & vendor APIs |
+| `wiremock` *(dev)* | `0.6` | — | default | M1B | Local HTTP mocking |
+| `proptest` *(dev)* | `1` | — | default | M1B | Property-based state-machine invariant tests |
 
-> **Note on `reqwest` `0.13` + `musl`:** Non-FIPS `aws-lc-rs` compiles via `cc` using pre-generated bindings (`cmake` and Go are required only for `fips`), needing only a `musl` C compiler (`musl-tools` / `cross`). Minimal `scratch`/`alpine` containers running the binary must install `ca-certificates` for `rustls-platform-verifier` (GitHub-hosted Ubuntu runners include them).
-
-## 3. Core Public Types & Trait Signatures
+## 3. Core Types & Separated Internal Interfaces
 
 ### 3.1 Validated Newtypes & Enums (`src/types.rs`)
 
+* `RepoSlug` (`owner/name`, `[A-Za-z0-9._-]+`, rejecting `.`/`..`), `CommitSha` (40 or 64 lowercase hex chars), `PrNumber(NonZeroU64)`, `ProviderName` (`^[a-z0-9][a-z0-9_-]{0,62}$`, excluding `"none"`), `BucketId` (same syntax as `ProviderName`, decoupled from repo provider names), `ResetDay(u8)` (`1..=28`).
+* All numeric caps (`hourly_cap`, `rolling_7d_cap`, `monthly_cap`, `credits_per_dispatch`) use `NonZeroU32` bounded to `<= 1_000_000` (preventing `0`-cap index underflow). Cooldown durations are bounded to `1..=1440` minutes.
+
 ```rust
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::num::NonZeroU64;
-use std::path::PathBuf;
-use std::time::Duration;
-
-/// Validated `owner/name` slug (`[A-Za-z0-9._-]+`, rejecting `.`, `..`, `/`, whitespace).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct RepoSlug {
-    owner: String,
-    name: String,
-}
-
-/// Validated 40- or 64-character lowercase hexadecimal Git commit SHA.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct CommitSha(String);
-
-/// Non-zero GitHub pull request number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct PrNumber(pub NonZeroU64);
-
-/// Validated provider instance name (`^[a-z0-9][a-z0-9_-]{0,62}$`, excluding `"none"`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct ProviderName(String);
-
-/// Validated billing-cycle reset day of month (`1..=28`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "u8", into = "u8")]
-pub struct ResetDay(u8);
-
-/// Strictly separated in v1: PR bots run in `PullRequest`; subprocess tools run in `LocalWorktree`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Capabilities {
-    PullRequest,
-    LocalWorktree,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProviderKind {
@@ -155,316 +113,189 @@ pub enum ProviderKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TriggerMode {
-    Comment,
-    Api,
-    Subprocess,
-}
+pub enum TriggerMode { Comment, Api }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum LimitScope {
-    RollingWindow,
-    FairUse,
-    BillingCycle,
-}
+pub enum LimitScope { RollingWindow, FairUse, BillingCycle }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum BreakerScope {
     #[default]
     #[serde(rename = "provider")]
     Provider,
+    /// Applies ONLY to `CooldownKind::RateLimit`. `Timeout` health and `BillingCycle` stay provider-wide.
     #[serde(rename = "provider+author")]
     ProviderAuthor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CooldownKind {
-    RateLimit,
-    Timeout,
-}
+pub enum CooldownKind { RateLimit, Timeout }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ReceiptStatus {
-    #[default]
+pub enum AttemptStatus {
+    /// Persisted BEFORE invoking the vendor API/comment POST.
+    Submitting,
+    /// Vendor accepted the dispatch (comment ID or remote review ID recorded).
     Pending,
-    /// `POST` returned an ambiguous error/timeout; `reconcile` adopts or evicts without tripping the breaker.
+    /// POST returned an ambiguous error/timeout; reconcile resolves without auto-cascading.
     Unconfirmed,
 }
 ```
 
-### 3.2 Dispatch, Receipt & Snapshot DTOs
+### 3.2 Local Execution Interface (`src/local/mod.rs` — M1A)
 
 ```rust
-#[derive(Debug, Clone)]
-pub struct DispatchContext {
-    pub mode: DispatchMode,
-    /// 1-based dispatch index for `(pr_number, sha)` (incremented on cascade/re-dispatch; resets to 1 on new SHA).
-    pub attempt: u32,
-    pub now: DateTime<Utc>,
-    pub dry_run: bool,
-    /// Formatted `<!-- secondchair:v1 provider=<name> sha=<sha> attempt=<n> -->` for PR triggers.
-    pub marker: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub enum DispatchMode {
-    PullRequest {
-        repo: RepoSlug,
-        repo_id: u64,
-        pr_number: PrNumber,
-        head_sha: CommitSha,
-        base_ref: String,
-        is_fork: bool,
-        is_draft: bool,
-        author_login: String,
-    },
-    LocalWorktree {
-        worktree_root: PathBuf,
-        base_ref: String,
-        head_sha: Option<CommitSha>,
-        repo: Option<RepoSlug>,
-        timeout: Duration,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingReceipt {
-    pub pr_number: PrNumber,
-    pub sha: CommitSha,
-    pub provider: ProviderName,
-    pub attempt: u32,
-    #[serde(default)]
-    pub status: ReceiptStatus,
-    /// Lowercased PR author login (used when `breaker_scope = "provider+author"`).
-    pub pr_author: String,
-    /// For comment triggers: GitHub's `comment.created_at`. For API/Unconfirmed: pre-POST `clock.now()`.
-    pub dispatched_at: DateTime<Utc>,
-    pub first_in_progress_at: Option<DateTime<Utc>>,
-    pub trigger_comment_id: Option<u64>,
-    /// Populated only when `dispatch` performs a same-SHA re-dispatch (`attempt > 1` or recent `last_reset_at`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub baseline_check_run_id: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub baseline_status_id: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub baseline_review_id: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote_review_id: Option<String>,
-    pub trigger_mode: TriggerMode,
-    /// UTC billing-window start and credits debited at dispatch time (`None`/`0` when `monthly_cap` is unset).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub charged_window_start: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub charged_credits: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrActivitySnapshot {
-    pub repo: RepoSlug,
-    pub pr_number: PrNumber,
-    pub head_sha: CommitSha,
-    pub captured_at: DateTime<Utc>,
-    pub issue_comments: Vec<GhIssueComment>,
-    pub reviews: Vec<GhPullReview>,
-    pub check_runs: Vec<GhCheckRun>,
-    pub commit_statuses: Vec<GhCommitStatus>,
-    /// Keyed by `PendingReceipt.remote_review_id`, pre-fetched by `Engine::reconcile` (`200` / `404`).
-    pub remote_polls: BTreeMap<String, RemotePollPayload>,
-    /// Remote review IDs whose poll failed transiently (transport error, `429`, `5xx`, or `401`/`403`).
-    #[serde(default)]
-    pub failed_remote_polls: BTreeMap<String, String>,
-    /// True if any GitHub list endpoint hit `routing.max_github_pages` with unvisited pages remaining.
-    pub truncated: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemotePollPayload {
-    pub provider_kind: ProviderKind,
-    pub fetched_at: DateTime<Utc>,
-    pub http_status: u16,
-    pub body: serde_json::Value,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GhActor {
-    pub id: u64,
-    pub login: String,
-    pub user_type: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GhApp {
-    pub id: u64,
-    pub slug: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GhIssueComment {
-    pub id: u64,
-    pub body: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub user: Option<GhActor>,
-    pub performed_via_github_app: Option<GhApp>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GhPullReview {
-    pub id: u64,
-    pub body: String,
-    pub state: String,
-    pub commit_id: Option<CommitSha>,
-    pub submitted_at: Option<DateTime<Utc>>,
-    pub user: Option<GhActor>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GhCheckRun {
-    pub id: u64,
-    pub name: String,
-    pub head_sha: CommitSha,
-    pub status: String,
-    pub conclusion: Option<String>,
-    pub started_at: Option<DateTime<Utc>>,
-    pub completed_at: Option<DateTime<Utc>>,
-    pub output_title: Option<String>,
-    pub output_summary: Option<String>,
-    pub app: Option<GhApp>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GhCommitStatus {
-    pub id: u64,
-    pub sha: CommitSha,
-    pub context: String,
-    pub state: String,
-    pub description: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub creator: Option<GhActor>,
-}
-```
-
-### 3.3 Adapter, StateStore, Report Enums & Engine Traits
-
-```rust
-use async_trait::async_trait;
-use std::sync::Arc;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PreflightDecision {
-    Proceed,
-    ProceedWithWarning { reason: String },
-    RateLimited { retry_after: Option<Duration>, scope: LimitScope, reason: String },
+pub struct LocalRuntime {
+    pub worktree_root: PathBuf,
+    pub base_ref: String,
+    pub head_sha: Option<CommitSha>,
+    pub repo: Option<RepoSlug>,
+    pub env: Arc<dyn EnvLookup>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TriggerOutcome {
-    Dispatched {
-        trigger_comment_id: Option<u64>,
-        dispatched_at_override: Option<DateTime<Utc>>,
-        remote_review_id: Option<String>,
-    },
-    CompletedSync {
+pub enum LocalOutcome {
+    Completed {
         exit_code: i32,
         stdout: String,
         stderr: String,
         duration_ms: u64,
+        /// True if the CLI reused a previous checkpoint (do not debit quota).
+        reused: bool,
+        /// True if no review ran (e.g., no changes; release reservation).
+        review_skipped: bool,
     },
-    RateLimited {
-        retry_after: Option<Duration>,
-        scope: LimitScope,
-        reason: String,
-    },
-    FailedBenign {
-        reason: String,
-    },
-    FailedTransient {
-        reason: String,
-        /// True when the remote host may have already accepted the request (`POST` `5xx`/post-connect timeout).
-        ambiguous: bool,
-    },
+    /// Severity gate triggered (e.g., `coderabbit review --agent --gate major`, exit 2).
+    /// Counts as a completed review; does NOT cascade to fallback.
+    GateFailed { exit_code: i32, stdout: String, stderr: String, duration_ms: u64 },
+    RateLimited { retry_after: Option<Duration>, scope: LimitScope, reason: String },
+    FailedTransient { reason: String, partial_stdout: Option<String> },
+    FailedConfig { reason: String },
+}
+
+#[async_trait]
+pub trait LocalAdapter: Send + Sync {
+    fn profile_id(&self) -> &ProviderName;
+    fn bucket(&self) -> &BucketId;
+    async fn run(&self, rt: &LocalRuntime, timeout: Duration) -> LocalOutcome;
+}
+```
+
+### 3.3 Remote PR Interface (`src/pr/mod.rs` — M1B)
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EvidenceRequirements {
+    pub issue_comments: bool,
+    pub pull_reviews: bool,
+    pub check_runs: bool,
+    pub check_name_filter: Option<String>,
+    pub commit_statuses: bool,
+    pub remote_poll: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PagedResult<T> {
+    pub items: Vec<T>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RemotePollState {
+    NotRequested,
+    Ok(RemotePollPayload),
+    NotFound,
+    FailedTransient(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrEvidence {
+    pub repo: RepoSlug,
+    pub pr_number: PrNumber,
+    pub head_sha: CommitSha,
+    pub captured_at: DateTime<Utc>,
+    pub issue_comments: Option<PagedResult<GhIssueComment>>,
+    pub reviews: Option<PagedResult<GhPullReview>>,
+    pub check_runs: Option<PagedResult<GhCheckRun>>,
+    pub commit_statuses: Option<PagedResult<GhCommitStatus>>,
+    pub remote_poll: RemotePollState,
+}
+
+/// Complete, non-conflated terminal outcome for one PR review attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "disposition", rename_all = "snake_case")]
+pub enum AttemptDisposition {
+    /// Review finished (settle against `billable_credits` when reported by vendor).
+    Succeeded { evidence: String, billable_credits: Option<u32> },
+    /// Terminal no-op for this SHA (e.g., `NO_REVIEWABLE_FILES`, `NO_REVIEW_NEEDED`). No cascade, refund.
+    NoOp { reason: String },
+    /// Provider cannot review this PR (e.g., `AUTHOR_NOT_COVERED`). Cascade, no breaker, refund.
+    Ineligible { reason: String },
+    /// Definite provider-side transient error (`BILLING_CHECK_UNAVAILABLE`, internal `FAILED`, vendor `CANCELLED`). Cascade, no breaker, refund.
+    TransientFailure { reason: String },
+    /// Config/subscription error (`MissingSecretEnv`, `AuthRejected`, `SUBSCRIPTION_INACTIVE`/`UNPAID`, disabled tier). Cascade, optional BillingCycle breaker if inactive/unpaid, refund.
+    ConfigError { reason: String, billing_inactive: bool },
+    /// Explicit quota or rate-limit denial. Trip breaker, cascade, refund.
+    QuotaDenied { retry_after: Option<Duration>, scope: LimitScope, reason: String },
+    /// Outcome could not be determined (`Unconfirmed`/`Submitting` timed out, unknown skipReason, hard timeout with incomplete poll). NO cascade, NO breaker, retain charge conservatively.
+    Uncertain { reason: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeVerdict {
-    Succeeded { evidence: String },
+    Waiting,
     InProgress { evidence: String },
-    RateLimited { retry_after: Option<Duration>, scope: LimitScope, reason: String },
-    FailedBenign { reason: String },
-    NoSignalYet,
+    Resolved(AttemptDisposition),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggerResult {
+    Accepted {
+        trigger_comment_id: Option<u64>,
+        dispatched_at_override: Option<DateTime<Utc>>,
+        remote_review_id: Option<String>,
+    },
+    /// POST may have been accepted (`5xx` or post-connect timeout).
+    Ambiguous { reason: String },
+    /// Definitely NOT accepted (pre-send DNS/connect/TLS, or explicit `4xx` rejection/quota).
+    Rejected(AttemptDisposition),
 }
 
 #[async_trait]
-pub trait ReviewAdapter: Send + Sync {
+pub trait PrAdapter: Send + Sync {
     fn name(&self) -> &ProviderName;
     fn kind(&self) -> ProviderKind;
-    fn capabilities(&self) -> Capabilities;
     fn trigger_mode(&self) -> TriggerMode;
+    fn evidence_requirements(&self, receipt: &PendingReceipt) -> EvidenceRequirements;
 
-    /// Optional pre-dispatch quota check. Errors degrade to `ProceedWithWarning`.
-    async fn preflight(
-        &self,
-        ctx: &DispatchContext,
-        rt: &AdapterRuntime,
-    ) -> Result<PreflightDecision, AdapterError> {
-        let _ = (ctx, rt);
-        Ok(PreflightDecision::Proceed)
-    }
+    async fn trigger(&self, ctx: &PrDispatchContext, rt: &PrRuntime) -> TriggerResult;
 
-    /// Execute a single dispatch attempt. Must NOT read/write state or cascade to other providers.
-    async fn trigger(
-        &self,
-        ctx: &DispatchContext,
-        rt: &AdapterRuntime,
-    ) -> Result<TriggerOutcome, AdapterError>;
-
-    /// Optional pre-fetch hook invoked by `Engine::reconcile` BEFORE building `PrActivitySnapshot`.
-    async fn fetch_remote_status(
-        &self,
-        remote_review_id: &str,
-        rt: &AdapterRuntime,
-    ) -> Result<Option<RemotePollPayload>, AdapterError> {
+    async fn poll_remote(&self, remote_review_id: &str, rt: &PrRuntime) -> RemotePollState {
         let _ = (remote_review_id, rt);
-        Ok(None)
+        RemotePollState::NotRequested
     }
 
-    /// Pure, synchronous, zero-I/O verdict against the immutable pre-fetched snapshot.
-    fn probe(&self, receipt: &PendingReceipt, snapshot: &PrActivitySnapshot) -> ProbeVerdict;
+    /// Pure, synchronous verdict against only the declared evidence (convention & test requirement).
+    fn probe(&self, receipt: &PendingReceipt, evidence: &PrEvidence) -> ProbeVerdict;
 }
 
-pub struct AdapterRuntime {
-    pub github: Option<Arc<dyn GitHubClient>>,
+/// Separate read/write GitHub clients because fine-grained PATs cannot call the Checks API.
+pub struct PrRuntime {
+    pub github_read: Arc<dyn GitHubReadClient>,   // Built-in GITHUB_TOKEN (read-only)
+    pub github_write: Arc<dyn GitHubWriteClient>, // SECONDCHAIR_GITHUB_TOKEN (variables + issue comments)
     pub http: reqwest::Client,
     pub env: Arc<dyn EnvLookup>,
-    pub is_ci: bool,
 }
+```
 
-/// Exclusive advisory lock guard returned by `StateStore::lock()` (no-op for `GithubActionsVarStore`,
-/// which relies on CI job-level `concurrency: queue: max`; real `std::fs::File::lock` on `FileStateStore`).
-pub struct StateLockGuard(Box<dyn Send + Sync>);
+* **Normalized DTOs:** `GhPullReview.commit_id: Option<CommitSha>`, `GhCheckRun.head_sha: CommitSha`, `GhCommitStatus.sha: CommitSha` (all strongly typed `CommitSha`), plus `GhActor { id, login, user_type }`, `GhApp { id, slug }`, `GhIssueComment { id, body, created_at, updated_at, user, performed_via_github_app }`.
 
-#[async_trait]
-pub trait StateStore: Send + Sync {
-    /// Acquire exclusive lock around a short read-modify-write critical section (never held across subprocesses).
-    async fn lock(&self) -> Result<StateLockGuard, StateError>;
-    /// Returns `State::empty()` (revision 0) when the backing file or Actions variable does not exist yet.
-    async fn load(&self) -> Result<State, StateError>;
-    /// Writes compacted state atomically (or via single REST POST/PATCH for Actions variables).
-    async fn save(&self, state: &State, expected_revision: Option<u64>) -> Result<(), StateError>;
-    fn describe(&self) -> String;
-}
+### 3.4 Report Enums (`src/pr/mod.rs`)
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SkippedProvider {
-    pub provider: ProviderName,
-    pub category: String, // "disabled" | "cooldown" | "exhausted" | "attempted" | "auth" | "transient" | "benign"
-    pub reason: String,
-}
-
+```rust
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum DispatchReport {
@@ -479,203 +310,99 @@ pub enum DispatchReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum ReconcileAction {
+#[serde(tag = "settlement", rename_all = "snake_case")]
+pub enum ReconcileSettlement {
     NoPending,
-    EvictedClosed { pr_number: PrNumber, sha: CommitSha, provider: ProviderName },
-    EvictedSuperseded { pr_number: PrNumber, old_sha: CommitSha, new_sha: CommitSha, provider: ProviderName },
-    EvictedSkipped { pr_number: PrNumber, sha: CommitSha, provider: ProviderName, reason: String },
-    EvictedRemovedProvider { pr_number: PrNumber, sha: CommitSha, provider: ProviderName },
-    UnconfirmedAdopted { receipt: PendingReceipt },
-    UnconfirmedEvicted { pr_number: PrNumber, sha: CommitSha, provider: ProviderName },
-    Succeeded { pr_number: PrNumber, sha: CommitSha, provider: ProviderName, evidence: String },
+    Waiting { pr_number: PrNumber, sha: CommitSha, provider: ProviderName, elapsed_seconds: u64 },
     InProgress { pr_number: PrNumber, sha: CommitSha, provider: ProviderName, evidence: String },
     DeferredPollIncomplete { pr_number: PrNumber, sha: CommitSha, provider: ProviderName, reason: String },
-    FailedBenign { pr_number: PrNumber, sha: CommitSha, provider: ProviderName, reason: String },
-    RateLimitedCascaded { from: ProviderName, to: ProviderName, receipt: PendingReceipt },
-    RateLimitedExhausted { from: ProviderName, notified: bool },
-    TimedOutCascaded { from: ProviderName, to: ProviderName, receipt: PendingReceipt, breaker_tripped: bool },
-    TimedOutExhausted { from: ProviderName, breaker_tripped: bool, notified: bool },
-    TimedOutPollIncompleteEvicted { pr_number: PrNumber, sha: CommitSha, provider: ProviderName },
+    Adopted { receipt: PendingReceipt },
+    Evicted { pr_number: PrNumber, sha: CommitSha, provider: ProviderName, reason: String },
+    Resolved { pr_number: PrNumber, sha: CommitSha, provider: ProviderName, disposition: AttemptDisposition },
+    TimedOut { pr_number: PrNumber, sha: CommitSha, provider: ProviderName, breaker_tripped: bool },
 }
 
-pub struct Engine {
-    config: Config,
-    adapters: Vec<Arc<dyn ReviewAdapter>>,
-    store: Arc<dyn StateStore>,
-    runtime: AdapterRuntime,
-    clock: Arc<dyn Clock>,
+/// Composes settlement + optional cascade so ambiguous cascades (`TimedOut` -> `Unconfirmed`) are exact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReconcileOutcome {
+    pub settlement: ReconcileSettlement,
+    pub cascade: Option<DispatchReport>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReconcileBatchReport {
+    pub results: Vec<ReconcileOutcome>,
+    pub errors: Vec<ReconcileItemError>,
 }
 ```
 
-## 4. Interaction Diagrams
+## 4. Complete Single-Attempt Transition Table
 
-### 4.1 `dispatch --repo <owner/repo> --pr <n>`
+All transitions below are implemented as **pure functions** in `src/pr/transitions.rs` (property-tested without network I/O).
 
-```mermaid
-sequenceDiagram
-    participant CLI
-    participant Engine
-    participant Store as StateStore
-    participant GH as GitHubClient
-    participant Adapter as ReviewAdapter
+| From | Event | To | Quota / Accounting | Breaker | Cascade? |
+| :--- | :--- | :--- | :--- | :--- | :---: |
+| *(none)* | `dispatch` selects `P`; `save(Submitting)` **fails** (`BudgetExceeded`/network) | *(none)* | Not reserved (no vendor call made) | Unchanged | **No** (abort, exit `1`) |
+| *(none)* | `dispatch` selects `P`; `save(Submitting)` **succeeds** | `Submitting` | **Reserve once:** push `t0` to `dispatch_timestamps`; `monthly_count += reserved_credits` (if capped) | Unchanged | *(call `trigger()`)* |
+| `Submitting` | `trigger()` → `Accepted` & `save()` succeeds | `Pending` | Keep reservation | Unchanged | No |
+| `Submitting` | `trigger()` → `Accepted`, then runner **crashes before `save()`** | `Submitting` *(on disk)* | Reservation intact | Unchanged | **No** (next `reconcile` recovers) |
+| `Submitting` | `trigger()` → `Ambiguous` | `Unconfirmed` | Keep reservation (save `Unconfirmed`; if save fails, stays `Submitting`) | Unchanged | **No** |
+| `Submitting` | `trigger()` → `Rejected(QuotaDenied)` | *(removed)* | Release reservation (remove `t0`, refund same-window credits) | Trip `RateLimit` (per `breaker_scope`) or `BillingCycle` | **Yes** |
+| `Submitting` | `trigger()` → `Rejected(NoOp)` | *(removed)* | Release reservation | Unchanged | **No** (terminal for SHA) |
+| `Submitting` | `trigger()` → `Rejected(Ineligible \| TransientFailure \| ConfigError)` | *(removed)* | Release reservation | Only if `ConfigError { billing_inactive: true }` → `BillingCycle` | **Yes** |
+| `Submitting` \| `Unconfirmed` | `reconcile` finds trusted marker `(P, sha, attempt)` | `Pending` | Keep reservation (no second debit!) | Unchanged | No |
+| `Submitting` \| `Unconfirmed` | `reconcile` `probe()` → `InProgress` | `Pending` (`first_in_progress_at = now`) | Keep reservation | Unchanged | No |
+| `Submitting` \| `Unconfirmed` | `reconcile` `probe()` → `Resolved(d)` | *(apply `Pending` row for `d`)* | Same as `Pending` | Same as `Pending` | Same as `Pending` |
+| `Submitting` \| `Unconfirmed` | `Waiting` past `provider_timeout` | *(removed, `Uncertain`)* | **Keep** reservation conservatively | Unchanged | **No** (manual retry only) |
+| `Pending` | PR closed/merged, `head_sha != sha`, skip rule hit, or `P` removed/replaced/disabled | *(removed, `Evicted`)* | Keep reservation conservatively | Unchanged | **No** |
+| `Pending` | `probe()` → `Waiting` (within timeout) | `Pending` | Keep reservation | Unchanged | No |
+| `Pending` | `probe()` → `InProgress` | `Pending` (`first_in_progress_at` set once) | Keep reservation | Unchanged | No |
+| `Pending` | `probe()` → `Resolved(Succeeded { billable_credits })` | *(removed; ledger `completed_provider = P`)* | Reconcile `monthly_count` from `reserved_credits` to `billable_credits` (if reported & same window) | `consecutive_timeouts = 0` | No |
+| `Pending` | `probe()` → `Resolved(NoOp)` | *(removed)* | Release reservation (same window) | Unchanged | **No** |
+| `Pending` | `probe()` → `Resolved(Ineligible \| TransientFailure \| ConfigError)` | *(removed)* | Release reservation (same window) | Only if `billing_inactive` → `BillingCycle` | **Yes** |
+| `Pending` | `probe()` → `Resolved(QuotaDenied)` | *(removed)* | Release reservation (same window) | Trip breaker | **Yes** |
+| `Pending` | `probe()` → `Resolved(Uncertain)` | *(removed)* | Keep reservation conservatively | Unchanged | **No** |
+| `Pending` | `Waiting` past timeout, **with** relevant source `truncated` or `FailedTransient` | `Pending` (`DeferredPollIncomplete`) until `provider_timeout + hard_timeout_seconds`, then `Uncertain` | Keep reservation | Unchanged | **No** |
+| `Pending` | `Waiting` past timeout (`provider_timeout`, or `hard_timeout_seconds` after `first_in_progress_at`), complete evidence | *(removed, `TimedOut`)* | Keep reservation | `consecutive_timeouts += 1`; trip provider-wide `Timeout` cooldown iff `>= timeout_breaker_threshold` (default `3`) | **Yes** |
 
-    CLI->>Engine: dispatch(repo, pr, event_action, dry_run)
-    Engine->>GH: get_pull_request(repo, pr) [live head_sha, never event SHA]
-    GH-->>Engine: PrMetadata (state, draft, fork, author, labels, head_sha, repo_id)
-    Engine->>Store: load()
-    Store-->>Engine: State (rev N)
-    Engine->>Engine: Check skip rules (closed, draft, fork, author, label, base_branch, event_action)
-    alt PendingReceipt exists for pr
-        alt pending.sha == head_sha
-            Engine-->>CLI: DispatchReport::AlreadyPending (exit 0)
-        else pending.sha != head_sha
-            Engine->>Engine: Evict pending as Superseded (NO breaker trip)
-        end
-    end
-    Engine->>Engine: Check attempt_ledger[(pr, head_sha)]
-    alt completed_provider.is_some()
-        Engine-->>CLI: DispatchReport::AlreadyCompleted (exit 0)
-    else No ledger entry & comment_marker_idempotency
-        Engine->>GH: list_recent_issue_comments(repo, pr, since=last_reset_at)
-        Engine->>Engine: Scan trusted-author markers (strict > last_reset_at); pick highest ID
-        opt Matching trusted marker found
-            alt provider == "none"
-                Engine->>Engine: Set exhausted_notified = true (save if !dry_run)
-            else provider == P
-                Engine->>Engine: Adopt PendingReceipt for P (save if !dry_run)
-                Engine-->>CLI: DispatchReport::AlreadyPending (exit 0)
-            end
-        end
-        Note over Engine: If tail fetch succeeded with no marker (even on >500-comment PR), proceed.
-    end
-    Engine->>Engine: Order PullRequest candidates (promote healthy sticky from ledger)
-    Note over Engine: Manual dispatch (no --event-action) may retry attempted providers now Ready.
-    opt Re-dispatch (attempt > 1 or last_reset_at within 60s)
-        Engine->>GH: Capture baseline_check_run_id / status_id / review_id on head_sha
-    end
-    loop Next healthy, eligible PullRequest candidate
-        Engine->>Adapter: preflight(ctx, rt)
-        alt RateLimited
-            Engine->>Engine: Record cooldown/exhausted in memory, continue
-        else Proceed / ProceedWithWarning
-            opt dry_run
-                Engine-->>CLI: DispatchReport::DryRunSelected (0 triggers, 0 saves)
-            end
-            Engine->>Engine: Capture t0 = clock.now() BEFORE trigger()
-            Engine->>Adapter: trigger(ctx, rt)
-            alt Dispatched
-                Engine->>Engine: Record PendingReceipt (Pending, charged_window_start, baselines), ledger, debit
-                Engine->>Store: compact & save(state, expected_rev if !is_ci)
-                Engine-->>CLI: DispatchReport::Dispatched (exit 0)
-            else FailedTransient (ambiguous = true)
-                opt comment trigger
-                    Engine->>GH: Single tail marker scan (since = t0 - 60s)
-                end
-                alt Marker recovered
-                    Engine->>Store: Save adopted PendingReceipt (Pending)
-                    Engine-->>CLI: DispatchReport::Dispatched (exit 0)
-                else Not recovered (or API trigger)
-                    Engine->>Store: Save PendingReceipt (status = Unconfirmed, dispatched_at = t0)
-                    Engine-->>CLI: DispatchReport::Unconfirmed (NO cascade, exit 0 + warn)
-                end
-            else RateLimited
-                Engine->>Engine: Trip breaker (provider or provider+author), record attempted, continue
-            else Err(AdapterError) / FailedBenign / FailedTransient (ambiguous = false)
-                Engine->>Engine: Record SkippedProvider (NO breaker trip), continue
-            end
-        end
-    end
-    alt dry_run
-        Engine-->>CLI: DispatchReport::DryRunAllExhausted (0 comments, 0 saves, exit 0)
-    else !dry_run
-        Engine->>Engine: Mark exhausted_waiting = true; optional comment if configured & !exhausted_notified
-        opt state mutated
-            Engine->>Store: compact & save(state, expected_rev if !is_ci)
-        end
-        Engine-->>CLI: AllExhausted (exit 0; 6 if --fail-on-exhausted; 5 if all skipped for auth)
-    end
-```
+*(**`dry_run` invariant:** Neither `dispatch --dry-run` nor `reconcile --dry-run` ever writes `Submitting`, posts comments, calls vendor triggers, or saves state. Every reservation tracks `reservation_settled: bool` and `attempt_id` so no charge can ever be refunded twice.)*
 
-### 4.2 `reconcile` & PendingReceipt State Machine
+**Dispatch ordering summary:**
+1. Fetch live `head_sha` via `github_read.get_pull_request(repo, pr)` (never event SHA). Load `PrState`. Verify `state.repository_id == pr.repo_id` (if `revision > 0`).
+2. Apply skip rules (closed, draft, fork, author, label, base branch, `event_action`).
+3. If `pending_dispatches[pr]` exists: same `sha` → `AlreadyPending` (including `Submitting`/`Unconfirmed` — never trigger a second provider while unresolved!); different `sha` → evict as superseded (no breaker trip).
+4. Check `attempt_ledger[(pr, head_sha)]`: `completed_provider.is_some()` → `AlreadyCompleted`.
+5. **Marker recovery (runs even when a ledger entry already exists — fixes cascade crashes!):** If `comment_marker_idempotency` is `true` and the previous `POST` may have crashed after state save (always safe to scan newest comments when `revision == 0` or `pending_dispatches[pr]` is absent), walk backward from `Link: rel="last"` up to `max_github_pages`. Pick the highest-ID trusted marker for `(pr, head_sha)` newer than that provider's `cleared_before_attempt` (`M3`). `provider=none` sets `exhausted_notified = true`; `provider=P` (not already in `attempted_providers` or resolved) adopts `PendingReceipt`. If the tail fetch succeeded with no marker (even on >500-comment PRs), proceed.
+6. Order eligible `PrAdapter` candidates (promoting derived sticky provider from newest completed ledger entry for `pr` if `Ready`). On manual dispatch (no `--event-action`), providers in `attempted_providers` whose breaker has cleared are eligible to retry.
+7. Loop candidates using the **durable `Submitting` protocol** above (allocating `last_attempt + 1`, checking capacity with `2,048 B` headroom, saving `Submitting` *before* calling `trigger()`). On same-SHA re-dispatch (`attempt > 1` or provider recently cleared), capture `baseline_*_id` before `trigger()` (passing `filter=all` on `check-runs`).
 
-```mermaid
-stateDiagram-v2
-    [*] --> Pending: dispatch() -> Dispatched
-    [*] --> Unconfirmed: trigger() -> FailedTransient (ambiguous)
-    Unconfirmed --> Pending: marker adopted
-    Unconfirmed --> Succeeded: vendor Succeeded signal
-    Unconfirmed --> Evicted: no signal past provider_timeout\n(no breaker trip; retryable)
-    Pending --> Evicted: PR closed / head moved / skip rule / removed provider\n(no breaker trip)
-    Pending --> Succeeded: probe() -> Succeeded\n(reset consecutive_timeouts)
-    Pending --> FailedBenign: probe() -> FailedBenign\n(no breaker trip; refund same-window credits)
-    Pending --> InProgress: probe() -> InProgress\n(set first_in_progress_at)
-    Pending --> RateLimited: probe() -> RateLimited\n(trip breaker; refund same-window credits; cascade)
-    Pending --> TimedOut: NoSignalYet & (now - dispatched_at) >= provider_timeout\n(consecutive_timeouts += 1; breaker at >= threshold; cascade)
-    InProgress --> Evicted: PR closed / head moved / skip rule / removed provider
-    InProgress --> Succeeded: probe() -> Succeeded
-    InProgress --> RateLimited: probe() -> RateLimited
-    InProgress --> FailedBenign: probe() -> FailedBenign
-    InProgress --> TimedOut: (now - first_in_progress_at) >= hard_timeout_seconds\n(consecutive_timeouts += 1; breaker at >= threshold; cascade)
-    RateLimited --> Pending: next eligible candidate dispatched
-    TimedOut --> Pending: next eligible candidate dispatched
-    RateLimited --> Exhausted: no candidate left
-    TimedOut --> Exhausted: no candidate left
-    Evicted --> [*]
-    Succeeded --> [*]
-    FailedBenign --> [*]
-    Exhausted --> [*]
-```
+## 5. GitHub HTTP Pagination, Dual Tokens & Retries
 
-**Reconcile contract (every mutating pass):**
-1. If `reconcile --repo <r> --pr <n>` finds no `PendingReceipt` for `n`, return `ReconcileAction::NoPending` with **zero** GitHub API calls.
-2. If `receipt.provider` was removed from `config.providers`, evict as `EvictedRemovedProvider` (no breaker trip, no cascade).
-3. Call `GET /repos/{owner}/{repo}/pulls/{n}` first: if closed/merged → `EvictedClosed`; if `pr.head_sha != receipt.sha` → `EvictedSuperseded`; if skip rules now match (converted to draft, `no-ai-review` label added, etc.) → `EvictedSkipped`. Never cascade or trip a breaker on evicted receipts.
-4. If `receipt.remote_review_id` is `Some(id)`, call `adapter.fetch_remote_status(id, &rt)` once. Store `200`/`404` in `snapshot.remote_polls`; store transport error, `429`, `5xx`, or `401`/`403` in `snapshot.failed_remote_polls` (with warning).
-5. Fetch `issue_comments` (`since = floor_whole_second(receipt.dispatched_at)`, walking from `Link: rel="last"` if `last > max_github_pages`), `reviews`, `check_runs` (for `receipt.sha`), and `commit_statuses` (for `receipt.sha`) once using `per_page=100`, capped at `routing.max_github_pages`. Set `snapshot.truncated = true` if any endpoint left unvisited pages.
-6. **Late-completion check:** For any other provider `P` in `attempt_ledger[(pr, receipt.sha)].attempted_providers` currently holding a `CooldownKind::Timeout` cooldown, check if `P` has a matching `Succeeded` signal at `>= floor(ledger.created_at)` on `receipt.sha`. If so, clear `P`'s `Timeout` cooldown and reset `consecutive_timeouts = 0` (do not alter the active `receipt` or sticky order).
-7. If `receipt.status == ReceiptStatus::Unconfirmed`: check `snapshot.issue_comments` for the trusted marker matching `(receipt.provider, receipt.sha, receipt.attempt)` — if found, populate `trigger_comment_id` and `dispatched_at = comment.created_at`, flip `status = Pending`. Proceed to `probe()`; if still `Unconfirmed` and `NoSignalYet` past `provider_timeout`, emit `UnconfirmedEvicted` (no breaker trip; remove provider from `attempted_providers` so one retry is allowed).
-8. Call pure synchronous `adapter.probe(&receipt, &snapshot)`.
-9. `provider_timeout = provider.timeout_seconds.unwrap_or(routing.timeout_seconds)`. Elapsed check: `now - receipt.dispatched_at >= provider_timeout` while `first_in_progress_at.is_none()`, else `now - first_in_progress_at >= routing.hard_timeout_seconds`.
-10. **Incomplete-poll guard:** If `(snapshot.truncated || receipt.remote_review_id` is in `snapshot.failed_remote_polls`) and `probe()` returns `NoSignalYet`, return `DeferredPollIncomplete` (suppress normal `provider_timeout` breaker & cascade). Once `now - receipt.dispatched_at >= provider_timeout + routing.hard_timeout_seconds`, evict as `TimedOutPollIncompleteEvicted` (no breaker trip, **no cascade**, since true status was never reliably observed).
-11. **Timeout breaker escalation:** Only explicit `RateLimited` trips an immediate cooldown. On timeout, increment `consecutive_timeouts` and cascade; trip `cooldown_kind = Some(CooldownKind::Timeout)` for `routing.timeout_cooldown_minutes` **only** when `consecutive_timeouts >= routing.timeout_breaker_threshold` (default `3`).
-12. For `--all-pending`: iterate pending receipts sorted by `(dispatched_at, pr_number)` ascending, saving after each mutated PR (unless `--dry-run`). If `routing.retry_exhausted == true`, also check `attempt_ledger` entries with `exhausted_waiting == true && completed_provider.is_none()` and dispatch any whose PR is still open at that `sha` and now has at least one `Ready` provider.
-
-## 5. GitHub HTTP Pagination, Rate Limits & Error Handling
-
-* **Headers:** Every request sends `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: <routing.github_api_version>` (default `2026-03-10`), `Authorization: Bearer <SECONDCHAIR_GITHUB_TOKEN>`, and `User-Agent: secondchair/<pkg_version>`.
-* **Pagination:** Follow `Link` `rel="next"` up to `routing.max_github_pages`. For `issue_comments` (ordered ascending by ID), `list_recent_issue_comments` passes `since` when a lower bound exists and, if `Link: rel="last"` exceeds `max_github_pages`, walks backward from `rel="last"` for the remaining page budget so newest comments are always seen. Reject any `Link` URL (`next`/`last`/`prev`) whose `(scheme, host, port)` differs from `routing.github_api_base_url`. Disable automatic cross-host redirects on `reqwest::Client`.
-* **Retries (`GET` + idempotent `PATCH /actions/variables/{name}` only):**
-  * **Never** auto-retry `POST /issues/{n}/comments` or vendor review `POST`s on `5xx`/timeout (return `FailedTransient { ambiguous: true }`).
-  * `429` or `403` with `X-RateLimit-Remaining: 0` or `Retry-After`: retry up to 3 times if wait `<= 15s`; otherwise fail immediately with `GitHubError::RateLimited`.
-  * `500 | 502 | 503 | 504` or transport timeout: exponential backoff `250ms, 750ms, 1750ms`, max 3 retries.
+* **Headers:** `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: <routing.github_api_version>` (default `2026-03-10`), `User-Agent: secondchair/<pkg_version>`.
+* **Per-endpoint pagination (`H8`):**
+  * `issue_comments` (chronological ascending): pass `since = floor(t) - 1s` (since GitHub's `since` returns comments updated *after* the timestamp), then filter locally. Walk backward from `Link: rel="last"` when `last > max_github_pages`.
+  * `pull_reviews` (chronological ascending): walk backward from `Link: rel="last"` when `last > max_github_pages` so recent reviews on large PRs are never dropped.
+  * `check_runs`: pass `filter=all` (default is `latest`) and `check_name=<name>` when declared by `EvidenceRequirements`.
+  * `commit_statuses`: returned newest-first; follow `rel="next"` up to `max_github_pages`.
+  * Record `truncated: bool` **independently per endpoint**. Reject any `Link` URL (`next`/`last`/`prev`) whose `(scheme, host, port)` differs from `routing.github_api_base_url`. Disable cross-host redirects.
+* **Retries:**
+  * `GET` (and `PATCH /actions/variables/{name}` on `5xx` only, safe because GitHub Actions is the exclusive writer): retry up to 2 times on `500|502|503|504` (`250ms, 750ms`) or `429`/`403` when `Retry-After <= 15s`.
+  * **Never** auto-retry `POST /issues/{n}/comments` or vendor `POST`s on `5xx`/timeout (return `TriggerResult::Ambiguous`).
   * Per-request timeout: `20s`; connect timeout: `10s`.
-* **Fork PR lookup for `check_run` / `status`:** `reconcile --repo <r> --sha <sha>` matches active `pending_dispatches` where `receipt.sha == sha` (0 extra API calls) and falls back to `GET /repos/{owner}/{repo}/commits/{sha}/pulls` (`state == "open"`) when resolving fork PRs.
 
 ## 6. Error Taxonomy (`src/error.rs`)
 
-| Error Type | Variants | Exit Code | Retryable? |
-| :--- | :--- | :---: | :---: |
-| `ValidationError` | `InvalidRepoSlug`, `InvalidSha`, `InvalidProviderName`, `InvalidResetDay`, `UnknownOverrideVendor`, `ShellCommandForbidden`, `InvalidTimeoutRange`, `DuplicateProviderName`, `ToneInstructionsTooLong`, `FileBackendRequiresExplicitPath` | `2` | No |
-| `ConfigError` | `NotFound`, `Io`, `TomlParse`, `Validation(ValidationError)` | `2` | No |
-| `StateError` | `Io`, `Lock`, `Serialize`, `Conflict`, `BudgetExceeded { bytes, max_bytes }`, `UnsupportedSchemaVersion(u32)`, `GitHub(GitHubError)` | `1` (or `5` if auth) | Only `GitHub` transient or `Conflict` (manual reload/re-run) |
-| `GitHubError` | `Unauthorized`, `Forbidden { hint }`, `NotFound`, `RateLimited { reset_at }`, `HttpStatus { status, body_snippet }`, `Transport`, `CrossHostRedirect` | `5` (auth), `1` (other) | `RateLimited` / `5xx` / `Transport` |
-| `AdapterError` | `MissingSecretEnv(String)`, `AuthRejected { status, reason }`, `UnsupportedMode`, `SubprocessSpawn`, `GitHub(GitHubError)`, `Http` | Skipped in cascade; `5` if all failed auth, else `1` | No |
-| `SyncError` *(M3)* | `OverwriteRefused { path }`, `DriftDetected { paths }`, `Io`, `Render`, `Lockfile` | `3` (overwrite), `4` (drift), `1` (other) | No |
-| `EngineError` | `Config`, `State`, `GitHub`, `AllExhausted`, `AllProvidersFailed`, `AuthFailed` | `6` (`AllExhausted` in `run` or `--fail-on-exhausted`), `7` (`AllProvidersFailed`), `5` (`AuthFailed`), else delegated | — |
+| Error Type | Representative Variants | Exit Code |
+| :--- | :--- | :---: |
+| `ValidationError` | `InvalidRepoSlug`, `InvalidSha`, `InvalidProviderName`, `InvalidBucketId`, `InvalidResetDay`, `ZeroCap`, `ShellCommandForbidden`, `InvalidTimeoutRange`, `DuplicateProviderName`, `ToneInstructionsTooLong`, `UnsupportedBackendForCommand`, `RemoteWriteRequiresCi`, `UnknownProfile` | `2` |
+| `ConfigError` | `NotFound`, `Io`, `TomlParse`, `Validation(ValidationError)` | `2` |
+| `StateError` | `Io`, `Lock`, `Serialize`, `Conflict`, `RepositoryMismatch { expected, actual }`, `BudgetExceeded { bytes, max_bytes }`, `UnsupportedSchemaVersion(u32)`, `GitHub(GitHubError)` | `1` (or `5` if auth) |
+| `GitHubError` | `Unauthorized`, `Forbidden { hint }`, `NotFound`, `RateLimited { reset_at }`, `HttpStatus`, `Transport`, `CrossHostRedirect` | `5` (auth), `1` (other) |
+| `SyncError` *(M3)* | `OverwriteRefused { path }`, `SymlinkRefused { path }`, `DriftDetected { paths }`, `Io`, `Render`, `Lockfile` | `3` (overwrite/symlink), `4` (drift), `1` (other) |
+| `EngineError` | `Config`, `State`, `GitHub`, `AllExhausted`, `AllProvidersFailed`, `AuthFailed` | `6` (`AllExhausted` in `run` or `--fail-on-exhausted`), `7` (`AllProvidersFailed`), `5` (`AuthFailed`), else delegated |
 
-## 7. Executable Intent (Invariants Enforced by Compiler, Lints & Tests)
+## 7. Executable Intent & Conventions
 
-| Invariant | Enforcement Mechanism |
-| :--- | :--- |
-| No `unsafe` code anywhere in crate | `#![forbid(unsafe_code)]` in `src/lib.rs` and `src/main.rs` |
-| `probe()` performs zero async I/O or state mutation | Sync signature `fn probe(&self, &PendingReceipt, &PrActivitySnapshot) -> ProbeVerdict` |
-| Adapters never touch `StateStore` | `AdapterRuntime` holds no `StateStore` |
-| `RepoSlug`, `CommitSha`, `PrNumber`, `ProviderName`, `ResetDay` always valid | Private-field newtypes with `TryFrom` + `#[serde(try_from)]` (used in DTOs too, not just receipts) |
-| Invalid provider-kind option combinations unrepresentable | `#[serde(tag = "kind")]` enum `ProviderConfig` with `#[serde(deny_unknown_fields)]` per variant |
-| `[overrides.<vendor>]` rejects unknown keys *(M3)* | `BTreeMap<VendorConfigKind, serde_json::Value>` |
-| Unknown config fields rejected | `#[serde(deny_unknown_fields)]` on every config struct (no `#[serde(flatten)]` combined with it) |
-| Zero YAML parsing attack surface in v1 | TOML-only input; `serde-saphyr` *(M3)* enables `serialize` only |
-| Secrets never printed in `Debug`, logs, or `State` | Custom redacted `Debug` on HTTP clients/`AdapterRuntime`; `api_key_env` holds env *names*; test asserts sentinel never leaks |
-| Shell commands & unrelated env vars blocked | `Command::new(&argv[0]).env_clear()` + allowlist + shell denylist |
-| Deterministic JSON/YAML key ordering | `serde_json` without `preserve_order` + `BTreeMap`; `clippy::disallowed_types` forbids `HashMap`/`HashSet` in `state` and `compiler` |
+* **Compiler-enforced:** `RepoSlug`/`CommitSha`/`PrNumber`/`ProviderName`/`BucketId`/`ResetDay`/`NonZeroU32` newtypes; `#[serde(tag = "kind")]` + `#[serde(deny_unknown_fields)]` (no `#[serde(flatten)]`); `#![forbid(unsafe_code)]` (via `rustix` for `killpg`); `serde-saphyr` `serialize`-only in M3; TOML-only input; `LocalAdapter` vs `PrAdapter` separation (M1A has no `reqwest` dep).
+* **Lint-enforced:** `clippy::disallowed_types` forbids `HashMap`/`HashSet` in `state` and `compiler`; `serde_json` without `preserve_order`.
+* **Convention & test-enforced:** `PrAdapter::probe()` performs no blocking I/O and holds no state store (synchronous signature + code review + unit tests); secrets never leak into `Debug`, `tracing`, `--json`, or `PrState`; property tests enforce the 3 state-machine invariants ([06 §5](06-roadmap-and-verification.md#5-release-blocking-scenarios--property-invariants)).
