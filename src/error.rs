@@ -1,11 +1,13 @@
 //! Domain error taxonomy and CLI exit-code mapping.
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use serde_json::error::Category as JsonErrorCategory;
 use thiserror::Error;
 
-use crate::types::ProviderName;
+use crate::types::{BucketId, ProviderName};
 
 /// Documented CLI process exit codes (see `docs/design/04-adapters-cli-and-actions.md`).
 pub mod exit_code {
@@ -123,6 +125,16 @@ pub enum ValidationError {
         profile: ProviderName,
         location: String,
     },
+
+    #[error(
+        "profiles `{first_profile}` and `{second_profile}` share bucket `{bucket}` with conflicting `{field}`"
+    )]
+    IncompatibleBucketQuota {
+        bucket: BucketId,
+        first_profile: ProviderName,
+        second_profile: ProviderName,
+        field: &'static str,
+    },
 }
 
 impl ValidationError {
@@ -215,6 +227,133 @@ impl ConfigError {
     }
 }
 
+/// Errors returned when loading, locking, parsing, or persisting local state (exit code `1`).
+///
+/// Remote PR state variants (`Conflict`, `RepositoryMismatch`, `BudgetExceeded`,
+/// `GitHub`) are deferred until Milestone 1B.
+#[derive(Debug, Error)]
+pub enum StateError {
+    #[error("state file I/O error at {}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("failed to acquire state lock {}: {source}", path.display())]
+    Lock {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// Returned when the state file or its sidecar lock file is a symlink.
+    ///
+    /// Distinct from Milestone 3's `SyncError::SymlinkRefused` (exit code `3`);
+    /// local state errors uniformly exit with code `1`.
+    #[error("refusing to use symlinked state path: {}", path.display())]
+    SymlinkRefused { path: PathBuf },
+
+    /// Sanitized JSON serialization or deserialization error.
+    ///
+    /// Deliberately does **not** retain the underlying `serde_json::Error`
+    /// (whose `Display` and `Debug` representations can embed raw keys or
+    /// values from the file) and restricts `message` to a `&'static str` so
+    /// runtime input bytes can never leak into logs or error output.
+    #[error(
+        "state JSON error{}{}: {message}",
+        display_path_suffix(path),
+        display_location(*line, *column)
+    )]
+    Serialize {
+        path: Option<PathBuf>,
+        line: Option<usize>,
+        column: Option<usize>,
+        message: &'static str,
+    },
+
+    #[error("unsupported state schema_version {0}: expected 1")]
+    UnsupportedSchemaVersion(u32),
+
+    /// Returned when a `spawn_blocking` state operation is cancelled or panics.
+    ///
+    /// Restricts `reason` to a `&'static str` so panic payloads cannot leak.
+    #[error("background state task failed: {reason}")]
+    BlockingTask { reason: &'static str },
+}
+
+impl StateError {
+    /// Builds a sanitized [`StateError::Serialize`] from a `serde_json` decode error
+    /// without retaining raw JSON input.
+    #[must_use]
+    pub(crate) fn from_json_error(path: Option<PathBuf>, err: &serde_json::Error) -> Self {
+        let line = NonZeroUsize::new(err.line()).map(NonZeroUsize::get);
+        let column = line.and_then(|_| NonZeroUsize::new(err.column()).map(NonZeroUsize::get));
+        Self::Serialize {
+            path,
+            line,
+            column,
+            message: sanitize_json_error(err),
+        }
+    }
+
+    /// Builds a sanitized [`StateError::Serialize`] from a `serde_json` encode error
+    /// without retaining raw state values.
+    #[must_use]
+    pub(crate) fn from_json_encode_error(path: Option<PathBuf>, _err: &serde_json::Error) -> Self {
+        Self::Serialize {
+            path,
+            line: None,
+            column: None,
+            message: "failed to serialize state as JSON",
+        }
+    }
+
+    /// Builds a sanitized [`StateError::BlockingTask`] from a Tokio `JoinError`
+    /// without retaining panic payloads.
+    #[must_use]
+    pub(crate) fn from_join_error(err: &tokio::task::JoinError) -> Self {
+        Self::BlockingTask {
+            reason: if err.is_cancelled() {
+                "blocking state operation was cancelled"
+            } else {
+                "blocking state operation panicked"
+            },
+        }
+    }
+
+    /// Returns a copy of this error with `path` attached when currently unset.
+    #[must_use]
+    pub(crate) fn with_path_if_none(self, path: &std::path::Path) -> Self {
+        match self {
+            Self::Serialize {
+                path: None,
+                line,
+                column,
+                message,
+            } => Self::Serialize {
+                path: Some(path.to_path_buf()),
+                line,
+                column,
+                message,
+            },
+            other => other,
+        }
+    }
+
+    /// Returns the numeric CLI exit code for this error (`1`).
+    #[must_use]
+    pub const fn exit_code(&self) -> u8 {
+        exit_code::RUNTIME
+    }
+
+    /// Returns the `std::process::ExitCode` for this error (`1`).
+    #[must_use]
+    pub fn process_exit_code(&self) -> ExitCode {
+        ExitCode::from(self.exit_code())
+    }
+}
+
 fn byte_offset_to_line_col(input: &str, offset: usize) -> (usize, usize) {
     let clamped = offset.min(input.len());
     let mut line = 1usize;
@@ -234,15 +373,54 @@ fn byte_offset_to_line_col(input: &str, offset: usize) -> (usize, usize) {
 }
 
 fn sanitize_toml_error_message(msg: &str) -> &'static str {
-    match msg {
-        "missing field `schema_version`" => return "missing required field `schema_version`",
-        "missing field `kind`" => return "missing required field `kind`",
-        "missing field `bucket`" => return "missing required field `bucket`",
-        "missing field `argv`" => return "missing required field `argv`",
-        _ => {}
+    sanitize_serde_data_message(msg).unwrap_or("invalid TOML syntax or structure")
+}
+
+fn sanitize_json_error(err: &serde_json::Error) -> &'static str {
+    match err.classify() {
+        JsonErrorCategory::Eof => "unexpected end of JSON input",
+        JsonErrorCategory::Syntax => "invalid JSON syntax",
+        JsonErrorCategory::Io => "JSON I/O error",
+        JsonErrorCategory::Data => {
+            let rendered = err.to_string();
+            sanitize_serde_data_message(&rendered).unwrap_or("invalid JSON structure or value")
+        }
+    }
+}
+
+fn sanitize_serde_data_message(msg: &str) -> Option<&'static str> {
+    if msg.starts_with("missing field `schema_version`") {
+        return Some("missing required field `schema_version`");
+    }
+    if msg.starts_with("missing field `kind`") {
+        return Some("missing required field `kind`");
+    }
+    if msg.starts_with("missing field `bucket`") {
+        return Some("missing required field `bucket`");
+    }
+    if msg.starts_with("missing field `argv`") {
+        return Some("missing required field `argv`");
+    }
+    if msg.starts_with("missing field `updated_at`") {
+        return Some("missing required field `updated_at`");
+    }
+    if msg.starts_with("missing field `buckets`") {
+        return Some("missing required field `buckets`");
+    }
+    if msg.starts_with("missing field `active_reservations`") {
+        return Some("missing required field `active_reservations`");
+    }
+    if msg.starts_with("missing field `id`") {
+        return Some("missing required field `id`");
+    }
+    if msg.starts_with("missing field `created_at`") {
+        return Some("missing required field `created_at`");
+    }
+    if msg.starts_with("missing field `credits`") {
+        return Some("missing required field `credits`");
     }
 
-    if msg.starts_with("missing field ") {
+    let mapped = if msg.starts_with("missing field ") {
         "missing required field"
     } else if msg.starts_with("unknown field ") {
         "unknown field"
@@ -268,9 +446,28 @@ fn sanitize_toml_error_message(msg: &str) -> &'static str {
         "invalid commit SHA"
     } else if msg.starts_with("invalid pull request number ") {
         "invalid pull request number"
+    } else if msg.starts_with("reservation ID must not be empty") {
+        "reservation ID must not be empty"
+    } else if msg.starts_with("active reservation map key does not match") {
+        "active reservation map key does not match reservation id"
+    } else if msg.starts_with("monthly_count must be zero when monthly_window_start is unset") {
+        "monthly_count must be zero when monthly_window_start is unset"
+    } else if msg.starts_with("monthly_window_start must be 00:00:00Z on day 1..=28") {
+        "monthly_window_start must be 00:00:00Z on day 1..=28"
+    } else if msg.starts_with("cooldown metadata requires cooldown_until") {
+        "cooldown metadata requires cooldown_until"
+    } else if msg.starts_with("reservation credits must be zero when window_start is unset") {
+        "reservation credits must be zero when window_start is unset"
+    } else if msg.starts_with("reservation window_start must be 00:00:00Z on day 1..=28") {
+        "reservation window_start must be 00:00:00Z on day 1..=28"
+    } else if msg.starts_with("reservation expires_at must not precede created_at") {
+        "reservation expires_at must not precede created_at"
+    } else if msg.starts_with("unsupported state schema_version ") {
+        "unsupported state schema_version"
     } else {
-        "invalid TOML syntax or structure"
-    }
+        return None;
+    };
+    Some(mapped)
 }
 
 fn display_path_suffix(path: &Option<PathBuf>) -> String {
@@ -313,6 +510,43 @@ mod tests {
             path: PathBuf::from("/repo/.secondchair.toml"),
         };
         assert_eq!(symlink.exit_code(), 2);
+    }
+
+    #[test]
+    fn state_errors_map_to_exit_code_1_and_sanitize_json_errors() {
+        use std::error::Error as _;
+
+        let sentinel = "sk-state-secret-sentinel-98765";
+        let raw_err = serde_json::from_str::<serde::de::IgnoredAny>(&format!(
+            "{{\"schema_version\": 1, \"bad\": \"{sentinel}"
+        ))
+        .unwrap_err();
+        let err = StateError::from_json_error(Some(PathBuf::from("/tmp/state.json")), &raw_err);
+        assert_eq!(err.exit_code(), 1);
+        assert!(err.source().is_none());
+        let rendered = format!("{err} | {err:?}");
+        assert!(!rendered.contains(sentinel), "leaked sentinel: {rendered}");
+
+        let variants: [StateError; 5] = [
+            StateError::Io {
+                path: PathBuf::from("/tmp/state.json"),
+                source: std::io::Error::other("io"),
+            },
+            StateError::Lock {
+                path: PathBuf::from("/tmp/state.json.lock"),
+                source: std::io::Error::other("lock"),
+            },
+            StateError::SymlinkRefused {
+                path: PathBuf::from("/tmp/state.json"),
+            },
+            StateError::UnsupportedSchemaVersion(99),
+            StateError::BlockingTask {
+                reason: "blocking state operation panicked",
+            },
+        ];
+        for variant in variants {
+            assert_eq!(variant.exit_code(), 1);
+        }
     }
 
     #[test]

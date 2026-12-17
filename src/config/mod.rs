@@ -78,7 +78,7 @@ pub fn default_user_config_path(env: &dyn EnvLookup) -> Option<PathBuf> {
     }
 }
 
-fn is_non_empty_absolute(dir: &str) -> bool {
+pub(crate) fn is_non_empty_absolute(dir: &str) -> bool {
     !dir.is_empty() && Path::new(dir).is_absolute()
 }
 

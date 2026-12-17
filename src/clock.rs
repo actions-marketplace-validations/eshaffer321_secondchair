@@ -19,6 +19,28 @@ impl Clock for SystemClock {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use chrono::{DateTime, Utc};
+
+    use super::Clock;
+
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct FixedClock(DateTime<Utc>);
+
+    impl FixedClock {
+        pub(crate) const fn new(now: DateTime<Utc>) -> Self {
+            Self(now)
+        }
+    }
+
+    impl Clock for FixedClock {
+        fn now(&self) -> DateTime<Utc> {
+            self.0
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use chrono::TimeDelta;
 

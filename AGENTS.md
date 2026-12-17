@@ -6,9 +6,9 @@ Repository guidance for coding agents and contributors working on `secondchair`.
 
 The architecture is locked in `docs/design/` (see [`docs/design/00-overview.md`](docs/design/00-overview.md) through [`docs/design/06-roadmap-and-verification.md`](docs/design/06-roadmap-and-verification.md)). Implement work in the behavior-sized slices defined in `docs/design/06-roadmap-and-verification.md` without pulling later-milestone scope forward.
 
-### Current Status (Slice 1A.1)
+### Current Status (Slice 1A.2)
 
-Only Slice 1A.1 (crate skeleton, core types, and config trust boundary) is implemented so far:
+Slices 1A.1 (crate skeleton, core types, and config trust boundary) and 1A.2 (shared UTC quota math, local state, and locked file store) are implemented:
 
 ```text
 Cargo.toml                  # edition = "2024", rust-version = "1.89", [lints]
@@ -16,15 +16,21 @@ clippy.toml                 # disallows std::collections::{HashMap,HashSet}
 src/
   lib.rs                    # #![forbid(unsafe_code)]; internal-only library target
   types.rs                  # Validated newtypes (RepoSlug, CommitSha, PrNumber, ProviderName, BucketId, ResetDay) & M1A enums
-  error.rs                  # exit_code constants, ValidationError, ConfigError
+  error.rs                  # exit_code constants, ValidationError, ConfigError, StateError (M1A variants)
   clock.rs                  # Clock trait & SystemClock
   env.rs                    # EnvLookup trait & OsEnv
+  quota.rs                  # Shared UTC rolling 1h/7d & monthly reset_day quota math (checked arithmetic)
   config/
     mod.rs                  # UserConfig, LocalProfileConfig, RepoConfig ([local] only), resolve_local_profiles
     validate.rs             # Cross-field validation, NonZeroU32 cap upper bounds, FORBIDDEN_SHELLS
+  local/
+    mod.rs                  # Minimal local module declaration (adapters arrive in Slice 1A.3)
+    state.rs                # LocalState, LocalReservation, FileLocalStore (spawn_blocking File::lock + atomic persist, orphan sweep)
+tests/
+  local_state.rs            # Multi-process locking, unlocked sleep, dead-PID orphan sweep, and manifest invariant tests
 ```
 
-There is no `src/main.rs` binary yet (arrives in Slice 1A.4). PR-only modules (`src/github/`, `src/pr/`), local state/quota (`src/quota.rs`, `src/local/`), and the config compiler (`src/compiler/`) belong to later slices.
+There is no `src/main.rs` binary yet (arrives in Slice 1A.4). Local subprocess execution/adapters (`src/local/{subprocess,coderabbit_cli,command}.rs`, `LocalAdapter`) arrive in Slice 1A.3. PR-only modules (`src/github/`, `src/pr/`) and the config compiler (`src/compiler/`) belong to later slices.
 
 ## Non-Negotiable Invariants
 

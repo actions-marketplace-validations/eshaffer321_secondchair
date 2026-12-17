@@ -1,11 +1,13 @@
 //! Cross-field configuration validation and local shell denylist guardrail.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
 use crate::config::{CONFIG_SCHEMA_VERSION, LocalProfileConfig, RepoConfig, UserConfig};
 use crate::error::ValidationError;
-use crate::types::{MAX_COOLDOWN_MINUTES, MAX_QUOTA_CAP, MIN_COOLDOWN_MINUTES, ProviderName};
+use crate::types::{
+    BucketId, MAX_COOLDOWN_MINUTES, MAX_QUOTA_CAP, MIN_COOLDOWN_MINUTES, ProviderName,
+};
 
 /// Minimum allowed timeout in seconds for local subprocess profiles.
 pub const MIN_LOCAL_TIMEOUT_SECONDS: u64 = 1;
@@ -115,8 +117,33 @@ pub fn validate_user_config(cfg: &UserConfig) -> Result<(), ValidationError> {
         }
     }
 
+    let mut bucket_quotas: BTreeMap<&BucketId, (&ProviderName, &LocalProfileConfig)> =
+        BTreeMap::new();
     for (id, profile) in &cfg.profiles {
         validate_local_profile(id, profile)?;
+        if let Some(&(first_id, first)) = bucket_quotas.get(profile.bucket()) {
+            let mismatch = if first.hourly_cap() != profile.hourly_cap() {
+                Some("hourly_cap")
+            } else if first.rolling_7d_cap() != profile.rolling_7d_cap() {
+                Some("rolling_7d_cap")
+            } else if first.monthly_cap() != profile.monthly_cap() {
+                Some("monthly_cap")
+            } else if first.reset_day() != profile.reset_day() {
+                Some("reset_day")
+            } else {
+                None
+            };
+            if let Some(field) = mismatch {
+                return Err(ValidationError::IncompatibleBucketQuota {
+                    bucket: profile.bucket().clone(),
+                    first_profile: first_id.clone(),
+                    second_profile: id.clone(),
+                    field,
+                });
+            }
+        } else {
+            bucket_quotas.insert(profile.bucket(), (id, profile));
+        }
     }
 
     Ok(())
@@ -587,5 +614,71 @@ mod tests {
             dup_default,
             ConfigError::Validation(ValidationError::DuplicateProfileInOrder { .. })
         ));
+    }
+
+    #[test]
+    fn shared_bucket_profiles_must_agree_on_window_caps_and_reset_day() {
+        // Matching bucket caps/reset_day with distinct credits_per_dispatch and timeout is allowed.
+        let compatible = r#"
+schema_version = 1
+
+[profiles.fast]
+kind = "command"
+bucket = "shared"
+argv = ["claude"]
+hourly_cap = 5
+rolling_7d_cap = 50
+monthly_cap = 100
+reset_day = 15
+credits_per_dispatch = 1
+timeout_seconds = 60
+
+[profiles.deep]
+kind = "command"
+bucket = "shared"
+argv = ["claude"]
+hourly_cap = 5
+rolling_7d_cap = 50
+monthly_cap = 100
+reset_day = 15
+credits_per_dispatch = 3
+timeout_seconds = 900
+"#;
+        assert!(UserConfig::from_toml_str(compatible).is_ok());
+
+        for (expected_field, extra_a, extra_b) in [
+            (
+                "reset_day",
+                "monthly_cap = 1\nreset_day = 1",
+                "monthly_cap = 1\nreset_day = 15",
+            ),
+            ("monthly_cap", "monthly_cap = 1", ""),
+            ("monthly_cap", "monthly_cap = 1", "monthly_cap = 5"),
+            ("hourly_cap", "hourly_cap = 3", "hourly_cap = 5"),
+            ("rolling_7d_cap", "rolling_7d_cap = 10", ""),
+        ] {
+            let toml = format!(
+                "schema_version = 1\n\
+                 [profiles.alpha]\nkind = \"command\"\nbucket = \"shared\"\nargv = [\"claude\"]\n{extra_a}\n\
+                 [profiles.beta]\nkind = \"command\"\nbucket = \"shared\"\nargv = [\"claude\"]\n{extra_b}\n"
+            );
+            let err = UserConfig::from_toml_str(&toml).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "expected exit 2 for {expected_field}");
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Validation(ValidationError::IncompatibleBucketQuota {
+                        ref bucket,
+                        ref first_profile,
+                        ref second_profile,
+                        field,
+                    }) if bucket.as_str() == "shared"
+                        && first_profile.as_str() == "alpha"
+                        && second_profile.as_str() == "beta"
+                        && field == expected_field
+                ),
+                "unexpected error for {expected_field}: {err:?}"
+            );
+        }
     }
 }
