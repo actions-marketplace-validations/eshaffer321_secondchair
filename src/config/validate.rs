@@ -1,0 +1,591 @@
+//! Cross-field configuration validation and local shell denylist guardrail.
+
+use std::collections::BTreeSet;
+use std::num::NonZeroU32;
+
+use crate::config::{CONFIG_SCHEMA_VERSION, LocalProfileConfig, RepoConfig, UserConfig};
+use crate::error::ValidationError;
+use crate::types::{MAX_COOLDOWN_MINUTES, MAX_QUOTA_CAP, MIN_COOLDOWN_MINUTES, ProviderName};
+
+/// Minimum allowed timeout in seconds for local subprocess profiles.
+pub const MIN_LOCAL_TIMEOUT_SECONDS: u64 = 1;
+
+/// Maximum allowed timeout in seconds for local subprocess profiles (2 hours).
+pub const MAX_LOCAL_TIMEOUT_SECONDS: u64 = 7_200;
+
+/// Minimum allowed `max_stdin_bytes` for `command` profiles.
+pub const MIN_MAX_STDIN_BYTES: usize = 1;
+
+/// Maximum allowed `max_stdin_bytes` for `command` profiles (64 MiB).
+pub const MAX_MAX_STDIN_BYTES: usize = 64 * 1024 * 1024;
+
+/// Shell executables rejected as `argv[0]` in trusted user profiles.
+///
+/// This is a guardrail against accidental misuse in the user's own config,
+/// **not** a security boundary against untrusted repositories (the trust
+/// boundary is keeping executable profiles out of `.secondchair.toml`).
+pub const FORBIDDEN_SHELLS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "fish",
+    "ksh",
+    "ash",
+    "csh",
+    "tcsh",
+    "cmd",
+    "cmd.exe",
+    "powershell",
+    "pwsh",
+];
+
+/// Returns `true` if `name` matches `^[A-Z_][A-Z0-9_]*$`.
+#[must_use]
+pub fn is_valid_env_var_name(name: &str) -> bool {
+    let Some((&first, rest)) = name.as_bytes().split_first() else {
+        return false;
+    };
+    (first.is_ascii_uppercase() || first == b'_')
+        && rest
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+/// Returns `true` if `program` (`argv[0]`) resolves to a forbidden shell.
+///
+/// Handles both `/` and `\` path separators, ASCII case folding, and an
+/// optional `.exe` suffix on all platforms.
+#[must_use]
+pub fn is_forbidden_shell(program: &str) -> bool {
+    let basename = extract_program_basename(program);
+    if basename.is_empty() {
+        return false;
+    }
+    let lower = basename.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    FORBIDDEN_SHELLS.contains(&lower.as_str()) || FORBIDDEN_SHELLS.contains(&stem)
+}
+
+fn extract_program_basename(program: &str) -> &str {
+    program
+        .trim()
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+}
+
+/// Validates that a `NonZeroU32` quota cap does not exceed [`MAX_QUOTA_CAP`].
+pub fn validate_quota_cap(field: &str, cap: NonZeroU32) -> Result<(), ValidationError> {
+    if cap.get() > MAX_QUOTA_CAP {
+        Err(ValidationError::CapTooLarge {
+            field: field.to_owned(),
+            value: cap.get(),
+            max: MAX_QUOTA_CAP,
+        })
+    } else {
+        Ok(())
+    }
+}
+
+/// Validates a [`UserConfig`].
+pub fn validate_user_config(cfg: &UserConfig) -> Result<(), ValidationError> {
+    validate_schema_version(cfg.schema_version)?;
+
+    if let Some(ref state_file) = cfg.state_file
+        && (state_file.as_os_str().is_empty() || !state_file.is_absolute())
+    {
+        return Err(ValidationError::InvalidStateFilePath);
+    }
+
+    let mut seen_order = BTreeSet::new();
+    for id in &cfg.default_order {
+        if !seen_order.insert(id) {
+            return Err(ValidationError::DuplicateProfileInOrder {
+                profile: id.clone(),
+                location: "user config default_order".to_owned(),
+            });
+        }
+        if !cfg.profiles.contains_key(id) {
+            return Err(ValidationError::UnknownProfile {
+                profile: id.clone(),
+                location: "user config default_order".to_owned(),
+            });
+        }
+    }
+
+    for (id, profile) in &cfg.profiles {
+        validate_local_profile(id, profile)?;
+    }
+
+    Ok(())
+}
+
+/// Validates a [`RepoConfig`].
+pub fn validate_repo_config(cfg: &RepoConfig) -> Result<(), ValidationError> {
+    validate_schema_version(cfg.schema_version)?;
+
+    if let Some(ref profiles) = cfg.local.profiles {
+        let mut seen = BTreeSet::new();
+        for id in profiles {
+            if !seen.insert(id) {
+                return Err(ValidationError::DuplicateProfileInOrder {
+                    profile: id.clone(),
+                    location: ".secondchair.toml [local].profiles".to_owned(),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_schema_version(version: u32) -> Result<(), ValidationError> {
+    if version == CONFIG_SCHEMA_VERSION {
+        Ok(())
+    } else {
+        Err(ValidationError::UnsupportedSchemaVersion {
+            found: version,
+            expected: CONFIG_SCHEMA_VERSION,
+        })
+    }
+}
+
+fn validate_local_profile(
+    id: &ProviderName,
+    profile: &LocalProfileConfig,
+) -> Result<(), ValidationError> {
+    let argv = profile.argv();
+    let Some(program) = argv.first() else {
+        return Err(ValidationError::EmptyArgv {
+            profile: id.clone(),
+        });
+    };
+    if argv.iter().any(|arg| arg.contains('\0')) {
+        return Err(ValidationError::InvalidArgv {
+            profile: id.clone(),
+            reason: "arguments must not contain NUL bytes",
+        });
+    }
+    let basename = extract_program_basename(program);
+    if basename.is_empty() {
+        return Err(ValidationError::EmptyArgv {
+            profile: id.clone(),
+        });
+    }
+    if is_forbidden_shell(program) {
+        return Err(ValidationError::ShellCommandForbidden {
+            profile: id.clone(),
+            command: basename.to_owned(),
+        });
+    }
+    if program.trim() != program {
+        return Err(ValidationError::InvalidArgv {
+            profile: id.clone(),
+            reason: "executable path must not have leading or trailing whitespace",
+        });
+    }
+
+    if let Some(cap) = profile.hourly_cap() {
+        validate_quota_cap(&format!("profiles.{id}.hourly_cap"), cap)?;
+    }
+    if let Some(cap) = profile.rolling_7d_cap() {
+        validate_quota_cap(&format!("profiles.{id}.rolling_7d_cap"), cap)?;
+    }
+    if let Some(cap) = profile.monthly_cap() {
+        validate_quota_cap(&format!("profiles.{id}.monthly_cap"), cap)?;
+    }
+    validate_quota_cap(
+        &format!("profiles.{id}.credits_per_dispatch"),
+        profile.credits_per_dispatch(),
+    )?;
+
+    let cooldown = profile.cooldown_minutes_fallback();
+    if !(MIN_COOLDOWN_MINUTES..=MAX_COOLDOWN_MINUTES).contains(&cooldown) {
+        return Err(ValidationError::InvalidCooldownRange {
+            field: format!("profiles.{id}.cooldown_minutes_fallback"),
+            value: cooldown,
+            min: MIN_COOLDOWN_MINUTES,
+            max: MAX_COOLDOWN_MINUTES,
+        });
+    }
+
+    let timeout = profile.timeout_seconds();
+    if !(MIN_LOCAL_TIMEOUT_SECONDS..=MAX_LOCAL_TIMEOUT_SECONDS).contains(&timeout) {
+        return Err(ValidationError::InvalidTimeoutRange {
+            field: format!("profiles.{id}.timeout_seconds"),
+            value: timeout,
+            min: MIN_LOCAL_TIMEOUT_SECONDS,
+            max: MAX_LOCAL_TIMEOUT_SECONDS,
+        });
+    }
+
+    if let Some(env_name) = profile.api_key_env()
+        && !is_valid_env_var_name(env_name)
+    {
+        return Err(ValidationError::InvalidEnvVarName {
+            field: format!("profiles.{id}.api_key_env"),
+        });
+    }
+
+    for (idx, env_name) in profile.env_passthrough().iter().enumerate() {
+        if !is_valid_env_var_name(env_name) {
+            return Err(ValidationError::InvalidEnvVarName {
+                field: format!("profiles.{id}.env_passthrough[{idx}]"),
+            });
+        }
+    }
+
+    if let LocalProfileConfig::Command(cmd) = profile {
+        if !(MIN_MAX_STDIN_BYTES..=MAX_MAX_STDIN_BYTES).contains(&cmd.max_stdin_bytes) {
+            return Err(ValidationError::InvalidMaxStdinBytes {
+                profile: id.clone(),
+                value: cmd.max_stdin_bytes,
+                min: MIN_MAX_STDIN_BYTES,
+                max: MAX_MAX_STDIN_BYTES,
+            });
+        }
+        if cmd.rate_limit_exit_codes.contains(&0) {
+            return Err(ValidationError::ZeroRateLimitExitCode {
+                profile: id.clone(),
+            });
+        }
+        if cmd.rate_limit_patterns.iter().any(|p| p.trim().is_empty()) {
+            return Err(ValidationError::EmptyRateLimitPattern {
+                profile: id.clone(),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ConfigError;
+
+    fn command_config(extra: &str) -> String {
+        format!(
+            "schema_version = 1\n[profiles.test]\nkind = \"command\"\nbucket = \"test-bucket\"\n{extra}"
+        )
+    }
+
+    #[test]
+    fn shell_denylist_blocks_all_13_shells_and_path_or_case_variants() {
+        for shell in FORBIDDEN_SHELLS {
+            assert!(is_forbidden_shell(shell), "should block {shell}");
+            assert!(
+                is_forbidden_shell(&format!("/bin/{shell}")),
+                "should block /bin/{shell}"
+            );
+            assert!(
+                is_forbidden_shell(&shell.to_ascii_uppercase()),
+                "should block uppercase {shell}"
+            );
+        }
+
+        for variant in [
+            "/usr/local/bin/zsh",
+            "C:\\Windows\\System32\\cmd.exe",
+            "C:\\Windows\\System32\\CMD.EXE",
+            "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+            "pwsh.exe",
+            "bash.exe",
+            "  bash  ",
+            "/bin/sh/",
+        ] {
+            assert!(is_forbidden_shell(variant), "should block {variant}");
+        }
+
+        for allowed in [
+            "claude",
+            "coderabbit",
+            "/usr/bin/ssh",
+            "/opt/bin/bash-wrapper",
+            "mysh",
+            "fish-tool",
+            "ksh-lint",
+        ] {
+            assert!(!is_forbidden_shell(allowed), "should allow {allowed}");
+        }
+    }
+
+    #[test]
+    fn user_config_rejects_shell_and_empty_argv() {
+        for argv in ["[]", "[\"\"]", "[\"   \"]", "[\"/\"]"] {
+            let err = UserConfig::from_toml_str(&command_config(&format!("argv = {argv}\n")))
+                .unwrap_err();
+            assert_eq!(err.exit_code(), 2);
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Validation(ValidationError::EmptyArgv { .. })
+                ),
+                "argv={argv}, got {err:?}"
+            );
+        }
+
+        let err = UserConfig::from_toml_str(&command_config(
+            "argv = [\"/bin/bash\", \"-c\", \"echo\"]\n",
+        ))
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(matches!(
+            err,
+            ConfigError::Validation(ValidationError::ShellCommandForbidden { ref command, .. })
+                if command == "bash"
+        ));
+
+        let cr_shell = UserConfig::from_toml_str(
+            "schema_version = 1\n[profiles.cr]\nkind = \"coderabbit-cli\"\nbucket = \"cr\"\nargv = [\"sh\"]\n",
+        )
+        .unwrap_err();
+        assert_eq!(cr_shell.exit_code(), 2);
+        assert!(matches!(
+            cr_shell,
+            ConfigError::Validation(ValidationError::ShellCommandForbidden { ref command, .. })
+                if command == "sh"
+        ));
+
+        for bad_key in ["none", "BadName"] {
+            let err = UserConfig::from_toml_str(&format!(
+                "schema_version = 1\n[profiles.{bad_key}]\nkind = \"coderabbit-cli\"\nbucket = \"cr\"\n"
+            ))
+            .unwrap_err();
+            assert_eq!(err.exit_code(), 2, "expected rejection for key {bad_key}");
+        }
+    }
+
+    #[test]
+    fn quota_caps_reject_zero_and_values_over_one_million() {
+        for field in [
+            "hourly_cap",
+            "rolling_7d_cap",
+            "monthly_cap",
+            "credits_per_dispatch",
+        ] {
+            // 0 rejected with ValidationError::ZeroCap and exit code 2.
+            let zero_err = UserConfig::from_toml_str(&command_config(&format!(
+                "argv = [\"claude\"]\n{field} = 0\n"
+            )))
+            .unwrap_err();
+            assert_eq!(zero_err.exit_code(), 2);
+            assert!(
+                matches!(
+                    zero_err,
+                    ConfigError::Validation(ValidationError::ZeroCap { field: ref f })
+                        if f == &format!("profiles.test.{field}")
+                ),
+                "field={field}, err={zero_err:?}"
+            );
+
+            // 1 and 1_000_000 accepted.
+            for ok_val in [1u32, MAX_QUOTA_CAP] {
+                assert!(
+                    UserConfig::from_toml_str(&command_config(&format!(
+                        "argv = [\"claude\"]\n{field} = {ok_val}\n"
+                    )))
+                    .is_ok(),
+                    "expected {field}={ok_val} to pass"
+                );
+            }
+
+            // 1_000_001 rejected with CapTooLarge and exit code 2.
+            let over_err = UserConfig::from_toml_str(&command_config(&format!(
+                "argv = [\"claude\"]\n{field} = 1000001\n"
+            )))
+            .unwrap_err();
+            assert_eq!(over_err.exit_code(), 2);
+            assert!(matches!(
+                over_err,
+                ConfigError::Validation(ValidationError::CapTooLarge {
+                    value: 1_000_001,
+                    max: 1_000_000,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn cooldown_and_timeout_bounds_are_enforced() {
+        assert!(
+            UserConfig::from_toml_str(&command_config(
+                "argv = [\"claude\"]\ncooldown_minutes_fallback = 1\ntimeout_seconds = 1\n"
+            ))
+            .is_ok()
+        );
+        assert!(
+            UserConfig::from_toml_str(&command_config(
+                "argv = [\"claude\"]\ncooldown_minutes_fallback = 1440\ntimeout_seconds = 7200\n"
+            ))
+            .is_ok()
+        );
+
+        for bad_cd in [0u64, 1_441] {
+            let err = UserConfig::from_toml_str(&command_config(&format!(
+                "argv = [\"claude\"]\ncooldown_minutes_fallback = {bad_cd}\n"
+            )))
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                ConfigError::Validation(ValidationError::InvalidCooldownRange { .. })
+            ));
+        }
+
+        for bad_to in [0u64, 7_201] {
+            let err = UserConfig::from_toml_str(&command_config(&format!(
+                "argv = [\"claude\"]\ntimeout_seconds = {bad_to}\n"
+            )))
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                ConfigError::Validation(ValidationError::InvalidTimeoutRange { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn env_var_names_are_validated_without_echoing_secret_values() {
+        for valid in ["API_KEY", "_PRIVATE_1", "A", "ANTHROPIC_API_KEY"] {
+            assert!(is_valid_env_var_name(valid), "expected valid: {valid}");
+        }
+        for invalid in [
+            "",
+            "1_STARTS_WITH_DIGIT",
+            "lowercase",
+            "HAS-DASH",
+            "HAS SPACE",
+            "KEY=VALUE",
+            "sk-ant-api03-secret",
+        ] {
+            assert!(
+                !is_valid_env_var_name(invalid),
+                "expected invalid: {invalid}"
+            );
+        }
+
+        let sentinel = "sk-ant-sentinel-do-not-echo-999";
+        let err = UserConfig::from_toml_str(&command_config(&format!(
+            "argv = [\"claude\"]\napi_key_env = \"{sentinel}\"\n"
+        )))
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(matches!(
+            err,
+            ConfigError::Validation(ValidationError::InvalidEnvVarName { .. })
+        ));
+        let rendered = format!("{err} | {err:?}");
+        assert!(!rendered.contains(sentinel));
+
+        let err_pass = UserConfig::from_toml_str(&command_config(&format!(
+            "argv = [\"claude\"]\nenv_passthrough = [\"{sentinel}\"]\n"
+        )))
+        .unwrap_err();
+        assert!(!format!("{err_pass} | {err_pass:?}").contains(sentinel));
+    }
+
+    #[test]
+    fn command_specific_and_user_level_invariants_are_enforced() {
+        let zero_exit = UserConfig::from_toml_str(&command_config(
+            "argv = [\"claude\"]\nrate_limit_exit_codes = [0]\n",
+        ))
+        .unwrap_err();
+        assert!(matches!(
+            zero_exit,
+            ConfigError::Validation(ValidationError::ZeroRateLimitExitCode { .. })
+        ));
+
+        let empty_pat = UserConfig::from_toml_str(&command_config(
+            "argv = [\"claude\"]\nrate_limit_patterns = [\"  \"]\n",
+        ))
+        .unwrap_err();
+        assert!(matches!(
+            empty_pat,
+            ConfigError::Validation(ValidationError::EmptyRateLimitPattern { .. })
+        ));
+
+        let zero_stdin = UserConfig::from_toml_str(&command_config(
+            "argv = [\"claude\"]\nmax_stdin_bytes = 0\n",
+        ))
+        .unwrap_err();
+        assert!(matches!(
+            zero_stdin,
+            ConfigError::Validation(ValidationError::InvalidMaxStdinBytes { .. })
+        ));
+
+        for bad_state in ["", "local-state.json", "./state.json", "~/x.json"] {
+            let err = UserConfig::from_toml_str(&format!(
+                "schema_version = 1\nstate_file = \"{bad_state}\"\n"
+            ))
+            .unwrap_err();
+            assert_eq!(err.exit_code(), 2, "state_file={bad_state:?}");
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Validation(ValidationError::InvalidStateFilePath)
+                ),
+                "state_file={bad_state:?}, err={err:?}"
+            );
+        }
+
+        #[cfg(not(windows))]
+        assert!(
+            UserConfig::from_toml_str("schema_version = 1\nstate_file = \"/var/tmp/sc.json\"\n")
+                .is_ok()
+        );
+
+        #[cfg(windows)]
+        assert!(
+            UserConfig::from_toml_str(
+                "schema_version = 1\nstate_file = \"C:\\\\secondchair\\\\state.json\"\n"
+            )
+            .is_ok()
+        );
+
+        for bad_argv in [
+            "[\"bash\\u0000\"]",
+            "[\"claude\", \"arg\\u0000\"]",
+            "[\" claude \"]",
+        ] {
+            let err = UserConfig::from_toml_str(&command_config(&format!("argv = {bad_argv}\n")))
+                .unwrap_err();
+            assert_eq!(err.exit_code(), 2, "argv={bad_argv}");
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Validation(ValidationError::InvalidArgv { .. })
+                ),
+                "argv={bad_argv}, err={err:?}"
+            );
+        }
+
+        let bad_version = UserConfig::from_toml_str("schema_version = 99\n").unwrap_err();
+        assert!(matches!(
+            bad_version,
+            ConfigError::Validation(ValidationError::UnsupportedSchemaVersion {
+                found: 99,
+                expected: 1
+            })
+        ));
+
+        let unknown_default =
+            UserConfig::from_toml_str("schema_version = 1\ndefault_order = [\"missing\"]\n")
+                .unwrap_err();
+        assert!(matches!(
+            unknown_default,
+            ConfigError::Validation(ValidationError::UnknownProfile { .. })
+        ));
+
+        let dup_default = UserConfig::from_toml_str(
+            "schema_version = 1\ndefault_order = [\"a\", \"a\"]\n[profiles.a]\nkind = \"coderabbit-cli\"\nbucket = \"b\"\n",
+        )
+        .unwrap_err();
+        assert!(matches!(
+            dup_default,
+            ConfigError::Validation(ValidationError::DuplicateProfileInOrder { .. })
+        ));
+    }
+}

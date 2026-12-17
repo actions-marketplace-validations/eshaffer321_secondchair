@@ -1,0 +1,6 @@
+# Enforce deterministic collection ordering (mandatory in `state` and `compiler`;
+# enabled crate-wide as a fail-closed guardrail via `[lints.clippy]`).
+disallowed-types = [
+  { path = "std::collections::HashMap", reason = "Use BTreeMap for deterministic ordering (required in state and compiler)." },
+  { path = "std::collections::HashSet", reason = "Use BTreeSet for deterministic ordering (required in state and compiler)." },
+]

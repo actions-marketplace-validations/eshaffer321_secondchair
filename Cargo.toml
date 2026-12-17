@@ -1,0 +1,22 @@
+[package]
+name = "secondchair"
+version = "0.1.0-alpha.1"
+edition = "2024"
+rust-version = "1.89"
+description = "Stateful, quota-aware failover router for local and GitHub AI code reviewers"
+publish = false
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+toml = { version = "1.2", features = ["parse", "display", "serde"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+disallowed_types = "deny"
