@@ -293,6 +293,51 @@ pub enum ValidationError {
 
     #[error("the argument `--verbose` cannot be used with `--quiet`")]
     ConflictingVerbosityFlags,
+
+    #[error("duplicate PR provider `{provider}` in provider list")]
+    DuplicateProviderName { provider: ProviderName },
+
+    #[error("PR provider `{provider}` policy does not match adapter `{field}`")]
+    ProviderAdapterMismatch {
+        provider: ProviderName,
+        field: &'static str,
+    },
+
+    #[error("provider `{provider}` uses a local provider kind and cannot run in the PR engine")]
+    LocalProviderNotAllowedInPrEngine { provider: ProviderName },
+
+    /// Intentionally omits the raw rejected value so unexpected secrets or
+    /// control characters never leak into error messages or logs.
+    #[error("invalid PR provider `{provider}` field `{field}`: {reason}")]
+    InvalidProviderField {
+        provider: ProviderName,
+        field: &'static str,
+        reason: &'static str,
+    },
+
+    #[error("invalid `timeout_breaker_threshold`: {value} must be at least 1")]
+    InvalidTimeoutBreakerThreshold { value: u32 },
+
+    #[error("invalid state `max_bytes`: {value} is outside allowed range {min}..={max}")]
+    InvalidStateMaxBytes {
+        value: usize,
+        min: usize,
+        max: usize,
+    },
+
+    #[error(
+        "invalid state `reserve_headroom_bytes`: {value} must be strictly less than {max_exclusive} (`max_bytes / 4`)"
+    )]
+    InvalidReserveHeadroomBytes { value: usize, max_exclusive: usize },
+
+    #[error("at least one PR provider must be configured for dispatch")]
+    NoProvidersConfigured,
+
+    #[error("state store targets repository `{actual}`, expected `{expected}`")]
+    StoreRepositoryMismatch {
+        expected: RepoSlug,
+        actual: RepoSlug,
+    },
 }
 
 impl ValidationError {
@@ -624,6 +669,81 @@ impl StateError {
     #[must_use]
     pub fn process_exit_code(&self) -> ExitCode {
         ExitCode::from(self.exit_code())
+    }
+}
+
+/// Sanitized top-level orchestration error taxonomy (`01 §6`).
+///
+/// Deliberately never retains raw tokens, headers, HTTP bodies, or
+/// `reqwest::Error` values in `Display`, `Debug`, or [`std::error::Error::source`].
+#[derive(Debug, Error)]
+pub enum EngineError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+
+    #[error(transparent)]
+    State(#[from] StateError),
+
+    #[error(transparent)]
+    GitHub(#[from] GitHubError),
+
+    #[error("all configured providers are currently in cooldown or exhausted")]
+    AllExhausted,
+
+    #[error("all configured providers failed transiently")]
+    AllProvidersFailed,
+
+    #[error("authentication or authorization failed")]
+    AuthFailed,
+
+    #[error(
+        "attempt counter {attempt} for PR #{pr_number} exceeds maximum supported marker attempt {max}"
+    )]
+    AttemptLimitExceeded {
+        pr_number: PrNumber,
+        attempt: u32,
+        max: u32,
+    },
+}
+
+impl EngineError {
+    /// Returns `true` when this error represents an authentication or
+    /// authorization failure (exit code `5`).
+    #[must_use]
+    pub const fn is_auth(&self) -> bool {
+        self.exit_code() == exit_code::AUTH
+    }
+
+    /// Returns the numeric CLI exit code for this error (`01 §6`):
+    /// - [`Self::AllExhausted`] → `6`
+    /// - [`Self::AllProvidersFailed`] → `7`
+    /// - [`Self::AuthFailed`] → `5`
+    /// - [`Self::AttemptLimitExceeded`] → `1`
+    /// - Inner `Config` / `State` / `GitHub` errors delegate directly (keeping
+    ///   GitHub auth errors at `5`).
+    #[must_use]
+    pub const fn exit_code(&self) -> u8 {
+        match self {
+            Self::Config(err) => err.exit_code(),
+            Self::State(err) => err.exit_code(),
+            Self::GitHub(err) => err.exit_code(),
+            Self::AllExhausted => exit_code::ALL_EXHAUSTED,
+            Self::AllProvidersFailed => exit_code::ALL_PROVIDERS_FAILED,
+            Self::AuthFailed => exit_code::AUTH,
+            Self::AttemptLimitExceeded { .. } => exit_code::RUNTIME,
+        }
+    }
+
+    /// Returns the `std::process::ExitCode` for this error.
+    #[must_use]
+    pub fn process_exit_code(&self) -> ExitCode {
+        ExitCode::from(self.exit_code())
+    }
+}
+
+impl From<ValidationError> for EngineError {
+    fn from(err: ValidationError) -> Self {
+        Self::Config(ConfigError::Validation(err))
     }
 }
 
@@ -995,5 +1115,47 @@ mod tests {
             rec_msg.contains("gh workflow run secondchair.yml -R acme/repo -f mode=reconcile-all")
         );
         assert!(rec_msg.contains("PR #42"));
+    }
+
+    #[test]
+    fn engine_error_exit_codes_and_delegation() {
+        use std::error::Error as _;
+
+        assert_eq!(EngineError::AllExhausted.exit_code(), 6);
+        assert!(!EngineError::AllExhausted.is_auth());
+        assert_eq!(EngineError::AllProvidersFailed.exit_code(), 7);
+        assert_eq!(EngineError::AuthFailed.exit_code(), 5);
+        assert!(EngineError::AuthFailed.is_auth());
+        assert_eq!(
+            EngineError::AttemptLimitExceeded {
+                pr_number: PrNumber::try_from(1).unwrap(),
+                attempt: 1_000_000,
+                max: 999_999,
+            }
+            .exit_code(),
+            1
+        );
+
+        let gh_auth = EngineError::from(GitHubError::Unauthorized);
+        assert_eq!(gh_auth.exit_code(), 5);
+        assert!(gh_auth.is_auth());
+        assert!(gh_auth.source().is_none());
+
+        let state_auth = EngineError::from(StateError::GitHub(GitHubError::Forbidden {
+            hint: "missing permission",
+        }));
+        assert_eq!(state_auth.exit_code(), 5);
+        assert!(state_auth.is_auth());
+        assert!(state_auth.source().is_none());
+
+        let state_runtime = EngineError::from(StateError::Conflict);
+        assert_eq!(state_runtime.exit_code(), 1);
+        assert!(!state_runtime.is_auth());
+
+        let validation = EngineError::from(ValidationError::DuplicateProviderName {
+            provider: ProviderName::try_from("coderabbit").unwrap(),
+        });
+        assert_eq!(validation.exit_code(), 2);
+        assert!(!validation.is_auth());
     }
 }

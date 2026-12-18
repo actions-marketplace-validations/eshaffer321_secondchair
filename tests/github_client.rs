@@ -2157,6 +2157,39 @@ fn probe_helpers_filter_authenticity_time_commit_and_baselines() {
         check_run_signal_timestamp(&run),
         Some(utc(2026, 12, 18, 12, 0, 11))
     );
+    // Lower-ID preexisting check run at the exact dispatch second is also excluded,
+    // while an in-place update or restart strictly after dispatch is accepted.
+    run.id = 150;
+    run.completed_at = Some(utc(2026, 12, 18, 12, 0, 10));
+    assert!(!matches_check_run(
+        &run,
+        &receipt,
+        "coderabbitai",
+        "coderabbit"
+    ));
+    run.completed_at = Some(utc(2026, 12, 18, 12, 0, 11));
+    assert!(matches_check_run(
+        &run,
+        &receipt,
+        "coderabbitai",
+        "coderabbit"
+    ));
+    run.status = "queued".to_owned();
+    run.started_at = None;
+    run.completed_at = None;
+    assert!(!matches_check_run(
+        &run,
+        &receipt,
+        "coderabbitai",
+        "coderabbit"
+    ));
+    run.started_at = Some(utc(2026, 12, 18, 12, 0, 11));
+    assert!(matches_check_run(
+        &run,
+        &receipt,
+        "coderabbitai",
+        "coderabbit"
+    ));
 
     // Queued check run with neither timestamp set.
     run.id = 201;
@@ -2208,6 +2241,22 @@ fn probe_helpers_filter_authenticity_time_commit_and_baselines() {
         commit_status_signal_timestamp(&st),
         utc(2026, 12, 18, 12, 0, 11)
     );
+    // Lower-ID preexisting commit status at the exact dispatch second is also excluded.
+    st.id = 250;
+    st.updated_at = utc(2026, 12, 18, 12, 0, 10);
+    assert!(!matches_commit_status(
+        &st,
+        &receipt,
+        "sourcery-ai[bot]",
+        "Sourcery review"
+    ));
+    st.updated_at = utc(2026, 12, 18, 12, 0, 11);
+    assert!(matches_commit_status(
+        &st,
+        &receipt,
+        "sourcery-ai[bot]",
+        "Sourcery review"
+    ));
     // Context comparison is exact (case-sensitive).
     assert!(!matches_commit_status(
         &st,

@@ -123,9 +123,14 @@ pub fn review_signal_timestamp(review: &GhPullReview) -> Option<DateTime<Utc>> {
 /// Returns `true` when `run` passes authenticity, `head_sha`, temporal, and
 /// `baseline_check_run_id` filters for `receipt` (`04 §1.2`).
 ///
-/// When `baseline_check_run_id == Some(bid)`, a matching `id == bid` is allowed
-/// only if `completed_at` is `Some(c)` and strictly `floor(c) > floor(dispatched_at)`
-/// (in-place update after re-dispatch).
+/// When `baseline_check_run_id == Some(bid)`, `bid` acts as an upper-bound
+/// watermark covering all preexisting check runs (`id <= bid`, because `bid` is
+/// captured as the maximum observed ID prior to re-dispatch — guaranteeing
+/// every preexisting same-second run is excluded even without assuming GitHub
+/// IDs are strictly monotonic, which remains unverified pending M0 in `05 §3`).
+/// A run with `id <= bid` is still accepted if it was legitimately updated or
+/// restarted strictly after dispatch (`floor(completed_at) > floor(dispatched_at)`,
+/// or `floor(started_at) > floor(dispatched_at)` when still incomplete).
 #[must_use]
 pub fn matches_check_run(
     run: &GhCheckRun,
@@ -146,7 +151,10 @@ pub fn matches_check_run(
             if completed_sec < dispatched {
                 return false;
             }
-            if receipt.baseline_check_run_id == Some(run.id) && completed_sec <= dispatched {
+            if let Some(bid) = receipt.baseline_check_run_id
+                && run.id <= bid
+                && completed_sec <= dispatched
+            {
                 return false;
             }
             true
@@ -157,7 +165,10 @@ pub fn matches_check_run(
             {
                 return false;
             }
-            if receipt.baseline_check_run_id == Some(run.id) {
+            if let Some(bid) = receipt.baseline_check_run_id
+                && run.id <= bid
+                && run.started_at.is_none_or(|s| floor_second(s) <= dispatched)
+            {
                 return false;
             }
             true
@@ -175,7 +186,9 @@ pub fn check_run_signal_timestamp(run: &GhCheckRun) -> Option<DateTime<Utc>> {
 /// Returns `true` when `status` passes authenticity, `sha`, temporal, and
 /// `baseline_status_id` filters for `receipt` (`04 §1.2`).
 ///
-/// When `baseline_status_id == Some(bid)`, `id == bid` is accepted only if
+/// When `baseline_status_id == Some(bid)`, any preexisting status (`id <= bid`,
+/// captured as the maximum observed ID prior to re-dispatch; full ID
+/// monotonicity remains unverified pending M0 in `05 §3`) is accepted only if
 /// `floor(updated_at) > floor(dispatched_at)`.
 #[must_use]
 pub fn matches_commit_status(
@@ -195,7 +208,10 @@ pub fn matches_commit_status(
     if updated < dispatched {
         return false;
     }
-    if receipt.baseline_status_id == Some(status.id) && updated <= dispatched {
+    if let Some(bid) = receipt.baseline_status_id
+        && status.id <= bid
+        && updated <= dispatched
+    {
         return false;
     }
     true

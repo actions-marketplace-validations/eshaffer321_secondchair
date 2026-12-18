@@ -1,16 +1,20 @@
 //! Remote PR review routing contracts, state, compaction, pure transitions,
-//! GitHub Actions variable storage, and shared probe helpers.
+//! GitHub Actions variable storage, shared probe helpers, orchestration loops
+//! (`dispatch`, `reconcile`), and the `coderabbit` comment-only adapter.
 //!
-//! Orchestration loops (`dispatch`, `reconcile`) and vendor adapters
-//! (`coderabbit`, `greptile`) are added in Slices 1B.3–1B.4.
+//! The `greptile` REST API v1 adapter is added in Slice 1B.4.
 
+pub mod coderabbit;
 pub mod compact;
+pub mod dispatch;
 pub mod duration;
 pub mod github_var;
 pub mod probe_helpers;
+pub mod reconcile;
 pub mod state;
 pub mod transitions;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -19,21 +23,41 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize, Serializer};
+use tracing::debug;
 
+use crate::config::validate::validate_quota_cap;
 use crate::env::EnvLookup;
+use crate::error::{GitHubError, ValidationError};
 use crate::github::{
-    GhCheckRun, GhCommitStatus, GhIssueComment, GhPullReview, GitHubReadClient, GitHubWriteClient,
+    GhCheckRun, GhCommitStatus, GhIssueComment, GhPullRequest, GhPullReview, GitHubReadClient,
+    GitHubWriteClient, MarkerTrustPolicy,
 };
+use crate::pr::compact::{CompactionConfig, MAX_MAX_BYTES, MIN_MAX_BYTES};
 use crate::pr::state::{
     PendingReceipt, classify_billing_inactive_reason, classify_config_error_reason,
     classify_evidence_phrase, classify_in_progress_evidence, classify_ineligible_reason,
     classify_noop_reason, classify_quota_reason, classify_transient_reason,
     classify_uncertain_reason,
 };
+use crate::pr::transitions::{ProviderPolicy, RoutingPolicy, TransitionContext};
+use crate::quota::QuotaLimits;
 use crate::types::{
-    CommitSha, CooldownKind, LimitScope, PrNumber, ProviderKind, ProviderName, RepoSlug,
-    TriggerMode,
+    CommitSha, CooldownKind, LimitScope, MAX_COOLDOWN_MINUTES, MIN_COOLDOWN_MINUTES, PrNumber,
+    ProviderKind, ProviderName, RepoSlug, TriggerMode,
 };
+
+/// Minimum allowed waiting timeout in seconds for remote PR routing (`02 §4`).
+pub const MIN_PR_TIMEOUT_SECONDS: u64 = 30;
+
+/// Minimum allowed `hard_timeout_seconds` for remote PR routing (`02 §4`).
+pub const MIN_HARD_TIMEOUT_SECONDS: u64 = 60;
+
+/// Maximum allowed `hard_timeout_seconds` for remote PR routing (`02 §4`).
+pub const MAX_HARD_TIMEOUT_SECONDS: u64 = 7_200;
+
+/// Canonical exhaustion notification comment body posted (with a `provider=none`
+/// marker on line 2) when `post_exhausted_comment = true` (`04 §1.1`).
+pub const EXHAUSTED_COMMENT_BODY: &str = "All configured AI reviewers are currently in cooldown or exhausted for this commit. `secondchair` will not retry automatically; push a new commit or run a manual workflow dispatch once a provider's cooldown clears.";
 
 /// Context supplied to [`PrAdapter::trigger`] when dispatching one review attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -617,4 +641,484 @@ pub struct ReconcileItemError {
 pub struct ReconcileBatchReport {
     pub results: Vec<ReconcileOutcome>,
     pub errors: Vec<ReconcileItemError>,
+}
+
+/// Struct-driven PR dispatch trigger and filter configuration mirroring
+/// `[triggers.dispatch]` in `02 §3`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrDispatchTriggerConfig {
+    pub on_open: bool,
+    pub on_synchronize: bool,
+    pub on_reopened: bool,
+    pub on_ready_for_review: bool,
+    pub drafts: bool,
+    pub forks: bool,
+    pub ignore_authors: Vec<String>,
+    pub ignore_labels: Vec<String>,
+    pub include_base_branches: Vec<String>,
+    pub ignore_base_branches: Vec<String>,
+}
+
+impl Default for PrDispatchTriggerConfig {
+    fn default() -> Self {
+        Self {
+            on_open: true,
+            on_synchronize: true,
+            on_reopened: false,
+            on_ready_for_review: true,
+            drafts: false,
+            forks: false,
+            ignore_authors: vec!["dependabot[bot]".to_owned(), "renovate[bot]".to_owned()],
+            ignore_labels: vec!["secondchair-ignore".to_owned(), "no-ai-review".to_owned()],
+            include_base_branches: Vec::new(),
+            ignore_base_branches: Vec::new(),
+        }
+    }
+}
+
+/// Struct-driven PR routing configuration wrapping [`RoutingPolicy`] with
+/// marker-recovery and exhaustion-comment flags (`02 §3`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrEngineRoutingConfig {
+    pub policy: RoutingPolicy,
+    pub comment_marker_idempotency: bool,
+    pub trusted_marker_authors: Vec<String>,
+    pub post_exhausted_comment: bool,
+}
+
+impl Default for PrEngineRoutingConfig {
+    fn default() -> Self {
+        Self {
+            policy: RoutingPolicy::default(),
+            comment_marker_idempotency: true,
+            trusted_marker_authors: Vec::new(),
+            post_exhausted_comment: false,
+        }
+    }
+}
+
+/// Validated pairing of a [`ProviderPolicy`] and its matching [`PrAdapter`].
+///
+/// Guarantees that `policy.kind` is a remote PR provider kind and that
+/// `policy.{name, kind, trigger_mode}` agree with `adapter.{name, kind, trigger_mode}`.
+#[derive(Clone)]
+pub struct ConfiguredPrProvider {
+    policy: ProviderPolicy,
+    adapter: Arc<dyn PrAdapter>,
+}
+
+impl ConfiguredPrProvider {
+    /// Constructs a validated [`ConfiguredPrProvider`].
+    pub fn new(
+        policy: ProviderPolicy,
+        adapter: Arc<dyn PrAdapter>,
+    ) -> Result<Self, ValidationError> {
+        validate_provider_adapter_pair(&policy, adapter.as_ref())?;
+        Ok(Self { policy, adapter })
+    }
+
+    /// Returns the provider's routing and quota policy.
+    #[must_use]
+    pub const fn policy(&self) -> &ProviderPolicy {
+        &self.policy
+    }
+
+    /// Returns the paired [`PrAdapter`].
+    #[must_use]
+    pub fn adapter(&self) -> &Arc<dyn PrAdapter> {
+        &self.adapter
+    }
+}
+
+impl fmt::Debug for ConfiguredPrProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfiguredPrProvider")
+            .field("policy", &self.policy)
+            .field("adapter", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Struct-driven configuration shared by [`dispatch`] and [`reconcile`].
+#[derive(Debug, Clone, Default)]
+pub struct PrEngineConfig {
+    pub routing: PrEngineRoutingConfig,
+    pub triggers: PrDispatchTriggerConfig,
+    pub compaction: CompactionConfig,
+    pub providers: Vec<ConfiguredPrProvider>,
+}
+
+impl PrEngineConfig {
+    /// Constructs and validates a [`PrEngineConfig`].
+    pub fn new(
+        routing: PrEngineRoutingConfig,
+        triggers: PrDispatchTriggerConfig,
+        compaction: CompactionConfig,
+        providers: Vec<ConfiguredPrProvider>,
+    ) -> Result<Self, ValidationError> {
+        let cfg = Self {
+            routing,
+            triggers,
+            compaction,
+            providers,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validates routing bounds, compaction bounds, provider-adapter alignment,
+    /// provider policy bounds, and uniqueness of `ProviderName` (`02 §4`).
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        let routing = &self.routing.policy;
+        if !(MIN_PR_TIMEOUT_SECONDS..=MAX_HARD_TIMEOUT_SECONDS).contains(&routing.timeout_seconds) {
+            return Err(ValidationError::InvalidTimeoutRange {
+                field: "routing.timeout_seconds".to_owned(),
+                value: routing.timeout_seconds,
+                min: MIN_PR_TIMEOUT_SECONDS,
+                max: MAX_HARD_TIMEOUT_SECONDS,
+            });
+        }
+        let hard_min = MIN_HARD_TIMEOUT_SECONDS.max(routing.timeout_seconds);
+        if !(hard_min..=MAX_HARD_TIMEOUT_SECONDS).contains(&routing.hard_timeout_seconds) {
+            return Err(ValidationError::InvalidTimeoutRange {
+                field: "routing.hard_timeout_seconds".to_owned(),
+                value: routing.hard_timeout_seconds,
+                min: hard_min,
+                max: MAX_HARD_TIMEOUT_SECONDS,
+            });
+        }
+        if routing.timeout_breaker_threshold == 0 {
+            return Err(ValidationError::InvalidTimeoutBreakerThreshold {
+                value: routing.timeout_breaker_threshold,
+            });
+        }
+        if !(MIN_COOLDOWN_MINUTES..=MAX_COOLDOWN_MINUTES)
+            .contains(&routing.timeout_cooldown_minutes)
+        {
+            return Err(ValidationError::InvalidCooldownRange {
+                field: "routing.timeout_cooldown_minutes".to_owned(),
+                value: routing.timeout_cooldown_minutes,
+                min: MIN_COOLDOWN_MINUTES,
+                max: MAX_COOLDOWN_MINUTES,
+            });
+        }
+
+        if !(MIN_MAX_BYTES..=MAX_MAX_BYTES).contains(&self.compaction.max_bytes) {
+            return Err(ValidationError::InvalidStateMaxBytes {
+                value: self.compaction.max_bytes,
+                min: MIN_MAX_BYTES,
+                max: MAX_MAX_BYTES,
+            });
+        }
+        let max_headroom_exclusive = self.compaction.max_bytes / 4;
+        if self.compaction.reserve_headroom_bytes >= max_headroom_exclusive {
+            return Err(ValidationError::InvalidReserveHeadroomBytes {
+                value: self.compaction.reserve_headroom_bytes,
+                max_exclusive: max_headroom_exclusive,
+            });
+        }
+
+        let mut seen = BTreeSet::new();
+        for entry in &self.providers {
+            let policy = entry.policy();
+            validate_provider_adapter_pair(policy, entry.adapter().as_ref())?;
+            if !seen.insert(&policy.name) {
+                return Err(ValidationError::DuplicateProviderName {
+                    provider: policy.name.clone(),
+                });
+            }
+            validate_provider_policy(policy, routing)?;
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn quota_limits_map(&self) -> BTreeMap<ProviderName, QuotaLimits> {
+        self.providers
+            .iter()
+            .map(|p| (p.policy().name.clone(), p.policy().limits))
+            .collect()
+    }
+
+    pub(crate) fn find_provider(&self, name: &ProviderName) -> Option<&ConfiguredPrProvider> {
+        self.providers.iter().find(|p| &p.policy().name == name)
+    }
+
+    pub(crate) fn transition_context<'a>(
+        &'a self,
+        configured_providers: &'a BTreeMap<ProviderName, QuotaLimits>,
+        now: DateTime<Utc>,
+        dry_run: bool,
+    ) -> TransitionContext<'a> {
+        TransitionContext {
+            configured_providers,
+            routing: &self.routing.policy,
+            compaction: &self.compaction,
+            now,
+            dry_run,
+        }
+    }
+}
+
+fn validate_provider_adapter_pair(
+    policy: &ProviderPolicy,
+    adapter: &dyn PrAdapter,
+) -> Result<(), ValidationError> {
+    if policy.kind.is_local() {
+        return Err(ValidationError::LocalProviderNotAllowedInPrEngine {
+            provider: policy.name.clone(),
+        });
+    }
+    if &policy.name != adapter.name() {
+        return Err(ValidationError::ProviderAdapterMismatch {
+            provider: policy.name.clone(),
+            field: "name",
+        });
+    }
+    if policy.kind != adapter.kind() {
+        return Err(ValidationError::ProviderAdapterMismatch {
+            provider: policy.name.clone(),
+            field: "kind",
+        });
+    }
+    if policy.trigger_mode != adapter.trigger_mode() {
+        return Err(ValidationError::ProviderAdapterMismatch {
+            provider: policy.name.clone(),
+            field: "trigger_mode",
+        });
+    }
+    Ok(())
+}
+
+fn validate_provider_policy(
+    policy: &ProviderPolicy,
+    routing: &RoutingPolicy,
+) -> Result<(), ValidationError> {
+    let name = &policy.name;
+    if !(MIN_COOLDOWN_MINUTES..=MAX_COOLDOWN_MINUTES).contains(&policy.cooldown_minutes_fallback) {
+        return Err(ValidationError::InvalidCooldownRange {
+            field: format!("providers.{name}.cooldown_minutes_fallback"),
+            value: policy.cooldown_minutes_fallback,
+            min: MIN_COOLDOWN_MINUTES,
+            max: MAX_COOLDOWN_MINUTES,
+        });
+    }
+    if let Some(cap) = policy.limits.hourly_cap {
+        validate_quota_cap(&format!("providers.{name}.hourly_cap"), cap)?;
+    }
+    if let Some(cap) = policy.limits.rolling_7d_cap {
+        validate_quota_cap(&format!("providers.{name}.rolling_7d_cap"), cap)?;
+    }
+    if let Some(cap) = policy.limits.monthly_cap {
+        validate_quota_cap(&format!("providers.{name}.monthly_cap"), cap)?;
+    }
+    validate_quota_cap(
+        &format!("providers.{name}.credits_per_dispatch"),
+        policy.limits.credits_per_dispatch,
+    )?;
+    if let Some(timeout) = policy.timeout_seconds
+        && !(MIN_PR_TIMEOUT_SECONDS..=routing.hard_timeout_seconds).contains(&timeout)
+    {
+        return Err(ValidationError::InvalidTimeoutRange {
+            field: format!("providers.{name}.timeout_seconds"),
+            value: timeout,
+            min: MIN_PR_TIMEOUT_SECONDS,
+            max: routing.hard_timeout_seconds,
+        });
+    }
+    Ok(())
+}
+
+/// Static reason a pull request matched a skip rule (`02 §3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PrSkipRuleReason {
+    PrMerged,
+    PrClosed,
+    Draft,
+    Fork,
+    IgnoredAuthor,
+    IgnoredLabel,
+    BaseBranchNotIncluded,
+    BaseBranchIgnored,
+    EventActionDisabled,
+    EventActionUnsupported,
+}
+
+impl PrSkipRuleReason {
+    /// Returns the canonical snake_case static reason string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PrMerged => "pr_merged",
+            Self::PrClosed => "pr_closed",
+            Self::Draft => "pr_draft",
+            Self::Fork => "pr_fork",
+            Self::IgnoredAuthor => "author_ignored",
+            Self::IgnoredLabel => "label_ignored",
+            Self::BaseBranchNotIncluded => "base_branch_not_included",
+            Self::BaseBranchIgnored => "base_branch_ignored",
+            Self::EventActionDisabled => "event_action_disabled",
+            Self::EventActionUnsupported => "event_action_unsupported",
+        }
+    }
+}
+
+/// Evaluates live pull request skip rules (without `event_action`), shared by
+/// both [`dispatch`] and [`reconcile`].
+///
+/// Treats `pr.author == None` safely against `ignore_authors`, and compares
+/// logins and labels ASCII case-insensitively (base branches match strictly).
+#[must_use]
+pub fn evaluate_live_pr_skip_rules(
+    pr: &GhPullRequest,
+    triggers: &PrDispatchTriggerConfig,
+) -> Option<PrSkipRuleReason> {
+    if pr.merged {
+        return Some(PrSkipRuleReason::PrMerged);
+    }
+    if !pr.is_open() {
+        return Some(PrSkipRuleReason::PrClosed);
+    }
+    if pr.draft && !triggers.drafts {
+        return Some(PrSkipRuleReason::Draft);
+    }
+    if pr.is_fork && !triggers.forks {
+        return Some(PrSkipRuleReason::Fork);
+    }
+    if let Some(author) = &pr.author
+        && !author.login.is_empty()
+        && triggers.ignore_authors.iter().any(|ignored| {
+            let trimmed = ignored.trim();
+            !trimmed.is_empty() && author.login.eq_ignore_ascii_case(trimmed)
+        })
+    {
+        return Some(PrSkipRuleReason::IgnoredAuthor);
+    }
+    if pr.labels.iter().any(|label| {
+        triggers
+            .ignore_labels
+            .iter()
+            .any(|ignored| !ignored.is_empty() && label.eq_ignore_ascii_case(ignored))
+    }) {
+        return Some(PrSkipRuleReason::IgnoredLabel);
+    }
+    if !triggers.include_base_branches.is_empty()
+        && !triggers
+            .include_base_branches
+            .iter()
+            .any(|branch| branch == &pr.base_ref)
+    {
+        return Some(PrSkipRuleReason::BaseBranchNotIncluded);
+    }
+    if triggers
+        .ignore_base_branches
+        .iter()
+        .any(|branch| branch == &pr.base_ref)
+    {
+        return Some(PrSkipRuleReason::BaseBranchIgnored);
+    }
+    None
+}
+
+/// Evaluates a GitHub `pull_request` event action against `triggers`.
+///
+/// `None` represents a manual dispatch and is always permitted.
+#[must_use]
+pub fn evaluate_event_action_skip(
+    event_action: Option<&str>,
+    triggers: &PrDispatchTriggerConfig,
+) -> Option<PrSkipRuleReason> {
+    let action = event_action?;
+    match action {
+        "opened" => (!triggers.on_open).then_some(PrSkipRuleReason::EventActionDisabled),
+        "synchronize" => {
+            (!triggers.on_synchronize).then_some(PrSkipRuleReason::EventActionDisabled)
+        }
+        "reopened" => (!triggers.on_reopened).then_some(PrSkipRuleReason::EventActionDisabled),
+        "ready_for_review" => {
+            (!triggers.on_ready_for_review).then_some(PrSkipRuleReason::EventActionDisabled)
+        }
+        _ => Some(PrSkipRuleReason::EventActionUnsupported),
+    }
+}
+
+/// Evaluates full `dispatch` skip rules (live PR checks followed by `event_action`).
+#[must_use]
+pub fn evaluate_dispatch_skip_rules(
+    pr: &GhPullRequest,
+    event_action: Option<&str>,
+    triggers: &PrDispatchTriggerConfig,
+) -> Option<PrSkipRuleReason> {
+    evaluate_live_pr_skip_rules(pr, triggers)
+        .or_else(|| evaluate_event_action_skip(event_action, triggers))
+}
+
+/// Resolves the [`MarkerTrustPolicy`] for comment-marker recovery (`03 §6`).
+///
+/// Calls `github_write.get_authenticated_user()` once when
+/// `routing.comment_marker_idempotency` is `true`, treating
+/// [`GitHubError::Forbidden`] as `None` (expected for GitHub App installation
+/// tokens) so only `routing.trusted_marker_authors` are trusted. Fails closed
+/// when empty.
+pub async fn resolve_marker_trust_policy(
+    github_write: &dyn GitHubWriteClient,
+    routing: &PrEngineRoutingConfig,
+) -> Result<MarkerTrustPolicy, GitHubError> {
+    if !routing.comment_marker_idempotency {
+        return Ok(MarkerTrustPolicy::default());
+    }
+    let authenticated_user = match github_write.get_authenticated_user().await {
+        Ok(user) => Some(user),
+        Err(GitHubError::Forbidden { .. }) => {
+            debug!(
+                endpoint = "get_authenticated_user",
+                "GET /user returned 403 Forbidden (expected for GitHub App installation tokens); falling back to routing.trusted_marker_authors"
+            );
+            None
+        }
+        Err(err) => return Err(err),
+    };
+    Ok(MarkerTrustPolicy::from_authenticated_user(
+        authenticated_user.as_ref(),
+        routing.trusted_marker_authors.iter().cloned(),
+    ))
+}
+
+/// Per-invocation lazy cache around [`resolve_marker_trust_policy`] so
+/// `GET /user` is issued at most once across batched reconciles and cascades,
+/// caching both `Ok` policies and `Err` failures.
+#[derive(Debug, Default)]
+pub(crate) struct MarkerTrustCache {
+    resolved: Option<Result<MarkerTrustPolicy, GitHubError>>,
+}
+
+impl MarkerTrustCache {
+    pub(crate) async fn get_or_resolve(
+        &mut self,
+        github_write: &dyn GitHubWriteClient,
+        routing: &PrEngineRoutingConfig,
+    ) -> Result<&MarkerTrustPolicy, GitHubError> {
+        if self.resolved.is_none() {
+            self.resolved = Some(resolve_marker_trust_policy(github_write, routing).await);
+        }
+        match self.resolved.as_ref().expect("populated above") {
+            Ok(policy) => Ok(policy),
+            Err(err) => Err(err.clone()),
+        }
+    }
+}
+
+/// Ensures `store` targets the exact repository passed to `dispatch` / `reconcile`
+/// before any network call or `revision == 0` state initialization occurs.
+pub(crate) fn validate_store_repo(
+    repo: &RepoSlug,
+    store: &github_var::GithubActionsVarStore,
+) -> Result<(), ValidationError> {
+    if store.repo() != repo {
+        return Err(ValidationError::StoreRepositoryMismatch {
+            expected: repo.clone(),
+            actual: store.repo().clone(),
+        });
+    }
+    Ok(())
 }
