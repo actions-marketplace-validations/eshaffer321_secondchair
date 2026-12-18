@@ -272,10 +272,10 @@ impl ConfigError {
     }
 }
 
-/// Errors returned when loading, locking, parsing, or persisting local state (exit code `1`).
+/// Errors returned when loading, locking, parsing, compacting, or persisting state (exit code `1`).
 ///
-/// Remote PR state variants (`Conflict`, `RepositoryMismatch`, `BudgetExceeded`,
-/// `GitHub`) are deferred until Milestone 1B.
+/// Network/store variants (`Conflict`, `GitHub(GitHubError)`) are deferred until
+/// Slice 1B.2 (`GithubActionsVarStore`).
 #[derive(Debug, Error)]
 pub enum StateError {
     #[error("state file I/O error at {}: {source}", path.display())]
@@ -319,6 +319,12 @@ pub enum StateError {
 
     #[error("unsupported state schema_version {0}: expected 1")]
     UnsupportedSchemaVersion(u32),
+
+    #[error("state repository_id mismatch: expected {expected}, found {actual}")]
+    RepositoryMismatch { expected: u64, actual: u64 },
+
+    #[error("state exceeds size budget: {bytes} bytes (max {max_bytes} bytes)")]
+    BudgetExceeded { bytes: usize, max_bytes: usize },
 
     /// Returned when a `spawn_blocking` state operation is cancelled or panics.
     ///
@@ -434,6 +440,7 @@ fn sanitize_json_error(err: &serde_json::Error) -> &'static str {
 }
 
 fn sanitize_serde_data_message(msg: &str) -> Option<&'static str> {
+    let msg = msg.strip_prefix("state JSON error: ").unwrap_or(msg);
     if msg.starts_with("missing field `schema_version`") {
         return Some("missing required field `schema_version`");
     }
@@ -463,6 +470,21 @@ fn sanitize_serde_data_message(msg: &str) -> Option<&'static str> {
     }
     if msg.starts_with("missing field `credits`") {
         return Some("missing required field `credits`");
+    }
+    if msg.starts_with("missing field `repository_id`") {
+        return Some("missing required field `repository_id`");
+    }
+    if msg.starts_with("missing field `revision`") {
+        return Some("missing required field `revision`");
+    }
+    if msg.starts_with("missing field `providers`") {
+        return Some("missing required field `providers`");
+    }
+    if msg.starts_with("missing field `pending_dispatches`") {
+        return Some("missing required field `pending_dispatches`");
+    }
+    if msg.starts_with("missing field `attempt_ledger`") {
+        return Some("missing required field `attempt_ledger`");
     }
 
     let mapped = if msg.starts_with("missing field ") {
@@ -510,9 +532,42 @@ fn sanitize_serde_data_message(msg: &str) -> Option<&'static str> {
     } else if msg.starts_with("unsupported state schema_version ") {
         "unsupported state schema_version"
     } else {
-        return None;
+        sanitize_pr_state_validation_message(msg)?
     };
     Some(mapped)
+}
+
+fn sanitize_pr_state_validation_message(msg: &str) -> Option<&'static str> {
+    let msg = msg.strip_prefix("state JSON error: ").unwrap_or(msg);
+    const ALLOWED: &[&str] = &[
+        "exhausted_reason requires exhausted_until",
+        "stored reason must be an allowlisted static or vendor-enum phrase",
+        "stored reason must be non-empty and at most 160 ASCII-printable characters",
+        "PR author login must be non-empty, lowercase ASCII without whitespace, and at most 128 characters",
+        "cleared_before_attempt key must be formatted as `<pr>:<sha>`",
+        "cleared_before_attempt watermark must be at least 1",
+        "pending dispatch map key does not match receipt pr_number",
+        "pending receipt attempt must be at least 1",
+        "pending receipt attempt_id does not match `pr<n>-<sha8>-a<attempt>`",
+        "pending receipt charged_credits must be zero when charged_window_start is unset",
+        "pending receipt charged_window_start must be 00:00:00Z on day 1..=28",
+        "pending receipt remote_review_id must be non-empty ASCII without whitespace and at most 160 characters",
+        "pending receipt provider_kind must be a remote PR provider kind",
+        "pending receipt has no matching attempt_ledger entry",
+        "pending receipt attempt exceeds attempt_ledger last_attempt",
+        "pending receipt provider missing from attempt_ledger attempted_providers",
+        "pending receipt cannot coexist with completed or terminal ledger entry",
+        "duplicate (pr_number, sha) entry in attempt_ledger",
+        "duplicate provider in attempt_ledger attempted_providers",
+        "attempt_ledger cannot set both completed_provider and terminal_state",
+        "attempt_ledger last_attempt must be at least 1 when providers were attempted, completed, or terminated",
+        "reconcile policy provider does not match receipt provider",
+        "trigger policy provider does not match receipt provider",
+    ];
+    ALLOWED
+        .iter()
+        .copied()
+        .find(|&prefix| msg.starts_with(prefix))
 }
 
 fn display_path_suffix(path: &Option<PathBuf>) -> String {
@@ -572,7 +627,7 @@ mod tests {
         let rendered = format!("{err} | {err:?}");
         assert!(!rendered.contains(sentinel), "leaked sentinel: {rendered}");
 
-        let variants: [StateError; 5] = [
+        let variants: [StateError; 7] = [
             StateError::Io {
                 path: PathBuf::from("/tmp/state.json"),
                 source: std::io::Error::other("io"),
@@ -585,6 +640,14 @@ mod tests {
                 path: PathBuf::from("/tmp/state.json"),
             },
             StateError::UnsupportedSchemaVersion(99),
+            StateError::RepositoryMismatch {
+                expected: 123,
+                actual: 456,
+            },
+            StateError::BudgetExceeded {
+                bytes: 45_000,
+                max_bytes: 44_000,
+            },
             StateError::BlockingTask {
                 reason: "blocking state operation panicked",
             },

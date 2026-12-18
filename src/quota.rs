@@ -6,16 +6,82 @@
 //! remain compact and rolling boundaries match `checked_add_signed`.
 
 use std::num::NonZeroU32;
+use std::time::Duration;
 
 use chrono::{DateTime, Datelike, NaiveDate, TimeDelta, Timelike, Utc};
 
-use crate::types::ResetDay;
+use crate::types::{LimitScope, MAX_COOLDOWN_MINUTES, ResetDay};
 
 /// Duration of the rolling 1-hour quota window (`3_600` seconds).
 pub const ONE_HOUR: TimeDelta = TimeDelta::hours(1);
 
 /// Duration of the rolling 7-day quota window (`604_800` seconds).
 pub const SEVEN_DAYS: TimeDelta = TimeDelta::days(7);
+
+/// Upper bound on `retry_after` for rolling-window and fair-use limits (24 hours).
+pub const MAX_ROLLING_RETRY_AFTER_SECONDS: u64 = MAX_COOLDOWN_MINUTES * 60;
+
+/// Upper bound on `retry_after` for billing-cycle limits (31 days).
+pub const MAX_BILLING_RETRY_AFTER_SECONDS: u64 = 31 * 24 * 60 * 60;
+
+/// Rounds `delay` up to whole seconds (saturating at `u64::MAX`).
+#[must_use]
+pub const fn ceil_duration_seconds(delay: Duration) -> u64 {
+    delay
+        .as_secs()
+        .saturating_add(if delay.subsec_nanos() > 0 { 1 } else { 0 })
+}
+
+/// Rounds `delay` up to whole seconds and clamps it to the maximum allowed for
+/// `scope` (`24 h` for rolling/fair-use, `31 d` for billing-cycle).
+#[must_use]
+pub fn clamped_retry_after_seconds(delay: Duration, scope: LimitScope) -> u64 {
+    let max_secs = match scope {
+        LimitScope::BillingCycle => MAX_BILLING_RETRY_AFTER_SECONDS,
+        LimitScope::RollingWindow | LimitScope::FairUse => MAX_ROLLING_RETRY_AFTER_SECONDS,
+    };
+    ceil_duration_seconds(delay).min(max_secs)
+}
+
+/// Computes the whole-second UTC expiration timestamp for a rate-limit or
+/// billing-cycle cooldown given `retry_after`, `scope`, `reset_day`, and a
+/// fallback cooldown in minutes (`1..=1440`).
+///
+/// Returns `None` only if computing the target timestamp overflows `DateTime<Utc>`.
+#[must_use]
+pub fn compute_rate_limit_until(
+    now: DateTime<Utc>,
+    scope: LimitScope,
+    retry_after: Option<Duration>,
+    reset_day: ResetDay,
+    cooldown_minutes_fallback: u64,
+) -> Option<DateTime<Utc>> {
+    let now_sec = truncate_seconds(now);
+    let max_minutes = i64::try_from(MAX_COOLDOWN_MINUTES).unwrap_or(1_440);
+    let fallback_minutes = i64::try_from(cooldown_minutes_fallback)
+        .unwrap_or(max_minutes)
+        .clamp(1, max_minutes);
+    let fallback_until = now_sec.checked_add_signed(TimeDelta::minutes(fallback_minutes));
+
+    let until = if let Some(delay) = retry_after
+        && !delay.is_zero()
+    {
+        let rounded_secs = clamped_retry_after_seconds(delay, scope);
+        i64::try_from(rounded_secs)
+            .ok()
+            .and_then(TimeDelta::try_seconds)
+            .and_then(|delta| now_sec.checked_add_signed(delta))
+            .or(fallback_until)
+    } else if scope == LimitScope::BillingCycle {
+        monthly_window_bounds(now_sec, reset_day)
+            .map(|(_, end)| end)
+            .or(fallback_until)
+    } else {
+        fallback_until
+    }?;
+
+    Some(truncate_seconds(until))
+}
 
 /// Shared quota limit configuration for a local bucket or PR provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

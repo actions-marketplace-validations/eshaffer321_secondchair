@@ -1,7 +1,4 @@
 //! Validated domain newtypes and shared enums.
-//!
-//! PR-only enums (`TriggerMode`, `BreakerScope`, `AttemptStatus`) are deferred
-//! until Milestone 1B so M1A stays free of PR routing state.
 
 use std::borrow::Borrow;
 use std::fmt;
@@ -449,6 +446,40 @@ pub enum CooldownKind {
     Timeout,
 }
 
+/// How a remote PR review adapter triggers a review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerMode {
+    Comment,
+    Api,
+}
+
+/// Scope of an immediate rate-limit cooldown breaker.
+///
+/// Applies strictly to [`CooldownKind::RateLimit`]. Timeout health and
+/// [`LimitScope::BillingCycle`] breakers remain provider-wide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum BreakerScope {
+    #[default]
+    #[serde(rename = "provider")]
+    Provider,
+    /// Applies ONLY to `CooldownKind::RateLimit`. `Timeout` health and `BillingCycle` stay provider-wide.
+    #[serde(rename = "provider+author")]
+    ProviderAuthor,
+}
+
+/// Lifecycle state of an active remote PR dispatch receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptStatus {
+    /// Persisted BEFORE invoking the vendor API/comment POST.
+    Submitting,
+    /// Vendor accepted the dispatch (comment ID or remote review ID recorded).
+    Pending,
+    /// POST returned an ambiguous error/timeout; reconcile resolves without auto-cascading.
+    Unconfirmed,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -659,6 +690,50 @@ mod tests {
         ] {
             let serialized = toml::to_string(&Wrap { value: kind }).unwrap();
             assert_eq!(serialized.trim(), format!("value = \"{wire}\""));
+        }
+
+        for (mode, wire) in [(TriggerMode::Comment, "comment"), (TriggerMode::Api, "api")] {
+            let serialized = toml::to_string(&Wrap { value: mode }).unwrap();
+            assert_eq!(serialized.trim(), format!("value = \"{wire}\""));
+            assert_eq!(serde_json::to_string(&mode).unwrap(), format!("\"{wire}\""));
+            assert_eq!(
+                serde_json::from_str::<TriggerMode>(&format!("\"{wire}\"")).unwrap(),
+                mode
+            );
+        }
+
+        assert_eq!(BreakerScope::default(), BreakerScope::Provider);
+        for (scope, wire) in [
+            (BreakerScope::Provider, "provider"),
+            (BreakerScope::ProviderAuthor, "provider+author"),
+        ] {
+            let serialized = toml::to_string(&Wrap { value: scope }).unwrap();
+            assert_eq!(serialized.trim(), format!("value = \"{wire}\""));
+            assert_eq!(
+                serde_json::to_string(&scope).unwrap(),
+                format!("\"{wire}\"")
+            );
+            assert_eq!(
+                serde_json::from_str::<BreakerScope>(&format!("\"{wire}\"")).unwrap(),
+                scope
+            );
+        }
+
+        for (status, wire) in [
+            (AttemptStatus::Submitting, "submitting"),
+            (AttemptStatus::Pending, "pending"),
+            (AttemptStatus::Unconfirmed, "unconfirmed"),
+        ] {
+            let serialized = toml::to_string(&Wrap { value: status }).unwrap();
+            assert_eq!(serialized.trim(), format!("value = \"{wire}\""));
+            assert_eq!(
+                serde_json::to_string(&status).unwrap(),
+                format!("\"{wire}\"")
+            );
+            assert_eq!(
+                serde_json::from_str::<AttemptStatus>(&format!("\"{wire}\"")).unwrap(),
+                status
+            );
         }
     }
 }

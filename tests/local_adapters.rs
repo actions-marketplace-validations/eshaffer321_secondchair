@@ -234,30 +234,39 @@ fn placeholder_substitution_handles_pr_repo_sha_base_and_preserves_braces() {
 }
 
 #[test]
-fn m1a_manifest_excludes_deferred_crates_and_includes_only_m1a_deps() {
+fn slice_1b1_manifest_excludes_deferred_crates_and_allows_dev_proptest_only() {
     let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     let manifest: toml::Value =
         toml::from_str(&fs::read_to_string(manifest_path).unwrap()).unwrap();
 
-    let forbidden_crates = [
-        "reqwest",
-        "serde-saphyr",
-        "similar",
-        "sha2",
-        "wiremock",
-        "proptest",
-    ];
-    let check_table = |label: &str, table: &toml::map::Map<String, toml::Value>| {
+    let forbidden_crates = ["reqwest", "serde-saphyr", "similar", "sha2", "wiremock"];
+    let check_table = |label: &str, section: &str, table: &toml::map::Map<String, toml::Value>| {
         for forbidden in forbidden_crates {
             assert!(
                 !table.contains_key(forbidden),
-                "`{forbidden}` must not appear in [{label}] during M1A"
+                "`{forbidden}` must not appear in [{label}] during Slice 1B.1"
+            );
+        }
+        if section != "dev-dependencies" {
+            assert!(
+                !table.contains_key("proptest"),
+                "`proptest` is allowed only in [dev-dependencies], not [{label}]"
+            );
+        }
+        if let Some(serde_json) = table.get("serde_json").and_then(toml::Value::as_table)
+            && let Some(features) = serde_json.get("features").and_then(toml::Value::as_array)
+        {
+            assert!(
+                !features
+                    .iter()
+                    .any(|f| f.as_str() == Some("preserve_order")),
+                "serde_json must not enable `preserve_order`"
             );
         }
     };
     for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
         if let Some(table) = manifest.get(section).and_then(toml::Value::as_table) {
-            check_table(section, table);
+            check_table(section, section, table);
         }
     }
     if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
@@ -265,12 +274,17 @@ fn m1a_manifest_excludes_deferred_crates_and_includes_only_m1a_deps() {
             if let Some(target_table) = target_cfg.as_table() {
                 for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
                     if let Some(table) = target_table.get(section).and_then(toml::Value::as_table) {
-                        check_table(&format!("target.{target_name}.{section}"), table);
+                        check_table(&format!("target.{target_name}.{section}"), section, table);
                     }
                 }
             }
         }
     }
+    let dev_deps = manifest["dev-dependencies"].as_table().unwrap();
+    assert!(
+        dev_deps.contains_key("proptest"),
+        "expected `proptest` in [dev-dependencies] for Slice 1B.1"
+    );
 
     let lock_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock");
     let lock_text = fs::read_to_string(lock_path).unwrap();
@@ -278,7 +292,7 @@ fn m1a_manifest_excludes_deferred_crates_and_includes_only_m1a_deps() {
         let needle = format!("name = \"{forbidden}\"");
         assert!(
             !lock_text.contains(&needle),
-            "`{forbidden}` must not appear in Cargo.lock during M1A"
+            "`{forbidden}` must not appear in Cargo.lock during Slice 1B.1"
         );
     }
     let deps = manifest["dependencies"].as_table().unwrap();

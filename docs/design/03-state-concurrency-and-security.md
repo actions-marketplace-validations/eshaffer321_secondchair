@@ -170,12 +170,23 @@ pub struct PendingReceipt {
     pub reservation_settled: bool,     // guarantees no charge is ever refunded twice
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LedgerTerminalState {
+    /// Terminal no-op for this SHA (blocks all subsequent dispatches for `(pr_number, sha)`).
+    NoOp,
+    /// Outcome could not be determined (blocks automatic dispatch; manual retry clears it).
+    Uncertain,
+}
+
 pub struct AttemptLedgerEntry {
     pub pr_number: PrNumber,
     pub sha: CommitSha,
     pub last_attempt: u32,             // independent monotonic counter (never derived from vec len)
     pub attempted_providers: Vec<ProviderName>,
     pub completed_provider: Option<ProviderName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_state: Option<LedgerTerminalState>,
     pub exhausted_notified: bool,
     pub updated_at: DateTime<Utc>,
 }
@@ -206,7 +217,7 @@ GitHub Actions limits each variable to **48 KB** (and **256 KB** combined per wo
 **Compaction never deletes `pending_dispatches`** (no time-based zombie eviction — only `reconcile` owns pending lifecycle transitions, so an unrelated PR dispatch can never delete another PR's recoverable receipt).
 
 1. **Routine prune (always):** Prune `dispatch_timestamps <= now - 7d`; clear expired `cooldown_until`, `exhausted_until`, `author_cooldowns`; prune `cleared_before_attempt` entries whose `"<pr>:<sha>"` is no longer in `attempt_ledger`; advance `monthly_window_start` if `monthly_cap.is_some()` (keep `None`/`0` if uncapped); drop orphan `providers[name]` not in config **only** when it has no active breakers/`author_cooldowns`, no active `pending_dispatches`, empty `dispatch_timestamps`, and no unexpired non-zero `monthly_count` (`monthly_window_start` within 31 days).
-2. **Trim unenforced `> 1h` timestamps FIRST (only if `compact_len > limit`):** Trim oldest `dispatch_timestamps > 1h` **only** for providers with `rolling_7d_cap == None`. For providers with `rolling_7d_cap == Some(cap)`, preserve at least the `cap` newest within 7 days (plus all `<= 1h`). *(Trimming disposable timestamps before ledger entries preserves completed-SHA deduplication longer.)*
+2. **Trim unenforced `> 1h` timestamps FIRST (only if `compact_len > limit`):** Trim oldest `dispatch_timestamps > 1h` **only** for providers with `rolling_7d_cap == None`. For providers with `rolling_7d_cap == Some(cap)`, preserve each active unsettled pending receipt's matching timestamp plus at least the `cap` newest non-pending (consumed) timestamps within 7 days (and all `<= 1h`). *(Trimming disposable timestamps before ledger entries preserves completed-SHA deduplication longer, and keeping unsettled pending timestamps outside the `cap` count prevents a subsequent refund from undercounting consumed quota.)*
 3. **Ledger TTL & size cap:** Drop `attempt_ledger` entries with `updated_at < now - ledger_ttl_days` (unless referenced by active `pending_dispatches`). While `attempt_ledger.len() > max_ledger_entries` or `compact_len > limit`, drop oldest unreferenced entries (dropping older SHAs for a PR before its newest completed entry to preserve derived stickiness). *(Deduplication horizon is explicitly bounded by `ledger_ttl_days` and compaction pressure.)*
 4. **Hard fail:** If still `> limit`, return `StateError::BudgetExceeded` without writing corrupt state.
 

@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use tracing::debug;
 
@@ -32,10 +32,8 @@ use crate::local::state::{
     BucketCandidate, CooldownReason, CooldownSpec, FileLocalStore, ReservationSettlement,
     SkipReason,
 };
-use crate::quota::{monthly_window_bounds, truncate_seconds};
-use crate::types::{
-    BucketId, CommitSha, CooldownKind, LimitScope, MAX_COOLDOWN_MINUTES, ProviderName, RepoSlug,
-};
+use crate::quota::{clamped_retry_after_seconds, compute_rate_limit_until, truncate_seconds};
+use crate::types::{BucketId, CommitSha, CooldownKind, LimitScope, ProviderName, RepoSlug};
 
 /// Runtime context supplied to [`LocalAdapter::run`].
 ///
@@ -576,26 +574,6 @@ async fn run_dry(
     Ok(LocalRunReport::DryRunAllExhausted { skipped })
 }
 
-/// Upper bound on `retry_after` for rolling-window and fair-use limits (24 hours).
-const MAX_ROLLING_RETRY_AFTER_SECONDS: u64 = MAX_COOLDOWN_MINUTES * 60;
-
-/// Upper bound on `retry_after` for billing-cycle limits (31 days).
-const MAX_BILLING_RETRY_AFTER_SECONDS: u64 = 31 * 24 * 60 * 60;
-
-fn ceil_duration_seconds(delay: Duration) -> u64 {
-    delay
-        .as_secs()
-        .saturating_add(u64::from(delay.subsec_nanos() > 0))
-}
-
-fn clamped_retry_after_seconds(delay: Duration, scope: LimitScope) -> u64 {
-    let max_secs = match scope {
-        LimitScope::BillingCycle => MAX_BILLING_RETRY_AFTER_SECONDS,
-        LimitScope::RollingWindow | LimitScope::FairUse => MAX_ROLLING_RETRY_AFTER_SECONDS,
-    };
-    ceil_duration_seconds(delay).min(max_secs)
-}
-
 fn compute_cooldown_spec(
     now: DateTime<Utc>,
     profile: &LocalProfileConfig,
@@ -603,29 +581,13 @@ fn compute_cooldown_spec(
     retry_after: Option<Duration>,
     reason: &str,
 ) -> Option<CooldownSpec> {
-    let now_sec = truncate_seconds(now);
-    let max_minutes = i64::try_from(MAX_COOLDOWN_MINUTES).unwrap_or(1_440);
-    let fallback_minutes = i64::try_from(profile.cooldown_minutes_fallback())
-        .unwrap_or(max_minutes)
-        .clamp(1, max_minutes);
-    let fallback_until = now_sec.checked_add_signed(TimeDelta::minutes(fallback_minutes));
-
-    let until = if let Some(delay) = retry_after
-        && !delay.is_zero()
-    {
-        let rounded_secs = clamped_retry_after_seconds(delay, scope);
-        i64::try_from(rounded_secs)
-            .ok()
-            .and_then(TimeDelta::try_seconds)
-            .and_then(|delta| now_sec.checked_add_signed(delta))
-            .or(fallback_until)
-    } else if scope == LimitScope::BillingCycle {
-        monthly_window_bounds(now_sec, profile.reset_day())
-            .map(|(_, end)| end)
-            .or(fallback_until)
-    } else {
-        fallback_until
-    }?;
+    let until = compute_rate_limit_until(
+        now,
+        scope,
+        retry_after,
+        profile.reset_day(),
+        profile.cooldown_minutes_fallback(),
+    )?;
 
     // Map exclusively into the closed allowlisted enum so raw stderr/secrets
     // can never be persisted to `local-state.json`.
@@ -636,7 +598,7 @@ fn compute_cooldown_spec(
     };
 
     Some(CooldownSpec {
-        until: truncate_seconds(until),
+        until,
         kind: CooldownKind::RateLimit,
         reason: Some(cooldown_reason),
     })
@@ -647,7 +609,7 @@ mod tests {
     use std::num::NonZeroU32;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use chrono::TimeZone;
+    use chrono::{TimeDelta, TimeZone};
     use tempfile::tempdir;
 
     use super::*;

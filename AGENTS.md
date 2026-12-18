@@ -6,24 +6,31 @@ Repository guidance for coding agents and contributors working on `secondchair`.
 
 The architecture is locked in `docs/design/` (see [`docs/design/00-overview.md`](docs/design/00-overview.md) through [`docs/design/06-roadmap-and-verification.md`](docs/design/06-roadmap-and-verification.md)). Implement work in the behavior-sized slices defined in `docs/design/06-roadmap-and-verification.md` without pulling later-milestone scope forward.
 
-### Current Status (Slice 1A.4 — Milestone 1A Complete)
+### Current Status (Slice 1B.1 — Milestone 1A Complete, M1B In Progress)
 
-Slices 1A.1 (crate skeleton, core types, and config trust boundary), 1A.2 (shared UTC quota math, local state, and locked file store), 1A.3 (local subprocess runner, `coderabbit-cli`/`command` adapters, and `run_local()` cascade), and 1A.4 (local CLI binary, command/backend guards, uniform `--json` envelope, stderr-only `tracing`, and signal teardown) are implemented:
+Milestone 1A (Slices 1A.1–1A.4) and **Slice 1B.1** (pure PR state, deterministic 4-step compaction, and pure PR state-machine transitions — zero network) are implemented:
 
 ```text
-Cargo.toml                  # edition = "2024", rust-version = "1.89", [lints], M1A deps only (no reqwest)
+Cargo.toml                  # edition = "2024", rust-version = "1.89", [lints]; no reqwest yet (dev-only `proptest = "1"`)
 clippy.toml                 # disallows std::collections::{HashMap,HashSet}
 src/
   lib.rs                    # #![forbid(unsafe_code)]; internal-only library target
   main.rs                   # Thin entrypoint: clap parse, stderr tracing init, SIGINT/SIGTERM teardown, exit codes
-  types.rs                  # Validated newtypes (RepoSlug, CommitSha, PrNumber, ProviderName, BucketId, ResetDay) & M1A enums
-  error.rs                  # exit_code constants, ValidationError, ConfigError, StateError (M1A variants)
+  types.rs                  # Validated newtypes & enums (incl. M1B `TriggerMode`, `BreakerScope`, `AttemptStatus`)
+  error.rs                  # exit_code constants, ValidationError, ConfigError, StateError (incl. `RepositoryMismatch`, `BudgetExceeded`)
   clock.rs                  # Clock trait & SystemClock
   env.rs                    # EnvLookup trait (get + vars_with_prefix) & OsEnv
-  quota.rs                  # Shared UTC rolling 1h/7d & monthly reset_day quota math (checked arithmetic)
+  quota.rs                  # Shared UTC rolling 1h/7d, retry-after clamping, & monthly reset_day quota math (checked arithmetic)
   config/
     mod.rs                  # UserConfig, LocalProfileConfig, RepoConfig ([local] only), resolve_local_profiles
     validate.rs             # Cross-field validation, NonZeroU32 cap upper bounds, FORBIDDEN_SHELLS
+  github/
+    mod.rs                  # (1B.1) Normalized, HTTP-free GitHub REST DTOs only (no reqwest/client/retry/markers yet)
+  pr/
+    mod.rs                  # (1B.1) PrAdapter trait, reqwest-free PrRuntime, EvidenceRequirements, PrEvidence, report enums
+    state.rs                # (1B.1) PrState, PrProviderState, AuthorCooldown, PendingReceipt, AttemptLedgerEntry (TryFrom, unique keys, allowlisted reasons, optional terminal_state)
+    compact.rs              # (1B.1) Deterministic 4-step compaction ladder (2,048 B headroom; never deletes pending_dispatches)
+    transitions.rs          # (1B.1) Pure, deterministic transition functions covering all 01 §4 rows, resets, adoption, & dry_run
   local/
     mod.rs                  # LocalRuntime, LocalOutcome, LocalAdapter, LocalRunReport, run_local()
     state.rs                # LocalState, LocalReservation, FileLocalStore (spawn_blocking File::lock + atomic persist, orphan sweep)
@@ -35,17 +42,19 @@ src/
     output.rs               # Uniform `--json` envelope (schema_version = 1) & human formatters
 tests/
   local_state.rs            # Multi-process locking, unlocked sleep, dead-PID orphan sweep, and manifest invariant tests
-  local_adapters.rs         # Subprocess allowlist, placeholders, git_diff, NDJSON, 10 MiB cap, timeout/cancel killpg, run_local tests
+  local_adapters.rs         # Subprocess allowlist, placeholders, git_diff, NDJSON, 10 MiB cap, timeout/cancel killpg, run_local, 1B.1 manifest tests
   cli.rs                    # Binary integration tests: exit codes, `--json` envelope, CI/backend guards, `--base`, `status`, `reset`, SIGTERM
+  pr_state_transitions.rs   # (1B.1) PrState validation/sanitization, all 01 §4 transition rows, compaction, M0.6 capacity, crash-replay tests
+  pr_state_proptest.rs      # (1B.1) Property-based tests for 06 §5 invariants (no double refund, no cascade during uncertainty, cross-PR isolation, dry_run/idempotency)
 ```
 
-Because local subprocesses run in their own Unix process group (`process_group(0)`), `src/main.rs` registers `SIGINT`/`SIGTERM` handlers (via `tokio::signal`, or Ctrl-C elsewhere) before execution and drops the in-flight future on termination so `ProcessGroupGuard` kills the active process group before exiting (`130`/`143`). PR-only modules (`src/github/`, `src/pr/`), remote CLI subcommands/flags (`dispatch`, `reconcile`, `init`, `--repo`), and the config compiler (`src/compiler/`, `sync`) belong to later slices (M1B/M3).
+Because local subprocesses run in their own Unix process group (`process_group(0)`), `src/main.rs` registers `SIGINT`/`SIGTERM` handlers (via `tokio::signal`, or Ctrl-C elsewhere) before execution and drops the in-flight future on termination so `ProcessGroupGuard` kills the active process group before exiting (`130`/`143`). Networked M1B modules (`src/github/{client,retry}.rs`, `GitHubError`, `GithubActionsVarStore`, `dispatch.rs`, `reconcile.rs`, `probe_helpers.rs`, `duration.rs`, `coderabbit.rs`, `greptile.rs`), remote CLI subcommands/flags (`dispatch`, `reconcile`, `init`, `--repo`), and the config compiler (`src/compiler/`, `sync`) belong to later slices (1B.2–1B.6/M3).
 
 ## Non-Negotiable Invariants
 
 1. **Toolchain & safety:** Rust Edition `2024`, `rust-version = "1.89"`, and `#![forbid(unsafe_code)]` (also enforced in `Cargo.toml` under `[lints.rust]`). Never use `std::env::set_var` (unsafe in Edition 2024); inject `EnvLookup` instead.
 2. **Deterministic collections:** `clippy.toml` disallows `std::collections::HashMap` and `std::collections::HashSet`, and `[lints.clippy]` sets `disallowed_types = "deny"`. Always use `BTreeMap` and `BTreeSet` (mandatory for deterministic serialization in `state` and `compiler`, enforced crate-wide as a fail-closed guardrail).
-3. **M1A dependency isolation:** Keep M1A (Slices 1A.1–1A.4) completely free of `reqwest`, GitHub client code, and PR routing state (`src/github/`, `src/pr/`, `PrState`, `AttemptStatus`, `TriggerMode`, `BreakerScope`).
+3. **M1A → M1B dependency isolation (Slice 1B.1):** Slice 1B.1 introduces `src/pr/`, HTTP-free DTOs in `src/github/mod.rs`, and `proptest = "1"` under `[dev-dependencies]` only, while keeping the crate completely free of `reqwest`, `wiremock`, `serde-saphyr`, `similar`, and `sha2` (and `serde_json` without `preserve_order`). `reqwest` and `wiremock` enter in Slice 1B.2; `serde-saphyr`/`similar`/`sha2` enter in M3.
 4. **Two-file config trust boundary (ADR-006):**
    - `UserConfig` (`$XDG_CONFIG_HOME/secondchair/config.toml`, fallback `~/.config/secondchair/config.toml`, Windows `%APPDATA%\secondchair\config.toml`) is **trusted** and owns all executable profile definitions (`kind`, `argv`, `stdin_mode`, `env_passthrough`, `api_key_env`, `bucket`, caps, timeouts, `state_file`). Every base directory env var (`XDG_CONFIG_HOME`, `HOME`, `APPDATA`) and any configured `state_file` must be non-empty and absolute (`~` is not expanded); `default_user_config_path` fails closed (`None`) otherwise.
    - `RepoConfig` (`.secondchair.toml`) is **semi-trusted** and may **never** accept `argv`, `env_passthrough`, `api_key_env`, `state_file`, or inline executable profiles; under `[local]` (must be a TOML table, not a positional array) it may only list approved profile IDs (`profiles = [...]`). `RepoConfig::load` refuses symlinks (`ConfigError::SymlinkRefused`).
