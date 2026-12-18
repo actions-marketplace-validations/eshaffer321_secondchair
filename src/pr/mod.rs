@@ -1,11 +1,13 @@
-//! Remote PR review routing contracts, state, compaction, and pure transitions.
+//! Remote PR review routing contracts, state, compaction, pure transitions,
+//! GitHub Actions variable storage, and shared probe helpers.
 //!
-//! Slice 1B.1 covers the pure, zero-network core (`state`, `compact`,
-//! `transitions`, and the adapter/evidence/report types below). Networked
-//! modules (`github_var`, `dispatch`, `reconcile`, `probe_helpers`, `duration`,
-//! `coderabbit`, `greptile`) are added in Slices 1B.2–1B.4.
+//! Orchestration loops (`dispatch`, `reconcile`) and vendor adapters
+//! (`coderabbit`, `greptile`) are added in Slices 1B.3–1B.4.
 
 pub mod compact;
+pub mod duration;
+pub mod github_var;
+pub mod probe_helpers;
 pub mod state;
 pub mod transitions;
 
@@ -19,7 +21,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::env::EnvLookup;
-use crate::github::{GhCheckRun, GhCommitStatus, GhIssueComment, GhPullReview};
+use crate::github::{
+    GhCheckRun, GhCommitStatus, GhIssueComment, GhPullReview, GitHubReadClient, GitHubWriteClient,
+};
 use crate::pr::state::{
     PendingReceipt, classify_billing_inactive_reason, classify_config_error_reason,
     classify_evidence_phrase, classify_in_progress_evidence, classify_ineligible_reason,
@@ -408,22 +412,26 @@ impl fmt::Debug for TriggerResult {
     }
 }
 
-/// Runtime context supplied to [`PrAdapter::trigger`] and [`PrAdapter::poll_remote`].
+/// Separate read/write GitHub clients because fine-grained PATs cannot call
+/// the Checks API (`01 §3.3`, `04 §5.1`).
 ///
-/// The dual-token GitHub clients (`github_read`, `github_write`) and shared
-/// `reqwest::Client` (`http`) are deferred to Slice 1B.2 so Slice 1B.1 remains
-/// strictly free of `reqwest` and network dependencies.
-///
-/// [`fmt::Debug`] redacts `env` so environment variable values are never formatted.
+/// [`fmt::Debug`] redacts all client and environment fields so tokens and
+/// environment variable values are never formatted.
 pub struct PrRuntime {
+    pub github_read: Arc<dyn GitHubReadClient>,
+    pub github_write: Arc<dyn GitHubWriteClient>,
+    pub http: reqwest::Client,
     pub env: Arc<dyn EnvLookup>,
 }
 
 impl fmt::Debug for PrRuntime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PrRuntime")
+            .field("github_read", &"[REDACTED]")
+            .field("github_write", &"[REDACTED]")
+            .field("http", &"[REDACTED]")
             .field("env", &"[REDACTED]")
-            .finish_non_exhaustive()
+            .finish()
     }
 }
 

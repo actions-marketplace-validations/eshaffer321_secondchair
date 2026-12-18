@@ -184,7 +184,9 @@ fn help_version_and_usage_errors_emit_expected_codes_and_json() {
         (vec!["--json", "--unknown"], "secondchair"),
         (vec!["--json", "run", "--bogus"], "run"),
         (vec!["status", "--repo", "acme/repo", "--json"], "status"),
-        (vec!["dispatch", "--json"], "secondchair"),
+        (vec!["dispatch", "--json"], "dispatch"),
+        (vec!["reconcile", "--json"], "reconcile"),
+        (vec!["sync", "--json"], "secondchair"),
         (vec!["reset", "--bucket", "none", "--json"], "reset"),
         (vec!["--json", "-v", "status", "-q"], "status"),
     ] {
@@ -1458,7 +1460,8 @@ fn json_usage_errors_match_clap_and_help_version_stay_plain_text() {
         (vec!["run", "--base", "--json"], "run"),
         (vec!["--config", "--json", "status"], "status"),
         (vec!["--base", "--json", "run"], "run"),
-        (vec!["dispatch", "run", "--json"], "secondchair"),
+        (vec!["dispatch", "run", "--json"], "dispatch"),
+        (vec!["sync", "run", "--json"], "secondchair"),
         (vec!["--json", "-q", "run", "-v"], "run"),
     ] {
         let out = bin().args(&args).output().unwrap();
@@ -1473,6 +1476,144 @@ fn json_usage_errors_match_clap_and_help_version_stay_plain_text() {
     let after_dd = bin().args(["--config", "--", "--json"]).output().unwrap();
     assert_eq!(exit_status_code(&after_dd), 2);
     assert!(after_dd.stdout.is_empty());
+}
+
+#[test]
+fn exclusive_ci_writer_guard_blocks_local_remote_writes_and_allows_dry_run_or_ci() {
+    let blocked_cases: [(&[&str], &str, &str); 4] = [
+        (
+            &["--json", "dispatch", "--repo", "acme/repo", "--pr", "12"],
+            "dispatch",
+            "gh workflow run secondchair.yml -R acme/repo -f mode=dispatch -f pr=12",
+        ),
+        (
+            &[
+                "--json",
+                "reconcile",
+                "--repo",
+                "acme/repo",
+                "--all-pending",
+            ],
+            "reconcile",
+            "gh workflow run secondchair.yml -R acme/repo -f mode=reconcile-all",
+        ),
+        (
+            &["--json", "reset", "--repo", "acme/repo"],
+            "reset",
+            "gh workflow run secondchair.yml -R acme/repo -f mode=reset",
+        ),
+        (
+            &[
+                "--json",
+                "reset",
+                "--repo",
+                "acme/repo",
+                "--provider",
+                "coderabbit",
+                "--clear-pending",
+            ],
+            "reset",
+            "gh workflow run secondchair.yml -R acme/repo -f mode=reset -f provider=coderabbit -f clear_pending=true",
+        ),
+    ];
+
+    for (args, expected_cmd, expected_mode) in blocked_cases {
+        // Outside CI (unset or `false`) -> RemoteWriteRequiresCi (exit 2).
+        for ci_val in [None, Some("false")] {
+            let mut cmd = bin();
+            cmd.env_remove("GITHUB_ACTIONS");
+            if let Some(val) = ci_val {
+                cmd.env("GITHUB_ACTIONS", val);
+            }
+            let out = cmd.args(args).output().unwrap();
+            assert_eq!(
+                exit_status_code(&out),
+                i32::from(exit_code::USAGE_OR_VALIDATION),
+                "args={args:?}, ci={ci_val:?}"
+            );
+            let env = parse_envelope(&out);
+            assert_eq!(env["command"], expected_cmd);
+            assert_eq!(env["ok"], false);
+            assert_eq!(env["error"]["code"], "validation_error");
+            let msg = env["error"]["message"].as_str().unwrap();
+            assert!(msg.contains("GITHUB_ACTIONS=true"), "msg={msg}");
+            assert!(msg.contains(expected_mode), "msg={msg}");
+        }
+
+        // Inside CI (`GITHUB_ACTIONS=true`) -> guard passes (reaches 1B.5 stub exit 1).
+        let ci_out = bin()
+            .env("GITHUB_ACTIONS", "true")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            exit_status_code(&ci_out),
+            i32::from(exit_code::RUNTIME),
+            "expected guard bypass in CI for {args:?}"
+        );
+        let env = parse_envelope(&ci_out);
+        assert_eq!(env["error"]["code"], "not_implemented");
+
+        // Inside CI with `--state-backend file` -> rejected (exit 2).
+        let bad_backend = bin()
+            .env("GITHUB_ACTIONS", "true")
+            .arg("--state-backend")
+            .arg("file")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            exit_status_code(&bad_backend),
+            i32::from(exit_code::USAGE_OR_VALIDATION),
+            "expected file backend rejection for {args:?}"
+        );
+    }
+
+    // `--dry-run` on `dispatch` and `reconcile` bypasses the guard outside CI.
+    for args in [
+        &[
+            "--json",
+            "dispatch",
+            "--repo",
+            "acme/repo",
+            "--pr",
+            "12",
+            "--dry-run",
+        ][..],
+        &[
+            "--json",
+            "reconcile",
+            "--repo",
+            "acme/repo",
+            "--pr",
+            "12",
+            "--dry-run",
+        ][..],
+    ] {
+        let out = bin()
+            .env_remove("GITHUB_ACTIONS")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            exit_status_code(&out),
+            i32::from(exit_code::RUNTIME),
+            "expected --dry-run guard bypass for {args:?}"
+        );
+        let env = parse_envelope(&out);
+        assert_eq!(env["error"]["code"], "not_implemented");
+    }
+
+    // Mixing local `--bucket` with remote `--repo` fails usage validation (exit 2).
+    let conflict = bin()
+        .env("GITHUB_ACTIONS", "true")
+        .args(["--json", "reset", "--repo", "acme/repo", "--bucket", "cr"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&conflict),
+        i32::from(exit_code::USAGE_OR_VALIDATION)
+    );
 }
 
 #[cfg(unix)]

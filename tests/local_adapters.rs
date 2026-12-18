@@ -1,9 +1,7 @@
 //! Stub-script and integration tests proving Slice 1A.3 invariants from
 //! `docs/design/06-roadmap-and-verification.md` (§3 and §5 scenarios 11–12).
 
-use std::collections::BTreeMap;
-#[cfg(unix)]
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::num::NonZeroU32;
 use std::path::Path;
@@ -233,25 +231,132 @@ fn placeholder_substitution_handles_pr_repo_sha_base_and_preserves_braces() {
     );
 }
 
+/// Consolidated Slice 1B.2 manifest and lockfile invariant contract.
 #[test]
-fn slice_1b1_manifest_excludes_deferred_crates_and_allows_dev_proptest_only() {
+fn slice_1b2_manifest_contract() {
     let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     let manifest: toml::Value =
         toml::from_str(&fs::read_to_string(manifest_path).unwrap()).unwrap();
 
-    let forbidden_crates = ["reqwest", "serde-saphyr", "similar", "sha2", "wiremock"];
+    let pkg = manifest["package"].as_table().unwrap();
+    assert_eq!(
+        pkg.get("edition").and_then(toml::Value::as_str),
+        Some("2024")
+    );
+    assert_eq!(
+        pkg.get("rust-version").and_then(toml::Value::as_str),
+        Some("1.89")
+    );
+    assert_eq!(
+        pkg.get("publish").and_then(toml::Value::as_bool),
+        Some(false)
+    );
+
+    // `test-support` must exist as an opt-in empty feature and must never be enabled by `default`.
+    let features_tbl = manifest["features"].as_table().unwrap();
+    let expected_feature_keys: BTreeSet<&str> = ["test-support"].into_iter().collect();
+    let actual_feature_keys: BTreeSet<&str> = features_tbl.keys().map(String::as_str).collect();
+    assert_eq!(actual_feature_keys, expected_feature_keys);
+    assert!(
+        features_tbl["test-support"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "`test-support` feature must not pull in extra dependencies"
+    );
+
+    let deps = manifest["dependencies"].as_table().unwrap();
+    let reqwest_tbl = deps
+        .get("reqwest")
+        .and_then(toml::Value::as_table)
+        .expect("`reqwest` inline table must exist in [dependencies]");
+    assert_eq!(
+        reqwest_tbl.get("version").and_then(toml::Value::as_str),
+        Some("0.13")
+    );
+    assert_eq!(
+        reqwest_tbl
+            .get("default-features")
+            .and_then(toml::Value::as_bool),
+        Some(false),
+        "`reqwest` must set `default-features = false`"
+    );
+    let actual_reqwest_features: BTreeSet<&str> = reqwest_tbl
+        .get("features")
+        .and_then(toml::Value::as_array)
+        .expect("`reqwest` must declare features")
+        .iter()
+        .map(|v| v.as_str().expect("feature name must be a string"))
+        .collect();
+    let expected_reqwest_features: BTreeSet<&str> = [
+        "rustls",
+        "json",
+        "query",
+        "http2",
+        "charset",
+        "system-proxy",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        actual_reqwest_features, expected_reqwest_features,
+        "`reqwest` feature set must match 01 §2 exactly"
+    );
+
+    let dev_deps = manifest["dev-dependencies"].as_table().unwrap();
+    fn dep_version<'a>(
+        table: &'a toml::map::Map<String, toml::Value>,
+        name: &str,
+    ) -> Option<&'a str> {
+        table.get(name).and_then(|v| {
+            v.as_str().or_else(|| {
+                v.as_table()
+                    .and_then(|t| t.get("version"))
+                    .and_then(toml::Value::as_str)
+            })
+        })
+    }
+    assert_eq!(dep_version(dev_deps, "proptest"), Some("1"));
+    assert_eq!(dep_version(dev_deps, "wiremock"), Some("0.6"));
+    let self_dev = dev_deps
+        .get("secondchair")
+        .and_then(toml::Value::as_table)
+        .expect("self dev-dependency must activate `test-support` for integration tests");
+    assert_eq!(
+        self_dev.get("path").and_then(toml::Value::as_str),
+        Some(".")
+    );
+    assert_eq!(
+        self_dev
+            .get("features")
+            .and_then(toml::Value::as_array)
+            .map(|arr| arr
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .collect::<Vec<_>>()),
+        Some(vec!["test-support"])
+    );
+
+    let forbidden_crates = ["serde-saphyr", "similar", "sha2"];
     let check_table = |label: &str, section: &str, table: &toml::map::Map<String, toml::Value>| {
         for forbidden in forbidden_crates {
             assert!(
                 !table.contains_key(forbidden),
-                "`{forbidden}` must not appear in [{label}] during Slice 1B.1"
+                "`{forbidden}` must not appear in [{label}] during Slice 1B.2"
+            );
+        }
+        if table.contains_key("reqwest") {
+            assert_eq!(
+                label, "dependencies",
+                "`reqwest` is allowed only in [dependencies], not [{label}]"
             );
         }
         if section != "dev-dependencies" {
-            assert!(
-                !table.contains_key("proptest"),
-                "`proptest` is allowed only in [dev-dependencies], not [{label}]"
-            );
+            for dev_only in ["proptest", "wiremock", "secondchair"] {
+                assert!(
+                    !table.contains_key(dev_only),
+                    "`{dev_only}` is allowed only in [dev-dependencies], not [{label}]"
+                );
+            }
         }
         if let Some(serde_json) = table.get("serde_json").and_then(toml::Value::as_table)
             && let Some(features) = serde_json.get("features").and_then(toml::Value::as_array)
@@ -280,11 +385,6 @@ fn slice_1b1_manifest_excludes_deferred_crates_and_allows_dev_proptest_only() {
             }
         }
     }
-    let dev_deps = manifest["dev-dependencies"].as_table().unwrap();
-    assert!(
-        dev_deps.contains_key("proptest"),
-        "expected `proptest` in [dev-dependencies] for Slice 1B.1"
-    );
 
     let lock_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock");
     let lock_text = fs::read_to_string(lock_path).unwrap();
@@ -292,7 +392,7 @@ fn slice_1b1_manifest_excludes_deferred_crates_and_allows_dev_proptest_only() {
         let needle = format!("name = \"{forbidden}\"");
         assert!(
             !lock_text.contains(&needle),
-            "`{forbidden}` must not appear in Cargo.lock during Slice 1B.1"
+            "`{forbidden}` must not appear in Cargo.lock during Slice 1B.2"
         );
     }
     let deps = manifest["dependencies"].as_table().unwrap();

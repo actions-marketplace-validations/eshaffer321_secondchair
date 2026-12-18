@@ -1,10 +1,11 @@
 //! Command-line definitions, compatibility guards, and local M1A execution.
 //!
-//! Slice 1A.4 exposes the local-only commands (`run`, `status`, `reset`) and
-//! the shared global flags defined in
-//! `docs/design/04-adapters-cli-and-actions.md` (§4). Remote PR commands
-//! (`dispatch`, `reconcile`, `init`, `--repo`) and the `sync` compiler belong
-//! to Milestones 1B and 3.
+//! Exposes the local-only commands (`run`, `status`, `reset`) and the shared
+//! global flags defined in `docs/design/04-adapters-cli-and-actions.md` (§4),
+//! plus hidden guard-only definitions for `dispatch`, `reconcile`, and
+//! `reset --repo` so the exclusive-CI-writer guard (`03 §1`) is enforced before
+//! full PR CLI execution (`status --repo`, `init`, remote dispatch/reconcile/reset)
+//! lands in Slice 1B.5 and `sync` lands in Milestone 3.
 
 pub mod output;
 
@@ -17,7 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use chrono::{DateTime, Datelike as _, Utc};
-use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use thiserror::Error;
 use tracing::debug;
 
@@ -31,17 +32,18 @@ use crate::config::{
     is_valid_state_file_name, resolve_local_profiles,
 };
 use crate::env::EnvLookup;
-use crate::error::{ConfigError, StateError, ValidationError, exit_code};
+use crate::error::{ConfigError, RemoteWriteTarget, StateError, ValidationError, exit_code};
 use crate::local::state::{
     FileLocalStore, LOCAL_STATE_SCHEMA_VERSION, LocalState, ResetOptions, default_local_state_path,
 };
 use crate::local::subprocess::{GIT_QUERY_TIMEOUT, run_git_query};
 use crate::local::{LocalRunOptions, LocalRunReport, LocalRuntime, run_local};
+use crate::pr::github_var::{is_github_actions, require_ci_for_remote_write};
 use crate::quota::{
     ONE_HOUR, SEVEN_DAYS, count_in_rolling_window, effective_monthly_count,
     is_valid_monthly_window_start, monthly_window_bounds, truncate_seconds,
 };
-use crate::types::{BucketId, CommitSha, ProviderName, ResetDay};
+use crate::types::{BucketId, CommitSha, PrNumber, ProviderName, RepoSlug, ResetDay};
 
 const FILE_BACKEND_NAME: &str = "file";
 
@@ -135,7 +137,11 @@ impl StateBackendArg {
     }
 }
 
-/// Top-level CLI subcommands available in Milestone 1A (Slice 1A.4).
+/// Top-level CLI subcommands.
+///
+/// Remote PR write commands (`dispatch`, `reconcile`, and `reset --repo`) are
+/// hidden from `--help` until full execution lands in Slice 1B.5, but are wired
+/// here so the exclusive-CI-writer guard (`03 §1`) is enforced end-to-end.
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     /// Run a local review cascade across configured user profiles.
@@ -144,6 +150,12 @@ pub enum Commands {
     Status,
     /// Clear local cooldowns (and optionally active reservations).
     Reset(ResetArgs),
+    /// Dispatch a remote PR review (CI-only unless `--dry-run`; execution lands in Slice 1B.5).
+    #[command(hide = true)]
+    Dispatch(DispatchArgs),
+    /// Reconcile pending remote PR reviews (CI-only unless `--dry-run`; execution lands in Slice 1B.5).
+    #[command(hide = true)]
+    Reconcile(ReconcileArgs),
 }
 
 impl Commands {
@@ -154,6 +166,8 @@ impl Commands {
             Self::Run(_) => "run",
             Self::Status => "status",
             Self::Reset(_) => "reset",
+            Self::Dispatch(_) => "dispatch",
+            Self::Reconcile(_) => "reconcile",
         }
     }
 }
@@ -174,12 +188,77 @@ pub struct RunArgs {
 #[derive(Debug, Args)]
 pub struct ResetArgs {
     /// Restrict reset to a single local quota bucket ID.
-    #[arg(long, value_name = "ID")]
+    #[arg(long, value_name = "ID", conflicts_with_all = ["repo", "provider", "clear_pending"])]
     pub bucket: Option<BucketId>,
 
     /// Also remove matching active reservations (retaining existing debits).
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["repo", "provider", "clear_pending"])]
     pub clear_reservations: bool,
+
+    /// Target GitHub repository (`owner/repo`) for remote PR state reset (CI-only).
+    #[arg(long, value_name = "OWNER/REPO", hide = true)]
+    pub repo: Option<RepoSlug>,
+
+    /// Restrict remote reset to a single PR provider name.
+    #[arg(long, value_name = "NAME", requires = "repo", hide = true)]
+    pub provider: Option<ProviderName>,
+
+    /// Also clear matching active remote pending receipts and advance `cleared_before_attempt`.
+    #[arg(long, requires = "repo", hide = true)]
+    pub clear_pending: bool,
+}
+
+/// Arguments for `secondchair dispatch` (guard-only in Slice 1B.2; execution in Slice 1B.5).
+#[derive(Debug, Args)]
+pub struct DispatchArgs {
+    /// Target GitHub repository (`owner/repo`).
+    #[arg(long, value_name = "OWNER/REPO")]
+    pub repo: RepoSlug,
+
+    /// Target pull request number.
+    #[arg(long, value_name = "NUMBER")]
+    pub pr: PrNumber,
+
+    /// GitHub webhook event action (omit for manual retry).
+    #[arg(long, value_name = "ACTION")]
+    pub event_action: Option<String>,
+
+    /// Evaluate routing decisions without posting comments or mutating remote state.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Exit with code `6` when all configured providers are exhausted.
+    #[arg(long)]
+    pub fail_on_exhausted: bool,
+}
+
+/// Arguments for `secondchair reconcile` (guard-only in Slice 1B.2; execution in Slice 1B.5).
+#[derive(Debug, Args)]
+#[command(group(
+    ArgGroup::new("reconcile_target")
+        .required(true)
+        .args(["pr", "sha", "all_pending"])
+))]
+pub struct ReconcileArgs {
+    /// Target GitHub repository (`owner/repo`).
+    #[arg(long, value_name = "OWNER/REPO")]
+    pub repo: RepoSlug,
+
+    /// Reconcile a single pull request number.
+    #[arg(long, value_name = "NUMBER")]
+    pub pr: Option<PrNumber>,
+
+    /// Reconcile pending receipts matching a commit SHA.
+    #[arg(long, value_name = "SHA")]
+    pub sha: Option<CommitSha>,
+
+    /// Reconcile all active pending pull requests.
+    #[arg(long)]
+    pub all_pending: bool,
+
+    /// Evaluate pending receipts without posting comments or mutating remote state.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// Sanitized error returned by [`execute`].
@@ -193,6 +272,9 @@ pub enum CliError {
 
     #[error(transparent)]
     State(#[from] StateError),
+
+    #[error("remote `{command}` execution is not yet implemented (planned for Slice 1B.5)")]
+    NotImplemented { command: &'static str },
 }
 
 impl CliError {
@@ -203,6 +285,7 @@ impl CliError {
             Self::Validation(err) => err.exit_code(),
             Self::Config(err) => err.exit_code(),
             Self::State(err) => err.exit_code(),
+            Self::NotImplemented { .. } => exit_code::RUNTIME,
         }
     }
 
@@ -216,6 +299,7 @@ impl CliError {
                 exit_code::AUTH => "auth_error",
                 _ => "state_error",
             },
+            Self::NotImplemented { .. } => "not_implemented",
         }
     }
 
@@ -383,7 +467,11 @@ where
             bytes,
             b"--config" | b"--user-config" | b"--state-file" | b"--state-backend"
         ) || (bytes == b"--base" && command == Some("run"))
-            || (bytes == b"--bucket" && command == Some("reset"));
+            || (matches!(bytes, b"--bucket" | b"--repo" | b"--provider")
+                && command == Some("reset"))
+            || (matches!(bytes, b"--repo" | b"--pr" | b"--event-action")
+                && command == Some("dispatch"))
+            || (matches!(bytes, b"--repo" | b"--pr" | b"--sha") && command == Some("reconcile"));
         if takes_value {
             skip_next = true;
             continue;
@@ -394,6 +482,8 @@ where
                 b"run" => Some("run"),
                 b"status" => Some("status"),
                 b"reset" => Some("reset"),
+                b"dispatch" => Some("dispatch"),
+                b"reconcile" => Some("reconcile"),
                 _ => None,
             };
         }
@@ -403,33 +493,99 @@ where
 }
 
 /// Enforces the `docs/design/03-state-concurrency-and-security.md` (§1)
-/// command/backend compatibility matrix for local M1A commands.
+/// command/backend compatibility matrix and exclusive-CI-writer guard.
 pub fn check_backend_and_ci(
     command: &Commands,
     backend: StateBackendArg,
     env: &dyn EnvLookup,
 ) -> Result<(), ValidationError> {
-    let in_ci = env.get("GITHUB_ACTIONS").as_deref() == Some("true");
-    if matches!(command, Commands::Run(_)) && in_ci {
-        return Err(ValidationError::RunDisallowedInCi);
-    }
-    if backend == StateBackendArg::GithubActionsVar {
-        let detail = match command {
-            Commands::Run(_) => {
-                "`run` requires local file state (`auto` or `file`); local subprocesses cannot use GitHub Actions variables"
+    let in_ci = is_github_actions(env);
+    match command {
+        Commands::Run(_) => {
+            if in_ci {
+                return Err(ValidationError::RunDisallowedInCi);
             }
-            Commands::Status => {
-                "local `status` requires file state (`auto` or `file`); remote PR status (`--repo`) is not available in v0.1.0-alpha.1"
+            if backend == StateBackendArg::GithubActionsVar {
+                return Err(ValidationError::UnsupportedBackendForCommand {
+                    command: "run",
+                    backend: backend.as_str(),
+                    detail: "`run` requires local file state (`auto` or `file`); local subprocesses cannot use GitHub Actions variables",
+                });
             }
-            Commands::Reset(_) => {
-                "local `reset` requires file state (`auto` or `file`); remote PR reset (`--repo`) is not available in v0.1.0-alpha.1"
+        }
+        Commands::Status => {
+            if backend == StateBackendArg::GithubActionsVar {
+                return Err(ValidationError::UnsupportedBackendForCommand {
+                    command: "status",
+                    backend: backend.as_str(),
+                    detail: "local `status` requires file state (`auto` or `file`); remote PR status (`--repo`) is planned for Slice 1B.5",
+                });
             }
-        };
-        return Err(ValidationError::UnsupportedBackendForCommand {
-            command: command.name(),
-            backend: backend.as_str(),
-            detail,
-        });
+        }
+        Commands::Reset(args) if args.repo.is_none() => {
+            if backend == StateBackendArg::GithubActionsVar {
+                return Err(ValidationError::UnsupportedBackendForCommand {
+                    command: "reset",
+                    backend: backend.as_str(),
+                    detail: "local `reset` requires file state (`auto` or `file`); pass `--repo <owner/repo>` for remote PR state",
+                });
+            }
+        }
+        Commands::Reset(args) => {
+            if let Some(ref repo) = args.repo {
+                require_ci_for_remote_write(
+                    &RemoteWriteTarget::Reset {
+                        repo: repo.clone(),
+                        provider: args.provider.clone(),
+                        clear_pending: args.clear_pending,
+                    },
+                    false,
+                    env,
+                )?;
+            }
+            if backend == StateBackendArg::File {
+                return Err(ValidationError::UnsupportedBackendForCommand {
+                    command: "reset",
+                    backend: backend.as_str(),
+                    detail: "remote `reset --repo` requires GitHub Actions variable state (`auto` or `github_actions_var`)",
+                });
+            }
+        }
+        Commands::Dispatch(args) => {
+            require_ci_for_remote_write(
+                &RemoteWriteTarget::Dispatch {
+                    repo: args.repo.clone(),
+                    pr: args.pr,
+                },
+                args.dry_run,
+                env,
+            )?;
+            if backend == StateBackendArg::File {
+                return Err(ValidationError::UnsupportedBackendForCommand {
+                    command: "dispatch",
+                    backend: backend.as_str(),
+                    detail: "`dispatch` requires GitHub Actions variable state (`auto` or `github_actions_var`)",
+                });
+            }
+        }
+        Commands::Reconcile(args) => {
+            require_ci_for_remote_write(
+                &RemoteWriteTarget::Reconcile {
+                    repo: args.repo.clone(),
+                    pr: args.pr,
+                    sha: args.sha.clone(),
+                },
+                args.dry_run,
+                env,
+            )?;
+            if backend == StateBackendArg::File {
+                return Err(ValidationError::UnsupportedBackendForCommand {
+                    command: "reconcile",
+                    backend: backend.as_str(),
+                    detail: "`reconcile` requires GitHub Actions variable state (`auto` or `github_actions_var`)",
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -499,7 +655,14 @@ pub async fn execute_cancellable(
     match &cli.command {
         Commands::Run(args) => execute_run(&paths, args, cwd, env, clock, cancelled).await,
         Commands::Status => execute_status(&paths, env.as_ref(), clock, cancelled).await,
-        Commands::Reset(args) => execute_reset(&paths, args, env.as_ref(), clock, cancelled).await,
+        Commands::Reset(args) if args.repo.is_none() => {
+            execute_reset(&paths, args, env.as_ref(), clock, cancelled).await
+        }
+        Commands::Reset(_) | Commands::Dispatch(_) | Commands::Reconcile(_) => {
+            Err(CliError::NotImplemented {
+                command: cli.command.name(),
+            })
+        }
     }
 }
 
@@ -1086,13 +1249,22 @@ mod tests {
             infer_json_and_command(to_os(&["secondchair", "--config", "--", "run", "--json"])),
             (false, "secondchair")
         );
-        // Unrecognized first positional latches the subcommand slot.
+        // Recognized remote subcommands still report their own name on usage errors.
         assert_eq!(
             infer_json_and_command(to_os(&["secondchair", "dispatch", "run", "--json"])),
+            (true, "dispatch")
+        );
+        assert_eq!(
+            infer_json_and_command(to_os(&["secondchair", "--json", "reconcile", "--bogus"])),
+            (true, "reconcile")
+        );
+        // Unrecognized first positional latches the subcommand slot.
+        assert_eq!(
+            infer_json_and_command(to_os(&["secondchair", "sync", "run", "--json"])),
             (true, "secondchair")
         );
         assert_eq!(
-            infer_json_and_command(to_os(&["secondchair", "--json", "dispatch", "status"])),
+            infer_json_and_command(to_os(&["secondchair", "--json", "sync", "status"])),
             (true, "secondchair")
         );
         // Non-UTF-8 first positional also latches the subcommand slot on Unix.
@@ -1123,6 +1295,46 @@ mod tests {
         let reset_cmd = Commands::Reset(ResetArgs {
             bucket: None,
             clear_reservations: false,
+            repo: None,
+            provider: None,
+            clear_pending: false,
+        });
+        let repo: RepoSlug = "acme/secondchair".parse().unwrap();
+        let pr = PrNumber::try_from(42).unwrap();
+        let remote_reset = Commands::Reset(ResetArgs {
+            bucket: None,
+            clear_reservations: false,
+            repo: Some(repo.clone()),
+            provider: None,
+            clear_pending: false,
+        });
+        let dispatch_write = Commands::Dispatch(DispatchArgs {
+            repo: repo.clone(),
+            pr,
+            event_action: None,
+            dry_run: false,
+            fail_on_exhausted: false,
+        });
+        let dispatch_dry = Commands::Dispatch(DispatchArgs {
+            repo: repo.clone(),
+            pr,
+            event_action: None,
+            dry_run: true,
+            fail_on_exhausted: false,
+        });
+        let reconcile_write = Commands::Reconcile(ReconcileArgs {
+            repo: repo.clone(),
+            pr: Some(pr),
+            sha: None,
+            all_pending: false,
+            dry_run: false,
+        });
+        let reconcile_dry = Commands::Reconcile(ReconcileArgs {
+            repo,
+            pr: None,
+            sha: None,
+            all_pending: true,
+            dry_run: true,
         });
 
         assert!(check_backend_and_ci(&run_cmd, StateBackendArg::Auto, &local_env).is_ok());
@@ -1158,6 +1370,45 @@ mod tests {
                 ..
             })
         ));
+
+        // Remote writes outside CI fail with RemoteWriteRequiresCi (exit 2).
+        for (cmd, expected) in [
+            (&dispatch_write, "dispatch"),
+            (&reconcile_write, "reconcile"),
+            (&remote_reset, "reset"),
+        ] {
+            let err = check_backend_and_ci(cmd, StateBackendArg::Auto, &local_env).unwrap_err();
+            assert_eq!(err.exit_code(), 2);
+            assert!(
+                matches!(err, ValidationError::RemoteWriteRequiresCi { ref target } if target.command() == expected),
+                "unexpected error for {expected}: {err:?}"
+            );
+            // Allowed inside CI with auto / github_actions_var, rejected with file.
+            assert!(check_backend_and_ci(cmd, StateBackendArg::Auto, &ci_env).is_ok());
+            assert!(check_backend_and_ci(cmd, StateBackendArg::GithubActionsVar, &ci_env).is_ok());
+            assert!(matches!(
+                check_backend_and_ci(cmd, StateBackendArg::File, &ci_env),
+                Err(ValidationError::UnsupportedBackendForCommand {
+                    backend: "file",
+                    ..
+                })
+            ));
+        }
+
+        // `--dry-run` on dispatch/reconcile is permitted outside CI.
+        for cmd in [&dispatch_dry, &reconcile_dry] {
+            assert!(check_backend_and_ci(cmd, StateBackendArg::Auto, &local_env).is_ok());
+            assert!(
+                check_backend_and_ci(cmd, StateBackendArg::GithubActionsVar, &local_env).is_ok()
+            );
+            assert!(matches!(
+                check_backend_and_ci(cmd, StateBackendArg::File, &local_env),
+                Err(ValidationError::UnsupportedBackendForCommand {
+                    backend: "file",
+                    ..
+                })
+            ));
+        }
     }
 
     #[test]

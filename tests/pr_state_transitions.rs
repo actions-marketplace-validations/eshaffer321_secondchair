@@ -605,7 +605,27 @@ fn transitions_and_runtime_never_leak_secrets_into_state_or_debug() {
         "GREPTILE_API_KEY".to_owned(),
         SENTINEL.to_owned(),
     )]));
-    let rt = PrRuntime { env: Arc::new(env) };
+    let gh_cfg = secondchair::github::client::GitHubClientConfig::default()
+        .validate()
+        .unwrap();
+    let rt = PrRuntime {
+        github_read: Arc::new(
+            secondchair::github::client::GitHubReadHttpClient::new(
+                &gh_cfg,
+                &format!("ghs-{SENTINEL}"),
+            )
+            .unwrap(),
+        ),
+        github_write: Arc::new(
+            secondchair::github::client::GitHubWriteHttpClient::new(
+                &gh_cfg,
+                &format!("ghp-{SENTINEL}"),
+            )
+            .unwrap(),
+        ),
+        http: secondchair::github::client::build_default_http_client().unwrap(),
+        env: Arc::new(env),
+    };
     let debug = format!("{rt:?}");
     assert!(!debug.contains(SENTINEL));
     assert!(debug.contains("[REDACTED]"));

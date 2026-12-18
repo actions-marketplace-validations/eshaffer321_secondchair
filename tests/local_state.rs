@@ -633,39 +633,3 @@ argv = ["coderabbit", "review", "--agent"]
         2
     );
 }
-
-#[test]
-fn m1a_manifest_keeps_serde_json_without_preserve_order_and_excludes_reqwest() {
-    let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-    let manifest: toml::Value =
-        toml::from_str(&fs::read_to_string(manifest_path).unwrap()).unwrap();
-
-    let check_table = |table: &toml::map::Map<String, toml::Value>| {
-        assert!(!table.contains_key("reqwest"));
-        if let Some(serde_json) = table.get("serde_json").and_then(toml::Value::as_table)
-            && let Some(features) = serde_json.get("features").and_then(toml::Value::as_array)
-        {
-            assert!(
-                !features
-                    .iter()
-                    .any(|f| f.as_str() == Some("preserve_order")),
-                "serde_json must not enable `preserve_order`"
-            );
-        }
-    };
-
-    for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        if let Some(table) = manifest.get(section).and_then(toml::Value::as_table) {
-            check_table(table);
-        }
-    }
-    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
-        for target_cfg in targets.values().filter_map(toml::Value::as_table) {
-            for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                if let Some(table) = target_cfg.get(section).and_then(toml::Value::as_table) {
-                    check_table(table);
-                }
-            }
-        }
-    }
-}

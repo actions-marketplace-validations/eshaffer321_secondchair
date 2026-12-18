@@ -4,10 +4,12 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::error::Category as JsonErrorCategory;
 use thiserror::Error;
 
-use crate::types::{BucketId, ProviderName};
+use crate::quota::truncate_seconds;
+use crate::types::{BucketId, CommitSha, PrNumber, ProviderName, RepoSlug};
 
 /// Documented CLI process exit codes (see `docs/design/04-adapters-cli-and-actions.md`).
 pub mod exit_code {
@@ -19,6 +21,83 @@ pub mod exit_code {
     pub const AUTH: u8 = 5;
     pub const ALL_EXHAUSTED: u8 = 6;
     pub const ALL_PROVIDERS_FAILED: u8 = 7;
+}
+
+/// Validated remote-write invocation context formatted into
+/// [`ValidationError::RemoteWriteRequiresCi`] so the suggested
+/// `gh workflow run` command targets the exact repository and preserves scoped
+/// inputs (`03 §1`, `04 §5`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteWriteTarget {
+    Dispatch {
+        repo: RepoSlug,
+        pr: PrNumber,
+    },
+    Reconcile {
+        repo: RepoSlug,
+        pr: Option<PrNumber>,
+        sha: Option<CommitSha>,
+    },
+    Reset {
+        repo: RepoSlug,
+        provider: Option<ProviderName>,
+        clear_pending: bool,
+    },
+}
+
+impl RemoteWriteTarget {
+    /// Returns the CLI subcommand name (`"dispatch"`, `"reconcile"`, or `"reset"`).
+    #[must_use]
+    pub const fn command(&self) -> &'static str {
+        match self {
+            Self::Dispatch { .. } => "dispatch",
+            Self::Reconcile { .. } => "reconcile",
+            Self::Reset { .. } => "reset",
+        }
+    }
+
+    /// Formats the matching `gh workflow run secondchair.yml` command using the
+    /// validated repository and `04 §5` workflow inputs.
+    #[must_use]
+    pub fn workflow_command(&self) -> String {
+        match self {
+            Self::Dispatch { repo, pr } => {
+                format!("gh workflow run secondchair.yml -R {repo} -f mode=dispatch -f pr={pr}")
+            }
+            Self::Reconcile { repo, .. } => {
+                format!("gh workflow run secondchair.yml -R {repo} -f mode=reconcile-all")
+            }
+            Self::Reset {
+                repo,
+                provider,
+                clear_pending,
+            } => {
+                let mut cmd = format!("gh workflow run secondchair.yml -R {repo} -f mode=reset");
+                if let Some(name) = provider {
+                    cmd.push_str(&format!(" -f provider={name}"));
+                }
+                if *clear_pending {
+                    cmd.push_str(" -f clear_pending=true");
+                }
+                cmd
+            }
+        }
+    }
+
+    fn extra_hint(&self) -> String {
+        match self {
+            Self::Dispatch { .. } => " (or pass `--dry-run` for a read-only preview)".to_owned(),
+            Self::Reconcile { pr: Some(n), .. } => format!(
+                " (note: `reconcile-all` reconciles all pending PRs, not only PR #{n}; or pass `--dry-run` for a read-only preview)"
+            ),
+            Self::Reconcile { sha: Some(s), .. } => format!(
+                " (note: `reconcile-all` reconciles all pending PRs, not only commit {}; or pass `--dry-run` for a read-only preview)",
+                s.short()
+            ),
+            Self::Reconcile { .. } => " (or pass `--dry-run` for a read-only preview)".to_owned(),
+            Self::Reset { .. } => String::new(),
+        }
+    }
 }
 
 /// Input, identifier, or configuration validation errors (exit code `2`).
@@ -150,6 +229,40 @@ pub enum ValidationError {
     )]
     RunDisallowedInCi,
 
+    #[error(
+        "`secondchair {}` cannot mutate remote state outside GitHub Actions (GITHUB_ACTIONS=true); invoke it via `{}`{}",
+        target.command(),
+        target.workflow_command(),
+        target.extra_hint()
+    )]
+    RemoteWriteRequiresCi { target: RemoteWriteTarget },
+
+    /// Intentionally omits the raw rejected value so an accidentally pasted
+    /// secret or path payload is never echoed into error messages or logs.
+    #[error(
+        "invalid GitHub Actions variable name: expected `^[A-Z_][A-Z0-9_]*$` without the `GITHUB_` prefix"
+    )]
+    InvalidVariableName,
+
+    /// Intentionally omits the raw URL so embedded credentials or query strings
+    /// can never leak into error messages or logs.
+    #[error("invalid GitHub API base URL: {reason}")]
+    InvalidGithubApiBaseUrl { reason: &'static str },
+
+    /// Intentionally omits the raw header value.
+    #[error("invalid GitHub API version header value")]
+    InvalidGithubApiVersion,
+
+    #[error("invalid max_github_pages: {value} is outside allowed range {min}..={max}")]
+    InvalidMaxGithubPages {
+        value: usize,
+        min: usize,
+        max: usize,
+    },
+
+    #[error("invalid `{field}`: duration must be greater than zero")]
+    InvalidClientTimeout { field: &'static str },
+
     #[error("invalid `{flag}`: path must not be empty")]
     EmptyPathFlag { flag: &'static str },
 
@@ -272,10 +385,101 @@ impl ConfigError {
     }
 }
 
-/// Errors returned when loading, locking, parsing, compacting, or persisting state (exit code `1`).
+/// Sanitized errors returned by the GitHub REST client (`01 §6`).
 ///
-/// Network/store variants (`Conflict`, `GitHub(GitHubError)`) are deferred until
-/// Slice 1B.2 (`GithubActionsVarStore`).
+/// Deliberately never retains raw `reqwest::Error` values (which can embed URLs,
+/// query strings, or transport internals), authorization tokens, headers, or
+/// response bodies in `Display`, `Debug`, or [`std::error::Error::source`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum GitHubError {
+    #[error("GitHub API authentication failed (HTTP 401 Unauthorized)")]
+    Unauthorized,
+
+    #[error("GitHub API access forbidden (HTTP 403 Forbidden): {hint}")]
+    Forbidden { hint: &'static str },
+
+    #[error("GitHub API resource not found (HTTP 404 Not Found)")]
+    NotFound,
+
+    #[error("GitHub API rate limit exceeded{}", display_reset_at(*reset_at))]
+    RateLimited { reset_at: Option<DateTime<Utc>> },
+
+    #[error("GitHub API returned unexpected HTTP status {status}")]
+    HttpStatus { status: u16 },
+
+    #[error("GitHub API transport error: {reason}")]
+    Transport {
+        reason: &'static str,
+        /// `true` when the failure occurred strictly before sending request
+        /// bytes over an established connection (e.g. connect/DNS/TLS or
+        /// request builder error).
+        is_connect: bool,
+        /// `true` when the underlying request timed out.
+        is_timeout: bool,
+    },
+
+    #[error("GitHub API attempted a redirect or pagination link to a different origin")]
+    CrossHostRedirect,
+}
+
+impl GitHubError {
+    /// Builds a sanitized [`GitHubError::Transport`] from a `reqwest::Error`
+    /// without retaining the underlying error, URL, headers, or body.
+    #[must_use]
+    pub(crate) fn from_reqwest_error(err: &reqwest::Error) -> Self {
+        let is_connect = err.is_connect() || err.is_builder();
+        let is_timeout = err.is_timeout();
+        let reason = if err.is_builder() {
+            "failed to build HTTP request"
+        } else if err.is_timeout() && err.is_connect() {
+            "connection timed out"
+        } else if err.is_timeout() {
+            "request timed out"
+        } else if err.is_connect() {
+            "failed to connect to GitHub API"
+        } else if err.is_redirect() {
+            "redirect rejected or exceeded limit"
+        } else if err.is_body() {
+            "failed to read or write HTTP body"
+        } else if err.is_decode() {
+            "failed to decode HTTP response body"
+        } else if err.is_request() {
+            "HTTP request error"
+        } else {
+            "unexpected HTTP transport error"
+        };
+        Self::Transport {
+            reason,
+            is_connect,
+            is_timeout,
+        }
+    }
+
+    /// Returns `true` for authentication or authorization failures (exit `5`).
+    #[must_use]
+    pub const fn is_auth(&self) -> bool {
+        matches!(self, Self::Unauthorized | Self::Forbidden { .. })
+    }
+
+    /// Returns the numeric CLI exit code for this error (`5` for auth, `1` otherwise).
+    #[must_use]
+    pub const fn exit_code(&self) -> u8 {
+        if self.is_auth() {
+            exit_code::AUTH
+        } else {
+            exit_code::RUNTIME
+        }
+    }
+
+    /// Returns the `std::process::ExitCode` for this error.
+    #[must_use]
+    pub fn process_exit_code(&self) -> ExitCode {
+        ExitCode::from(self.exit_code())
+    }
+}
+
+/// Errors returned when loading, locking, parsing, compacting, or persisting state
+/// (exit code `1`, or `5` when wrapping a GitHub authentication error).
 #[derive(Debug, Error)]
 pub enum StateError {
     #[error("state file I/O error at {}: {source}", path.display())]
@@ -317,6 +521,9 @@ pub enum StateError {
         message: &'static str,
     },
 
+    #[error("remote state conflict: GitHub Actions variable already exists")]
+    Conflict,
+
     #[error("unsupported state schema_version {0}: expected 1")]
     UnsupportedSchemaVersion(u32),
 
@@ -331,6 +538,9 @@ pub enum StateError {
     /// Restricts `reason` to a `&'static str` so panic payloads cannot leak.
     #[error("background state task failed: {reason}")]
     BlockingTask { reason: &'static str },
+
+    #[error(transparent)]
+    GitHub(#[from] GitHubError),
 }
 
 impl StateError {
@@ -392,10 +602,22 @@ impl StateError {
         }
     }
 
-    /// Returns the numeric CLI exit code for this error (`1`).
+    /// Returns the numeric CLI exit code for this error (`5` for GitHub auth
+    /// errors, `1` otherwise).
     #[must_use]
     pub const fn exit_code(&self) -> u8 {
-        exit_code::RUNTIME
+        match self {
+            Self::GitHub(err) => err.exit_code(),
+            Self::Io { .. }
+            | Self::Lock { .. }
+            | Self::SymlinkRefused { .. }
+            | Self::Serialize { .. }
+            | Self::Conflict
+            | Self::UnsupportedSchemaVersion(_)
+            | Self::RepositoryMismatch { .. }
+            | Self::BudgetExceeded { .. }
+            | Self::BlockingTask { .. } => exit_code::RUNTIME,
+        }
     }
 
     /// Returns the `std::process::ExitCode` for this error (`1`).
@@ -570,6 +792,16 @@ fn sanitize_pr_state_validation_message(msg: &str) -> Option<&'static str> {
         .find(|&prefix| msg.starts_with(prefix))
 }
 
+fn display_reset_at(reset_at: Option<DateTime<Utc>>) -> String {
+    match reset_at {
+        Some(ts) => format!(
+            " (resets at {})",
+            truncate_seconds(ts).to_rfc3339_opts(SecondsFormat::Secs, true)
+        ),
+        None => String::new(),
+    }
+}
+
 fn display_path_suffix(path: &Option<PathBuf>) -> String {
     match path {
         Some(p) => format!(" {}", p.display()),
@@ -678,5 +910,90 @@ mod tests {
         assert_eq!(byte_offset_to_line_col(input, 13), (2, 7));
         assert_eq!(byte_offset_to_line_col(input, 15), (3, 1));
         assert_eq!(byte_offset_to_line_col(input, 999), (3, 6));
+    }
+
+    #[test]
+    fn github_and_remote_state_errors_map_exit_codes_and_have_no_raw_source() {
+        use std::error::Error as _;
+
+        let auth_cases = [
+            GitHubError::Unauthorized,
+            GitHubError::Forbidden {
+                hint: "missing permission",
+            },
+        ];
+        for err in auth_cases {
+            assert_eq!(err.exit_code(), exit_code::AUTH);
+            assert!(err.is_auth());
+            assert!(err.source().is_none());
+            let wrapped = StateError::from(err);
+            assert_eq!(wrapped.exit_code(), exit_code::AUTH);
+            assert!(wrapped.source().is_none());
+        }
+
+        let runtime_cases = [
+            GitHubError::NotFound,
+            GitHubError::RateLimited { reset_at: None },
+            GitHubError::HttpStatus { status: 502 },
+            GitHubError::Transport {
+                reason: "request timed out",
+                is_connect: false,
+                is_timeout: true,
+            },
+            GitHubError::CrossHostRedirect,
+        ];
+        for err in runtime_cases {
+            assert_eq!(err.exit_code(), exit_code::RUNTIME);
+            assert!(!err.is_auth());
+            assert!(err.source().is_none());
+            let wrapped = StateError::from(err);
+            assert_eq!(wrapped.exit_code(), exit_code::RUNTIME);
+            assert!(wrapped.source().is_none());
+        }
+
+        assert_eq!(StateError::Conflict.exit_code(), exit_code::RUNTIME);
+
+        let repo: RepoSlug = "acme/repo".parse().unwrap();
+        let pr = PrNumber::try_from(42).unwrap();
+        let guard = ValidationError::RemoteWriteRequiresCi {
+            target: RemoteWriteTarget::Dispatch {
+                repo: repo.clone(),
+                pr,
+            },
+        };
+        assert_eq!(guard.exit_code(), exit_code::USAGE_OR_VALIDATION);
+        let msg = guard.to_string();
+        assert!(msg.contains("GITHUB_ACTIONS=true"));
+        assert!(
+            msg.contains("gh workflow run secondchair.yml -R acme/repo -f mode=dispatch -f pr=42")
+        );
+        assert!(msg.contains("--dry-run"));
+
+        let scoped_reset = ValidationError::RemoteWriteRequiresCi {
+            target: RemoteWriteTarget::Reset {
+                repo: repo.clone(),
+                provider: Some(ProviderName::try_from("coderabbit").unwrap()),
+                clear_pending: true,
+            },
+        };
+        assert_eq!(scoped_reset.exit_code(), exit_code::USAGE_OR_VALIDATION);
+        let reset_msg = scoped_reset.to_string();
+        assert!(reset_msg.contains(
+            "gh workflow run secondchair.yml -R acme/repo -f mode=reset -f provider=coderabbit -f clear_pending=true"
+        ));
+        assert!(!reset_msg.contains("--dry-run"));
+
+        let scoped_reconcile = ValidationError::RemoteWriteRequiresCi {
+            target: RemoteWriteTarget::Reconcile {
+                repo,
+                pr: Some(pr),
+                sha: None,
+            },
+        };
+        let rec_msg = scoped_reconcile.to_string();
+        assert!(
+            rec_msg.contains("gh workflow run secondchair.yml -R acme/repo -f mode=reconcile-all")
+        );
+        assert!(rec_msg.contains("PR #42"));
     }
 }

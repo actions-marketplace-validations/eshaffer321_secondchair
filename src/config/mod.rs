@@ -1362,20 +1362,4 @@ hourly_cap = 0
             ))
         );
     }
-
-    /// M1A invariant guard: keep the crate free of `reqwest` until Slice 1B.2.
-    #[test]
-    fn m1a_manifest_has_no_reqwest_dependency() {
-        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-        let manifest: toml::Value =
-            toml::from_str(&fs::read_to_string(manifest_path).unwrap()).unwrap();
-        for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
-            if let Some(table) = manifest.get(section).and_then(toml::Value::as_table) {
-                assert!(
-                    !table.contains_key("reqwest"),
-                    "`reqwest` must not appear in [{section}] during M1A"
-                );
-            }
-        }
-    }
 }

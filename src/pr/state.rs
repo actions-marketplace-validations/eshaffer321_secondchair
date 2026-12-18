@@ -554,6 +554,21 @@ impl PrState {
         Self::from_json_bytes(s.as_bytes())
     }
 
+    /// Verifies all [`PrState`] schema, allowlist, key-format, and cross-record
+    /// invariants without mutating state.
+    ///
+    /// Reuses the exact same checks executed during deserialization
+    /// (`TryFrom<RawPrState>`) so callers persisting mutated states can reject
+    /// invalid payloads before writing to a plaintext Actions variable.
+    pub fn validate(&self) -> Result<(), StateError> {
+        validate_pr_state_parts(
+            self.schema_version,
+            &self.providers,
+            &self.pending_dispatches,
+            &self.attempt_ledger,
+        )
+    }
+
     /// Serializes [`PrState`] as deterministic compact single-line JSON bytes.
     pub fn to_json_bytes(&self) -> Result<Vec<u8>, StateError> {
         serde_json::to_vec(self).map_err(|err| StateError::from_json_encode_error(None, &err))
@@ -677,191 +692,12 @@ impl TryFrom<RawPrState> for PrState {
     type Error = StateError;
 
     fn try_from(raw: RawPrState) -> Result<Self, Self::Error> {
-        if raw.schema_version != PR_STATE_SCHEMA_VERSION {
-            return Err(StateError::UnsupportedSchemaVersion(raw.schema_version));
-        }
-        let invalid = |message: &'static str| StateError::Serialize {
-            path: None,
-            line: None,
-            column: None,
-            message,
-        };
-
-        for provider in raw.providers.values() {
-            if provider.monthly_window_start.is_none() && provider.monthly_count > 0 {
-                return Err(invalid(
-                    "monthly_count must be zero when monthly_window_start is unset",
-                ));
-            }
-            if let Some(ws) = provider.monthly_window_start
-                && !is_valid_monthly_window_start(ws)
-            {
-                return Err(invalid(
-                    "monthly_window_start must be 00:00:00Z on day 1..=28",
-                ));
-            }
-            if provider.cooldown_until.is_none()
-                && (provider.cooldown_kind.is_some() || provider.cooldown_reason.is_some())
-            {
-                return Err(invalid("cooldown metadata requires cooldown_until"));
-            }
-            if provider.exhausted_until.is_none() && provider.exhausted_reason.is_some() {
-                return Err(invalid("exhausted_reason requires exhausted_until"));
-            }
-            if let Some(reason) = &provider.cooldown_reason
-                && (!is_valid_stored_reason(reason)
-                    || !is_allowlisted_cooldown_reason(provider.cooldown_kind, reason))
-            {
-                return Err(invalid(
-                    "stored reason must be an allowlisted static or vendor-enum phrase",
-                ));
-            }
-            if let Some(reason) = &provider.exhausted_reason
-                && (!is_valid_stored_reason(reason) || !is_allowlisted_exhausted_reason(reason))
-            {
-                return Err(invalid(
-                    "stored reason must be an allowlisted static or vendor-enum phrase",
-                ));
-            }
-            for (author, ac) in &provider.author_cooldowns {
-                if !is_valid_author(author) {
-                    return Err(invalid(
-                        "PR author login must be non-empty, lowercase ASCII without whitespace, and at most 128 characters",
-                    ));
-                }
-                if !is_valid_stored_reason(&ac.reason)
-                    || !is_allowlisted_cooldown_reason(Some(CooldownKind::RateLimit), &ac.reason)
-                {
-                    return Err(invalid(
-                        "stored reason must be an allowlisted static or vendor-enum phrase",
-                    ));
-                }
-            }
-            for (key, &watermark) in &provider.cleared_before_attempt {
-                if parse_ledger_key(key).is_none() {
-                    return Err(invalid(
-                        "cleared_before_attempt key must be formatted as `<pr>:<sha>`",
-                    ));
-                }
-                if watermark == 0 {
-                    return Err(invalid(
-                        "cleared_before_attempt watermark must be at least 1",
-                    ));
-                }
-            }
-        }
-
-        for (key, receipt) in &raw.pending_dispatches {
-            if key != &receipt.pr_number {
-                return Err(invalid(
-                    "pending dispatch map key does not match receipt pr_number",
-                ));
-            }
-            if receipt.provider_kind.is_local() {
-                return Err(invalid(
-                    "pending receipt provider_kind must be a remote PR provider kind",
-                ));
-            }
-            if receipt.attempt == 0 {
-                return Err(invalid("pending receipt attempt must be at least 1"));
-            }
-            if receipt.attempt_id
-                != format_attempt_id(receipt.pr_number, &receipt.sha, receipt.attempt)
-            {
-                return Err(invalid(
-                    "pending receipt attempt_id does not match `pr<n>-<sha8>-a<attempt>`",
-                ));
-            }
-            if !is_valid_author(&receipt.pr_author) {
-                return Err(invalid(
-                    "PR author login must be non-empty, lowercase ASCII without whitespace, and at most 128 characters",
-                ));
-            }
-            if let Some(rid) = &receipt.remote_review_id
-                && !is_valid_remote_review_id(rid)
-            {
-                return Err(invalid(
-                    "pending receipt remote_review_id must be non-empty ASCII without whitespace and at most 160 characters",
-                ));
-            }
-            if receipt.charged_window_start.is_none() && receipt.charged_credits > 0 {
-                return Err(invalid(
-                    "pending receipt charged_credits must be zero when charged_window_start is unset",
-                ));
-            }
-            if let Some(ws) = receipt.charged_window_start
-                && !is_valid_monthly_window_start(ws)
-            {
-                return Err(invalid(
-                    "pending receipt charged_window_start must be 00:00:00Z on day 1..=28",
-                ));
-            }
-        }
-
-        let mut ledger_index: BTreeMap<(PrNumber, &str), &AttemptLedgerEntry> = BTreeMap::new();
-        for entry in &raw.attempt_ledger {
-            if ledger_index
-                .insert((entry.pr_number, entry.sha.as_str()), entry)
-                .is_some()
-            {
-                return Err(invalid(
-                    "duplicate (pr_number, sha) entry in attempt_ledger",
-                ));
-            }
-            let mut seen_providers: BTreeSet<&str> = BTreeSet::new();
-            for provider in &entry.attempted_providers {
-                if !seen_providers.insert(provider.as_str()) {
-                    return Err(invalid(
-                        "duplicate provider in attempt_ledger attempted_providers",
-                    ));
-                }
-            }
-            if entry.completed_provider.is_some() && entry.terminal_state.is_some() {
-                return Err(invalid(
-                    "attempt_ledger cannot set both completed_provider and terminal_state",
-                ));
-            }
-            if entry.last_attempt == 0
-                && (!entry.attempted_providers.is_empty()
-                    || entry.completed_provider.is_some()
-                    || entry.terminal_state.is_some())
-            {
-                return Err(invalid(
-                    "attempt_ledger last_attempt must be at least 1 when providers were attempted, completed, or terminated",
-                ));
-            }
-        }
-
-        // Cross-record invariant: every active pending receipt must correspond to
-        // a non-completed, non-terminal attempt_ledger entry with last_attempt >= attempt
-        // and the provider present in attempted_providers.
-        for receipt in raw.pending_dispatches.values() {
-            let Some(entry) = ledger_index.get(&(receipt.pr_number, receipt.sha.as_str())) else {
-                return Err(invalid(
-                    "pending receipt has no matching attempt_ledger entry",
-                ));
-            };
-            if receipt.attempt > entry.last_attempt {
-                return Err(invalid(
-                    "pending receipt attempt exceeds attempt_ledger last_attempt",
-                ));
-            }
-            if !entry
-                .attempted_providers
-                .iter()
-                .any(|p| p == &receipt.provider)
-            {
-                return Err(invalid(
-                    "pending receipt provider missing from attempt_ledger attempted_providers",
-                ));
-            }
-            if entry.completed_provider.is_some() || entry.terminal_state.is_some() {
-                return Err(invalid(
-                    "pending receipt cannot coexist with completed or terminal ledger entry",
-                ));
-            }
-        }
-
+        validate_pr_state_parts(
+            raw.schema_version,
+            &raw.providers,
+            &raw.pending_dispatches,
+            &raw.attempt_ledger,
+        )?;
         Ok(Self {
             schema_version: raw.schema_version,
             repository_id: raw.repository_id,
@@ -872,4 +708,197 @@ impl TryFrom<RawPrState> for PrState {
             attempt_ledger: raw.attempt_ledger,
         })
     }
+}
+
+fn validate_pr_state_parts(
+    schema_version: u32,
+    providers: &BTreeMap<ProviderName, PrProviderState>,
+    pending_dispatches: &BTreeMap<PrNumber, PendingReceipt>,
+    attempt_ledger: &[AttemptLedgerEntry],
+) -> Result<(), StateError> {
+    if schema_version != PR_STATE_SCHEMA_VERSION {
+        return Err(StateError::UnsupportedSchemaVersion(schema_version));
+    }
+    let invalid = |message: &'static str| StateError::Serialize {
+        path: None,
+        line: None,
+        column: None,
+        message,
+    };
+
+    for provider in providers.values() {
+        if provider.monthly_window_start.is_none() && provider.monthly_count > 0 {
+            return Err(invalid(
+                "monthly_count must be zero when monthly_window_start is unset",
+            ));
+        }
+        if let Some(ws) = provider.monthly_window_start
+            && !is_valid_monthly_window_start(ws)
+        {
+            return Err(invalid(
+                "monthly_window_start must be 00:00:00Z on day 1..=28",
+            ));
+        }
+        if provider.cooldown_until.is_none()
+            && (provider.cooldown_kind.is_some() || provider.cooldown_reason.is_some())
+        {
+            return Err(invalid("cooldown metadata requires cooldown_until"));
+        }
+        if provider.exhausted_until.is_none() && provider.exhausted_reason.is_some() {
+            return Err(invalid("exhausted_reason requires exhausted_until"));
+        }
+        if let Some(reason) = &provider.cooldown_reason
+            && (!is_valid_stored_reason(reason)
+                || !is_allowlisted_cooldown_reason(provider.cooldown_kind, reason))
+        {
+            return Err(invalid(
+                "stored reason must be an allowlisted static or vendor-enum phrase",
+            ));
+        }
+        if let Some(reason) = &provider.exhausted_reason
+            && (!is_valid_stored_reason(reason) || !is_allowlisted_exhausted_reason(reason))
+        {
+            return Err(invalid(
+                "stored reason must be an allowlisted static or vendor-enum phrase",
+            ));
+        }
+        for (author, ac) in &provider.author_cooldowns {
+            if !is_valid_author(author) {
+                return Err(invalid(
+                    "PR author login must be non-empty, lowercase ASCII without whitespace, and at most 128 characters",
+                ));
+            }
+            if !is_valid_stored_reason(&ac.reason)
+                || !is_allowlisted_cooldown_reason(Some(CooldownKind::RateLimit), &ac.reason)
+            {
+                return Err(invalid(
+                    "stored reason must be an allowlisted static or vendor-enum phrase",
+                ));
+            }
+        }
+        for (key, &watermark) in &provider.cleared_before_attempt {
+            if parse_ledger_key(key).is_none() {
+                return Err(invalid(
+                    "cleared_before_attempt key must be formatted as `<pr>:<sha>`",
+                ));
+            }
+            if watermark == 0 {
+                return Err(invalid(
+                    "cleared_before_attempt watermark must be at least 1",
+                ));
+            }
+        }
+    }
+
+    for (key, receipt) in pending_dispatches {
+        if key != &receipt.pr_number {
+            return Err(invalid(
+                "pending dispatch map key does not match receipt pr_number",
+            ));
+        }
+        if receipt.provider_kind.is_local() {
+            return Err(invalid(
+                "pending receipt provider_kind must be a remote PR provider kind",
+            ));
+        }
+        if receipt.attempt == 0 {
+            return Err(invalid("pending receipt attempt must be at least 1"));
+        }
+        if receipt.attempt_id != format_attempt_id(receipt.pr_number, &receipt.sha, receipt.attempt)
+        {
+            return Err(invalid(
+                "pending receipt attempt_id does not match `pr<n>-<sha8>-a<attempt>`",
+            ));
+        }
+        if !is_valid_author(&receipt.pr_author) {
+            return Err(invalid(
+                "PR author login must be non-empty, lowercase ASCII without whitespace, and at most 128 characters",
+            ));
+        }
+        if let Some(rid) = &receipt.remote_review_id
+            && !is_valid_remote_review_id(rid)
+        {
+            return Err(invalid(
+                "pending receipt remote_review_id must be non-empty ASCII without whitespace and at most 160 characters",
+            ));
+        }
+        if receipt.charged_window_start.is_none() && receipt.charged_credits > 0 {
+            return Err(invalid(
+                "pending receipt charged_credits must be zero when charged_window_start is unset",
+            ));
+        }
+        if let Some(ws) = receipt.charged_window_start
+            && !is_valid_monthly_window_start(ws)
+        {
+            return Err(invalid(
+                "pending receipt charged_window_start must be 00:00:00Z on day 1..=28",
+            ));
+        }
+    }
+
+    let mut ledger_index: BTreeMap<(PrNumber, &str), &AttemptLedgerEntry> = BTreeMap::new();
+    for entry in attempt_ledger {
+        if ledger_index
+            .insert((entry.pr_number, entry.sha.as_str()), entry)
+            .is_some()
+        {
+            return Err(invalid(
+                "duplicate (pr_number, sha) entry in attempt_ledger",
+            ));
+        }
+        let mut seen_providers: BTreeSet<&str> = BTreeSet::new();
+        for provider in &entry.attempted_providers {
+            if !seen_providers.insert(provider.as_str()) {
+                return Err(invalid(
+                    "duplicate provider in attempt_ledger attempted_providers",
+                ));
+            }
+        }
+        if entry.completed_provider.is_some() && entry.terminal_state.is_some() {
+            return Err(invalid(
+                "attempt_ledger cannot set both completed_provider and terminal_state",
+            ));
+        }
+        if entry.last_attempt == 0
+            && (!entry.attempted_providers.is_empty()
+                || entry.completed_provider.is_some()
+                || entry.terminal_state.is_some())
+        {
+            return Err(invalid(
+                "attempt_ledger last_attempt must be at least 1 when providers were attempted, completed, or terminated",
+            ));
+        }
+    }
+
+    // Cross-record invariant: every active pending receipt must correspond to
+    // a non-completed, non-terminal attempt_ledger entry with last_attempt >= attempt
+    // and the provider present in attempted_providers.
+    for receipt in pending_dispatches.values() {
+        let Some(entry) = ledger_index.get(&(receipt.pr_number, receipt.sha.as_str())) else {
+            return Err(invalid(
+                "pending receipt has no matching attempt_ledger entry",
+            ));
+        };
+        if receipt.attempt > entry.last_attempt {
+            return Err(invalid(
+                "pending receipt attempt exceeds attempt_ledger last_attempt",
+            ));
+        }
+        if !entry
+            .attempted_providers
+            .iter()
+            .any(|p| p == &receipt.provider)
+        {
+            return Err(invalid(
+                "pending receipt provider missing from attempt_ledger attempted_providers",
+            ));
+        }
+        if entry.completed_provider.is_some() || entry.terminal_state.is_some() {
+            return Err(invalid(
+                "pending receipt cannot coexist with completed or terminal ledger entry",
+            ));
+        }
+    }
+
+    Ok(())
 }
