@@ -16,21 +16,21 @@ Because neither GitHub nor review vendors provide distributed transactions, `sec
 
 ## Project Status
 
-**Early development — Milestone 1A complete (`v0.1.0-alpha.1`), Milestone 1B Slices 1B.1–1B.5 complete.**
+**Early development — Milestone 1A complete (`v0.1.0-alpha.1`), Milestone 1B offline complete (Slices 1B.1–1B.6; live canary & `M0.1–M0.3` pending), and Slice 2.1 (`cubic`, `M0.8` pending) implemented.**
 
 Currently implemented:
 - Crate skeleton (Rust Edition `2024`, MSRV `1.89`, `#![forbid(unsafe_code)]`, `clippy::disallowed_types` for `HashMap`/`HashSet`).
 - Validated domain newtypes (`RepoSlug`, `CommitSha`, `PrNumber`, `ProviderName`, `BucketId`, `ResetDay`) and `NonZeroU32` quota-cap bounds (`1..=1_000_000`).
 - Two-file TOML-only configuration schemas and trust split:
   - Trusted `UserConfig` (`$XDG_CONFIG_HOME/secondchair/config.toml`, fallback `~/.config/secondchair/config.toml`, Windows `%APPDATA%\secondchair\config.toml`) holding executable local profiles (`coderabbit-cli`, `command`), quota caps, and optional `state_file`.
-  - Semi-trusted `RepoConfig` (`.secondchair.toml`) accepting `[local].profiles` profile IDs plus remote PR routing (`[state]`, `[routing]`, `[triggers.dispatch]`, `[[providers]]` for `coderabbit` and `greptile`), rejecting executable fields (`argv`, `env_passthrough`, `state_file`), local provider kinds, and symlinks (`api_key_env` in `greptile` accepts env-var names only and is redacted in `Debug`).
+  - Semi-trusted `RepoConfig` (`.secondchair.toml`) accepting `[local].profiles` profile IDs plus remote PR routing (`[state]`, `[routing]`, `[triggers.dispatch]`, `[[providers]]` for `coderabbit`, `greptile`, and `cubic`), rejecting executable fields (`argv`, `env_passthrough`, `state_file`), local provider kinds, and symlinks (`api_key_env` in `greptile` accepts env-var names only and is redacted in `Debug`; `cubic` custom string fields are redacted in `Debug`).
 - Shell denylist guardrail for `argv[0]` in local user profiles.
 - Shared UTC rolling (`1h`/`7d`) and monthly (`reset_day` `1..=28`) quota math with checked arithmetic, `LocalState` keyed by `BucketId`, and `FileLocalStore` (sidecar `File::lock` via `spawn_blocking`, atomic rename, unique reservations, and dead-PID/expiry orphan sweeps).
 - Local subprocess runner (`env_clear()` allowlist, single-pass placeholders, bounded `git diff` stdin, `10 MiB` per-stream output caps, Unix process-group `SIGKILL` teardown), `coderabbit-cli` (`--agent` NDJSON) adapter, `command` adapter, and `run_local()` failover cascade.
-- Remote PR routing engine: pure `PrState` / 4-step compaction / transition functions, dual-token GitHub REST client (`GITHUB_TOKEN` read + `SECONDCHAIR_GITHUB_TOKEN` write), `GithubActionsVarStore` with exclusive-CI-writer guard, `secondchair:v1` markers and anchored `probe_helpers`, `dispatch` (durable `Submitting` protocol), `reconcile`, `coderabbit` (comment-only) and `greptile` (REST API v1) adapters, and read-only native auto-review detector (`src/config/detect.rs`).
+- Remote PR routing engine: pure `PrState` / 4-step compaction / transition functions, dual-token GitHub REST client (`GITHUB_TOKEN` read + `SECONDCHAIR_GITHUB_TOKEN` write), `GithubActionsVarStore` with exclusive-CI-writer guard, `secondchair:v1` markers and anchored `probe_helpers`, `dispatch` (durable `Submitting` protocol), `reconcile`, `coderabbit` (comment-only), `greptile` (REST API v1), and `cubic` (comment-only, provisional `M0.8` defaults/templates) adapters, and read-only native auto-review detector (`src/config/detect.rs`).
 - CLI binary (`secondchair run`, `status [--repo]`, `reset [--repo]`, `dispatch`, `reconcile`, `init`), command/backend/CI compatibility guards, uniform `--json` envelope on `stdout`, stderr-only `tracing`, and `SIGINT`/`SIGTERM` (Unix, terminating active child process groups) or Ctrl-C (non-Unix, terminating the direct child process) shutdown handling.
 
-Not yet implemented: `action.yml`, release workflows, and live sandbox canary validation (Slice 1B.6; live `M0.1–M0.3` vendor fixtures/templates remain `UNVERIFIED`), secondary PR adapters (`cubic`, `sourcery` — Milestone 2), and the `sync` config compiler (Milestone 3). See [`docs/design/06-roadmap-and-verification.md`](docs/design/06-roadmap-and-verification.md) for the full roadmap.
+Not yet completed: live sandbox canary validation for `v0.1.0` (`M0.1–M0.3`, `M0.5–M0.7`), live `M0.8` fixture capture for `cubic` (before `v0.1.1`), `sourcery` adapter (Slice 2.2 — Milestone 2), and the `sync` config compiler (Milestone 3). See [`docs/design/06-roadmap-and-verification.md`](docs/design/06-roadmap-and-verification.md) for the full roadmap.
 
 ## Local Quickstart
 

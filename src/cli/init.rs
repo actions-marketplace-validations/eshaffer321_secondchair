@@ -960,6 +960,74 @@ api_key_env = "UNUSED_GREPTILE_KEY"
     }
 
     #[test]
+    fn workflow_includes_enabled_cubic_allowlists_and_omits_disabled_cubic() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("custom.secondchair.toml");
+        let toml = r#"
+schema_version = 1
+
+[[providers]]
+name = "coderabbit"
+kind = "coderabbit"
+enabled = true
+
+[[providers]]
+name = "cubic"
+kind = "cubic"
+enabled = true
+
+[[providers]]
+name = "cubic-disabled"
+kind = "cubic"
+enabled = false
+bot_login = "disabled-cubic[bot]"
+app_slug = "disabled-cubic"
+"#;
+        let cfg = RepoConfig::from_toml_str(toml).unwrap();
+        let yaml = render_workflow(&cfg);
+        assert!(yaml.contains(
+            "contains(fromJSON('[\"coderabbitai[bot]\",\"cubic-dev-ai[bot]\"]'), github.event.comment.user.login)"
+        ));
+        assert!(yaml.contains(
+            "contains(fromJSON('[\"coderabbitai[bot]\",\"cubic-dev-ai[bot]\"]'), github.event.review.user.login)"
+        ));
+        assert!(yaml.contains(
+            "contains(fromJSON('[\"coderabbitai\",\"cubic-dev-ai\"]'), github.event.check_run.app.slug)"
+        ));
+        assert!(!yaml.contains("disabled-cubic"));
+        assert!(!yaml.contains("        env:\n"));
+        assert_no_run_step(&yaml);
+
+        // `run_init_with_config` preserves the custom config and renders cubic allowlists.
+        fs::write(&cfg_path, toml).unwrap();
+        let (report, _) = run_init_with_config(
+            dir.path(),
+            Some(&cfg_path),
+            &InitArgs {
+                force: false,
+                no_workflow: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.files_written, vec![WORKFLOW_RELATIVE_PATH]);
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), toml);
+        let written_wf = fs::read_to_string(dir.path().join(WORKFLOW_RELATIVE_PATH)).unwrap();
+        assert!(written_wf.contains("cubic-dev-ai[bot]"));
+        assert!(written_wf.contains("cubic-dev-ai"));
+        assert!(!written_wf.contains("disabled-cubic"));
+
+        // Starter `.secondchair.toml` stays focused on v0.1 (`coderabbit` + `greptile`).
+        let starter_cfg = RepoConfig::from_toml_str(render_starter_repo_config()).unwrap();
+        assert_eq!(starter_cfg.providers.len(), 2);
+        assert!(
+            starter_cfg
+                .providers
+                .iter()
+                .all(|p| p.kind() != crate::types::ProviderKind::Cubic)
+        );
+    }
+
+    #[test]
     fn init_respects_no_workflow_force_modes_and_custom_config() {
         let dir = tempdir().unwrap();
 

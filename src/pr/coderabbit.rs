@@ -12,23 +12,19 @@
 //! anchored header and comment-first-line prefixes below are provisional and
 //! should be calibrated against captured M0.3 sandbox fixtures once collected.
 
-use std::time::Duration;
-
 use async_trait::async_trait;
 
-use crate::error::{GitHubError, ValidationError};
-use crate::github::{GhCheckRun, append_marker};
+use crate::error::ValidationError;
 use crate::pr::duration::parse_human_duration;
 use crate::pr::probe_helpers::{
-    RankedSignal, SignalSource, check_run_header_matches_any, check_run_signal_timestamp,
-    comment_signal_timestamp, issue_comment_matched_first_line, matches_any_anchored_prefix,
-    matches_check_run, matches_issue_comment, matches_pull_review,
-    parse_retry_after_from_check_run, review_signal_timestamp, select_winning_verdict,
+    RankedSignal, SignalSource, comment_signal_timestamp, issue_comment_matched_first_line,
+    matches_issue_comment, matches_pull_review, review_signal_timestamp, select_winning_verdict,
 };
 use crate::pr::state::PendingReceipt;
 use crate::pr::{
     AttemptDisposition, EvidenceRequirements, PrAdapter, PrDispatchContext, PrEvidence, PrRuntime,
-    ProbeVerdict, TriggerResult, validate_single_line_field,
+    ProbeVerdict, TriggerResult, evaluate_comment_bot_check_run, trigger_mention_comment,
+    validate_single_line_field,
 };
 use crate::types::{LimitScope, ProviderKind, ProviderName, TriggerMode};
 
@@ -145,101 +141,6 @@ impl CodeRabbitAdapter {
     pub const fn config(&self) -> &CodeRabbitConfig {
         &self.config
     }
-
-    fn evaluate_check_run(
-        &self,
-        run: &GhCheckRun,
-        receipt: &PendingReceipt,
-    ) -> Option<RankedSignal> {
-        // Ensure a check run emitted by `app_slug` whose `name` itself matches
-        // the anchored rate-limit header is not dropped before header
-        // inspection when `probe()` receives an unfiltered slice with
-        // `name != config.check_name`.
-        //
-        // Note (M0.3 calibration): `evidence_requirements()` still sets
-        // `check_name_filter: Some(config.check_name)` per `04 §3.1`, so GitHub
-        // will only return check runs matching `config.check_name` over HTTP.
-        // If M0.3 shows CodeRabbit emits `"Review rate limited"` as a distinct
-        // check-run `name` (rather than `output.title` under `check_name`),
-        // `check_name_filter` must be relaxed to `None` so it is not filtered
-        // out server-side; otherwise this branch can be tightened back to exact
-        // `config.check_name`.
-        let effective_check_name =
-            if matches_any_anchored_prefix(&run.name, PROVISIONAL_RATE_LIMIT_CHECK_HEADERS) {
-                run.name.as_str()
-            } else {
-                self.config.check_name.as_str()
-            };
-        if !matches_check_run(run, receipt, &self.config.app_slug, effective_check_name) {
-            return None;
-        }
-
-        // Check anchored rate-limit header FIRST (even when conclusion == "success").
-        // Never inspects `output_summary`.
-        let verdict = if check_run_header_matches_any(run, PROVISIONAL_RATE_LIMIT_CHECK_HEADERS) {
-            ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
-                retry_after: parse_check_run_retry_after(run),
-                scope: LimitScope::RollingWindow,
-                reason: "review_rate_limited".to_owned(),
-            })
-        } else if run.status.eq_ignore_ascii_case("queued") {
-            ProbeVerdict::InProgress {
-                evidence: "check_run_queued".to_owned(),
-            }
-        } else if run.status.eq_ignore_ascii_case("in_progress") {
-            ProbeVerdict::InProgress {
-                evidence: "check_run_in_progress".to_owned(),
-            }
-        } else if run.status.eq_ignore_ascii_case("completed") {
-            let conclusion = run.conclusion.as_deref()?;
-            if conclusion.eq_ignore_ascii_case("success") {
-                ProbeVerdict::Resolved(AttemptDisposition::Succeeded {
-                    evidence: "check_run_success".to_owned(),
-                    billable_credits: None,
-                })
-            } else if (conclusion.eq_ignore_ascii_case("skipped")
-                || conclusion.eq_ignore_ascii_case("neutral"))
-                && check_run_header_matches_any(run, PROVISIONAL_BENIGN_NOOP_CHECK_HEADERS)
-            {
-                ProbeVerdict::Resolved(AttemptDisposition::NoOp {
-                    reason: "no_op".to_owned(),
-                })
-            } else if conclusion.eq_ignore_ascii_case("cancelled") {
-                ProbeVerdict::Resolved(AttemptDisposition::TransientFailure {
-                    reason: "check_run_cancelled".to_owned(),
-                })
-            } else {
-                // `failure`, `timed_out`, `action_required`, or unrecognized
-                // `skipped`/`neutral` without a benign template are ignored so
-                // a companion PR review or timeout cascade can settle cleanly.
-                return None;
-            }
-        } else {
-            return None;
-        };
-
-        Some(RankedSignal {
-            source: SignalSource::CheckRun,
-            id: run.id,
-            timestamp: check_run_signal_timestamp(run),
-            verdict,
-        })
-    }
-}
-
-fn parse_check_run_retry_after(run: &GhCheckRun) -> Option<Duration> {
-    if let Some(delay) = parse_retry_after_from_check_run(run, PROVISIONAL_RATE_LIMIT_CHECK_HEADERS)
-    {
-        return Some(delay);
-    }
-    // If `run.name` matched without carrying a duration, also parse
-    // `output_title` when it independently matches an anchored template.
-    // Never inspects `output_summary`.
-    run.output_title.as_deref().and_then(|title| {
-        matches_any_anchored_prefix(title, PROVISIONAL_RATE_LIMIT_CHECK_HEADERS)
-            .then(|| parse_human_duration(title))
-            .flatten()
-    })
 }
 
 #[async_trait]
@@ -268,62 +169,7 @@ impl PrAdapter for CodeRabbitAdapter {
     }
 
     async fn trigger(&self, ctx: &PrDispatchContext, rt: &PrRuntime) -> TriggerResult {
-        let Some(body) = append_marker(
-            &self.config.mention_command,
-            Some(&self.name),
-            &ctx.head_sha,
-            ctx.attempt,
-        ) else {
-            return TriggerResult::Rejected(AttemptDisposition::ConfigError {
-                reason: "config_error".to_owned(),
-                billing_inactive: false,
-            });
-        };
-
-        match rt
-            .github_write
-            .create_issue_comment(&ctx.repo, ctx.pr_number, &body)
-            .await
-        {
-            Ok(comment) => TriggerResult::Accepted {
-                trigger_comment_id: Some(comment.id),
-                dispatched_at_override: Some(comment.created_at),
-                remote_review_id: None,
-            },
-            Err(GitHubError::HttpStatus { status }) if status >= 500 => TriggerResult::Ambiguous {
-                reason: "transient_failure".to_owned(),
-            },
-            Err(GitHubError::Transport {
-                is_connect: false, ..
-            }) => TriggerResult::Ambiguous {
-                reason: "transient_failure".to_owned(),
-            },
-            Err(GitHubError::Transport {
-                is_connect: true, ..
-            }) => TriggerResult::Rejected(AttemptDisposition::TransientFailure {
-                reason: "connect_error".to_owned(),
-            }),
-            Err(GitHubError::Unauthorized | GitHubError::Forbidden { .. }) => {
-                TriggerResult::Rejected(AttemptDisposition::ConfigError {
-                    reason: "auth_rejected".to_owned(),
-                    billing_inactive: false,
-                })
-            }
-            Err(GitHubError::RateLimited { .. }) => {
-                // Do not conflate GitHub API throttling with CodeRabbit review quota.
-                TriggerResult::Rejected(AttemptDisposition::TransientFailure {
-                    reason: "transient_failure".to_owned(),
-                })
-            }
-            Err(
-                GitHubError::HttpStatus { .. }
-                | GitHubError::NotFound
-                | GitHubError::CrossHostRedirect,
-            ) => TriggerResult::Rejected(AttemptDisposition::ConfigError {
-                reason: "config_error".to_owned(),
-                billing_inactive: false,
-            }),
-        }
+        trigger_mention_comment(&self.name, &self.config.mention_command, ctx, rt).await
     }
 
     fn probe(&self, receipt: &PendingReceipt, evidence: &PrEvidence) -> ProbeVerdict {
@@ -331,7 +177,19 @@ impl PrAdapter for CodeRabbitAdapter {
 
         if let Some(page) = &evidence.check_runs {
             for run in &page.items {
-                if let Some(sig) = self.evaluate_check_run(run, receipt) {
+                // Note (M0.3 calibration): `evidence_requirements()` sets
+                // `check_name_filter: Some(config.check_name)` per `04 §3.1`.
+                // If M0.3 shows CodeRabbit emits `"Review rate limited"` as a
+                // distinct check-run `name` (rather than `output.title` under
+                // `check_name`), `check_name_filter` must be relaxed to `None`.
+                if let Some(sig) = evaluate_comment_bot_check_run(
+                    run,
+                    receipt,
+                    &self.config.app_slug,
+                    &self.config.check_name,
+                    PROVISIONAL_RATE_LIMIT_CHECK_HEADERS,
+                    PROVISIONAL_BENIGN_NOOP_CHECK_HEADERS,
+                ) {
                     signals.push(sig);
                 }
             }
@@ -388,14 +246,17 @@ impl PrAdapter for CodeRabbitAdapter {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use chrono::{DateTime, TimeZone as _, Utc};
 
     use super::*;
     use crate::env::test_support::MapEnv;
+    use crate::error::GitHubError;
     use crate::github::{
-        GhActionsVariable, GhActor, GhApp, GhAuthenticatedUser, GhCommitStatus, GhIssueComment,
-        GhPullRequest, GhPullReview, GitHubReadClient, GitHubWriteClient, MAX_MARKER_ATTEMPT,
+        GhActionsVariable, GhActor, GhApp, GhAuthenticatedUser, GhCheckRun, GhCommitStatus,
+        GhIssueComment, GhPullRequest, GhPullReview, GitHubReadClient, GitHubWriteClient,
+        MAX_MARKER_ATTEMPT,
     };
     use crate::pr::state::format_attempt_id;
     use crate::pr::{PagedResult, RemotePollState};

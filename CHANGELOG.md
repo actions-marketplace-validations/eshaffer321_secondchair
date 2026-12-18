@@ -4,9 +4,9 @@ All notable changes to `secondchair` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `secondchair` is pre-`1.0`; `src/lib.rs` remains an internal-only crate interface until `1.0.0`.
 
-## [Unreleased] — Draft `v0.1.0` (Pending Live Canary & `M0.1–M0.3`)
+## [Unreleased] — Draft `v0.1.0` (M1B) & `v0.1.1` (Slice 2.1)
 
-> **Status:** Not yet tagged (`Cargo.toml` remains `0.1.0-alpha.1` with `publish = false`). Offline Milestone 1B deliverables (Slices `1B.1`–`1B.6`) are implemented, while the ~1-week live sandbox canary and Milestone 0 live verification items (`M0.1–M0.3` and `M0.5–M0.7` in [`docs/design/05-adrs-and-open-questions.md`](docs/design/05-adrs-and-open-questions.md) and [`docs/design/06-roadmap-and-verification.md`](docs/design/06-roadmap-and-verification.md)) remain **`UNVERIFIED` / pending** prior to tagging `v0.1.0`.
+> **Status:** Not yet tagged (`Cargo.toml` remains `0.1.0-alpha.1` with `publish = false`). Offline Milestone 1B deliverables (Slices `1B.1`–`1B.6`) and the Slice 2.1 `cubic` adapter (`v0.1.1` target) are implemented, while the ~1-week `v0.1.0` live sandbox canary and Milestone 0 live verification items (`M0.1–M0.3` and `M0.5–M0.7` for `v0.1.0`; `M0.8` for `v0.1.1` in [`docs/design/05-adrs-and-open-questions.md`](docs/design/05-adrs-and-open-questions.md) and [`docs/design/06-roadmap-and-verification.md`](docs/design/06-roadmap-and-verification.md)) remain **`UNVERIFIED` / pending**.
 
 ### Added
 - **Pure remote PR state & compaction (Slice 1B.1):** `PrState` (bound to `repository_id`, monotonic `last_attempt`, per-provider `cleared_before_attempt` reset watermarks, and per-author rate-limit cooldowns), deterministic 4-step compaction (`44,000 B` default + `2,048 B` headroom; never deletes `pending_dispatches`), pure transition functions (`src/pr/transitions.rs`), and property-based invariant tests (`tests/pr_state_proptest.rs`).
@@ -20,10 +20,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `se
   - `.github/workflows/release.yml`: `v*` tag release workflow verifying tag matches `[package].version`, building static `musl` binaries (`x86_64-unknown-linux-musl` on `ubuntu-24.04`, `aarch64-unknown-linux-musl` on `ubuntu-24.04-arm`), asserting `ldd` reports a static binary (`not a dynamic executable` / `statically linked`), generating `SHA256SUMS`, attesting build provenance with `actions/attest-build-provenance@v4`, uploading to a draft release, and publishing (`gh release edit --draft=false`) for immutable GitHub Releases (no crates.io publishing).
   - `deny.toml`: minimal `cargo-deny` policy covering advisories (`yanked = "deny"`, `unmaintained = "workspace"`), dependency SPDX licenses (`licenses.private.ignore = true` while `publish = false` with no crate license), wildcard/duplicate bans, and crates.io-only sources.
   - `tests/action_and_workflows.rs`: offline verification suite proving zero `${{` in `run:` blocks across `action.yml`, `.github/workflows/*.yml`, and `init` output; `init` ↔ `action.yml` input parity; fail-closed behavior for missing `gh`, failed attestation, checksum mismatch, and unsafe/tampered tarballs; poisoned `.cargo/config.toml` isolation during source fallback; and exact event-to-CLI argument routing with shell-injection rejection.
+- **`cubic` comment-only PR adapter (Slice 2.1, provisional `M0.8`):** `CubicAdapter` (`src/pr/cubic.rs`) with shared comment-bot trigger/check-run helpers extracted in `src/pr/mod.rs`, `RepoProviderConfig::Cubic` / `RawRepoProviderConfig::Cubic` wiring (`#[serde(deny_unknown_fields)]`, redacted `Debug`), automatic `render_workflow` allowlist inclusion for enabled `cubic` providers (starter `.secondchair.toml` remains v0.1 `coderabbit` + `greptile`), and `wiremock` integration tests (`tests/cubic_adapter.rs`). Live `M0.8` fixtures remain **`UNVERIFIED` / pending** (all provisional quota templates emit `LimitScope::RollingWindow` until exact monthly-limit wording is captured).
 
 ### Pending Before Tagging `v0.1.0`
 - Run live Milestone 0 checks (`M0.1–M0.3`, `M0.5–M0.7`), save sanitized vendor fixtures under `tests/fixtures/`, and update the `UNVERIFIED` rows in `docs/design/05-adrs-and-open-questions.md`.
 - Enable GitHub **Immutable releases** on the repository, pin workflow third-party actions to full commit SHAs, bump `Cargo.toml` / `Cargo.lock` to `0.1.0`, and verify the live ~1-week sandbox canary (normal review, forced CodeRabbit→Greptile cascade, closed-mid-flight PR, force-push supersede, and fork PR).
+- Capture live `M0.8` `cubic` fixtures (before tagging `v0.1.1`), calibrate `DEFAULT_CUBIC_CHECK_NAME`, `bot_login`, `app_slug`, and anchored rate-limit / benign-noop / monthly-limit templates in `src/pr/cubic.rs`, and add `cubic.yaml` native auto-review detection (`reviews.enabled: false`) in `src/config/detect.rs`.
 
 ## [0.1.0-alpha.1] - 2026-12-17
 

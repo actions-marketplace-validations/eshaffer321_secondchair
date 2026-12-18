@@ -1,10 +1,11 @@
 //! Remote PR review routing contracts, state, compaction, pure transitions,
 //! GitHub Actions variable storage, shared probe helpers, orchestration loops
-//! (`dispatch`, `reconcile`), and the `coderabbit` (comment-only) and
-//! `greptile` (REST API v1) adapters.
+//! (`dispatch`, `reconcile`), and the `coderabbit` (comment-only), `cubic`
+//! (comment-only), and `greptile` (REST API v1) adapters.
 
 pub mod coderabbit;
 pub mod compact;
+pub mod cubic;
 pub mod dispatch;
 pub mod duration;
 pub mod github_var;
@@ -30,9 +31,14 @@ use crate::env::EnvLookup;
 use crate::error::{GitHubError, ValidationError};
 use crate::github::{
     GhCheckRun, GhCommitStatus, GhIssueComment, GhPullRequest, GhPullReview, GitHubReadClient,
-    GitHubWriteClient, MarkerTrustPolicy,
+    GitHubWriteClient, MarkerTrustPolicy, append_marker,
 };
 use crate::pr::compact::{CompactionConfig, MAX_MAX_BYTES, MIN_MAX_BYTES};
+use crate::pr::duration::parse_human_duration;
+use crate::pr::probe_helpers::{
+    RankedSignal, SignalSource, check_run_header_matches_any, check_run_signal_timestamp,
+    matches_any_anchored_prefix, matches_check_run, parse_retry_after_from_check_run,
+};
 use crate::pr::state::{
     PendingReceipt, classify_billing_inactive_reason, classify_config_error_reason,
     classify_evidence_phrase, classify_in_progress_evidence, classify_ineligible_reason,
@@ -1192,4 +1198,155 @@ pub(crate) fn validate_store_repo(
         });
     }
     Ok(())
+}
+
+/// Posts a comment-only review trigger (`mention_command` + line-2
+/// `secondchair:v1` marker) and maps GitHub write errors to [`TriggerResult`].
+///
+/// Shared by comment-only adapters (`coderabbit`, `cubic`) so clock-domain
+/// alignment (`dispatched_at_override = Some(comment.created_at)`) and
+/// ambiguous-vs-definite error handling stay identical.
+pub(crate) async fn trigger_mention_comment(
+    name: &ProviderName,
+    mention_command: &str,
+    ctx: &PrDispatchContext,
+    rt: &PrRuntime,
+) -> TriggerResult {
+    let Some(body) = append_marker(mention_command, Some(name), &ctx.head_sha, ctx.attempt) else {
+        return TriggerResult::Rejected(AttemptDisposition::ConfigError {
+            reason: "config_error".to_owned(),
+            billing_inactive: false,
+        });
+    };
+
+    match rt
+        .github_write
+        .create_issue_comment(&ctx.repo, ctx.pr_number, &body)
+        .await
+    {
+        Ok(comment) => TriggerResult::Accepted {
+            trigger_comment_id: Some(comment.id),
+            dispatched_at_override: Some(comment.created_at),
+            remote_review_id: None,
+        },
+        Err(GitHubError::HttpStatus { status }) if status >= 500 => TriggerResult::Ambiguous {
+            reason: "transient_failure".to_owned(),
+        },
+        Err(GitHubError::Transport {
+            is_connect: false, ..
+        }) => TriggerResult::Ambiguous {
+            reason: "transient_failure".to_owned(),
+        },
+        Err(GitHubError::Transport {
+            is_connect: true, ..
+        }) => TriggerResult::Rejected(AttemptDisposition::TransientFailure {
+            reason: "connect_error".to_owned(),
+        }),
+        Err(GitHubError::Unauthorized | GitHubError::Forbidden { .. }) => {
+            TriggerResult::Rejected(AttemptDisposition::ConfigError {
+                reason: "auth_rejected".to_owned(),
+                billing_inactive: false,
+            })
+        }
+        Err(GitHubError::RateLimited { .. }) => {
+            // Do not conflate GitHub API throttling with vendor review quota.
+            TriggerResult::Rejected(AttemptDisposition::TransientFailure {
+                reason: "transient_failure".to_owned(),
+            })
+        }
+        Err(
+            GitHubError::HttpStatus { .. } | GitHubError::NotFound | GitHubError::CrossHostRedirect,
+        ) => TriggerResult::Rejected(AttemptDisposition::ConfigError {
+            reason: "config_error".to_owned(),
+            billing_inactive: false,
+        }),
+    }
+}
+
+/// Evaluates one check run for a comment-only PR bot (`coderabbit`, `cubic`).
+///
+/// Checks anchored `rate_limit_headers` against `name`/`output_title` **before**
+/// `conclusion == "success"` (never inspecting `output_summary`). Accepts
+/// `run.name` matching an anchored rate-limit header even when
+/// `run.name != check_name` so unfiltered probe slices still detect distinct
+/// rate-limit check names while enforcing exact `app_slug` authenticity.
+pub(crate) fn evaluate_comment_bot_check_run(
+    run: &GhCheckRun,
+    receipt: &PendingReceipt,
+    app_slug: &str,
+    check_name: &str,
+    rate_limit_headers: &[&str],
+    benign_noop_headers: &[&str],
+) -> Option<RankedSignal> {
+    let effective_check_name = if matches_any_anchored_prefix(&run.name, rate_limit_headers) {
+        run.name.as_str()
+    } else {
+        check_name
+    };
+    if !matches_check_run(run, receipt, app_slug, effective_check_name) {
+        return None;
+    }
+
+    let verdict = if check_run_header_matches_any(run, rate_limit_headers) {
+        ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
+            retry_after: parse_check_run_retry_after(run, rate_limit_headers),
+            scope: LimitScope::RollingWindow,
+            reason: "review_rate_limited".to_owned(),
+        })
+    } else if run.status.eq_ignore_ascii_case("queued") {
+        ProbeVerdict::InProgress {
+            evidence: "check_run_queued".to_owned(),
+        }
+    } else if run.status.eq_ignore_ascii_case("in_progress") {
+        ProbeVerdict::InProgress {
+            evidence: "check_run_in_progress".to_owned(),
+        }
+    } else if run.status.eq_ignore_ascii_case("completed") {
+        let conclusion = run.conclusion.as_deref()?;
+        if conclusion.eq_ignore_ascii_case("success") {
+            ProbeVerdict::Resolved(AttemptDisposition::Succeeded {
+                evidence: "check_run_success".to_owned(),
+                billable_credits: None,
+            })
+        } else if (conclusion.eq_ignore_ascii_case("skipped")
+            || conclusion.eq_ignore_ascii_case("neutral"))
+            && check_run_header_matches_any(run, benign_noop_headers)
+        {
+            ProbeVerdict::Resolved(AttemptDisposition::NoOp {
+                reason: "no_op".to_owned(),
+            })
+        } else if conclusion.eq_ignore_ascii_case("cancelled") {
+            ProbeVerdict::Resolved(AttemptDisposition::TransientFailure {
+                reason: "check_run_cancelled".to_owned(),
+            })
+        } else {
+            // `failure`, `timed_out`, `action_required`, or unrecognized
+            // `skipped`/`neutral` without a benign template are ignored so a
+            // companion PR review or timeout cascade can settle cleanly.
+            return None;
+        }
+    } else {
+        return None;
+    };
+
+    Some(RankedSignal {
+        source: SignalSource::CheckRun,
+        id: run.id,
+        timestamp: check_run_signal_timestamp(run),
+        verdict,
+    })
+}
+
+fn parse_check_run_retry_after(run: &GhCheckRun, rate_limit_headers: &[&str]) -> Option<Duration> {
+    if let Some(delay) = parse_retry_after_from_check_run(run, rate_limit_headers) {
+        return Some(delay);
+    }
+    // If `run.name` matched without carrying a duration, also parse
+    // `output_title` when it independently matches an anchored template.
+    // Never inspects `output_summary`.
+    run.output_title.as_deref().and_then(|title| {
+        matches_any_anchored_prefix(title, rate_limit_headers)
+            .then(|| parse_human_duration(title))
+            .flatten()
+    })
 }
