@@ -1,0 +1,750 @@
+//! Uniform `--json` envelope and human-readable CLI output formatters.
+//!
+//! When `--json` is active, `stdout` emits strictly a single JSON object of the
+//! form `{ schema_version, command, ok, timestamp, data, warnings, error }`
+//! (with `schema_version = 1`), and all `tracing` diagnostics remain on
+//! `stderr`. None of the report structs or formatters include raw environment
+//! values, `argv`, `api_key_env`, or `env_passthrough` names.
+
+use std::collections::BTreeSet;
+use std::io::{self, Write};
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde::Serialize;
+
+use crate::error::exit_code;
+use crate::local::state::{CooldownReason, LocalReservation, SkipReason};
+use crate::local::{LocalAttemptOutcome, LocalAttemptRecord, LocalRunReport, LocalSkippedProfile};
+use crate::quota::truncate_seconds;
+use crate::types::{BucketId, CooldownKind, LimitScope, ProviderName, ResetDay};
+
+/// Current `schema_version` emitted in `--json` output envelopes.
+pub const JSON_OUTPUT_SCHEMA_VERSION: u32 = 1;
+
+/// Structured error payload embedded in [`JsonEnvelope::error`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JsonError {
+    pub code: &'static str,
+    pub exit_code: u8,
+    pub message: String,
+}
+
+/// Uniform `--json` output envelope written as a single JSON object on `stdout`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JsonEnvelope<T: Serialize> {
+    pub schema_version: u32,
+    pub command: &'static str,
+    pub ok: bool,
+    pub timestamp: DateTime<Utc>,
+    pub data: Option<T>,
+    pub warnings: Vec<String>,
+    pub error: Option<JsonError>,
+}
+
+impl<T: Serialize> JsonEnvelope<T> {
+    /// Builds an envelope carrying a typed command payload `data`.
+    #[must_use]
+    pub fn with_data(
+        command: &'static str,
+        timestamp: DateTime<Utc>,
+        data: T,
+        warnings: Vec<String>,
+        error: Option<JsonError>,
+    ) -> Self {
+        Self {
+            schema_version: JSON_OUTPUT_SCHEMA_VERSION,
+            command,
+            ok: error.is_none(),
+            timestamp: truncate_seconds(timestamp),
+            data: Some(data),
+            warnings,
+            error,
+        }
+    }
+}
+
+impl JsonEnvelope<()> {
+    /// Builds a failure envelope with `data: null` and `ok: false`.
+    #[must_use]
+    pub fn error(
+        command: &'static str,
+        timestamp: DateTime<Utc>,
+        warnings: Vec<String>,
+        error: JsonError,
+    ) -> Self {
+        Self {
+            schema_version: JSON_OUTPUT_SCHEMA_VERSION,
+            command,
+            ok: false,
+            timestamp: truncate_seconds(timestamp),
+            data: None,
+            warnings,
+            error: Some(error),
+        }
+    }
+}
+
+/// Per-bucket quota, cooldown, and active-reservation summary for `status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BucketStatusEntry {
+    pub bucket: BucketId,
+    pub profiles: Vec<ProviderName>,
+    pub configured: bool,
+    pub hourly_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hourly_cap: Option<u32>,
+    pub rolling_7d_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rolling_7d_cap: Option<u32>,
+    pub monthly_count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monthly_cap: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monthly_window_start: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_day: Option<ResetDay>,
+    pub active_reservations: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cooldown_until: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cooldown_kind: Option<CooldownKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cooldown_reason: Option<CooldownReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_dispatched_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_succeeded_at: Option<DateTime<Utc>>,
+}
+
+/// Structured payload emitted by local `secondchair status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StatusReport {
+    pub backend: &'static str,
+    pub state_file: String,
+    pub state_exists: bool,
+    pub schema_version: u32,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub default_order: Vec<ProviderName>,
+    pub buckets: Vec<BucketStatusEntry>,
+    pub active_reservations: Vec<LocalReservation>,
+}
+
+/// Structured payload emitted by local `secondchair reset`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResetReport {
+    pub backend: &'static str,
+    pub state_file: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bucket: Option<BucketId>,
+    pub clear_reservations: bool,
+    pub changed: bool,
+    pub cleared_cooldowns: BTreeSet<BucketId>,
+    pub cleared_reservations: Vec<LocalReservation>,
+}
+
+/// Returns the [`JsonError`] describing a non-zero [`LocalRunReport`], or
+/// `None` for exit-`0` outcomes.
+#[must_use]
+pub fn run_report_error(report: &LocalRunReport) -> Option<JsonError> {
+    match report {
+        LocalRunReport::Completed { .. } | LocalRunReport::DryRunSelected { .. } => None,
+        LocalRunReport::GateFailed {
+            profile,
+            exit_code: code,
+            ..
+        } => Some(JsonError {
+            code: "gate_failed",
+            exit_code: exit_code::USAGE_OR_VALIDATION,
+            message: format!("profile `{profile}` triggered severity gate (exit code {code})"),
+        }),
+        LocalRunReport::AllExhausted { skipped, attempts } => {
+            let message = if skipped.is_empty() && attempts.is_empty() {
+                "no local profiles configured in [local].profiles or default_order"
+            } else {
+                "all configured local profiles are in cooldown or exhausted"
+            };
+            Some(JsonError {
+                code: "all_exhausted",
+                exit_code: exit_code::ALL_EXHAUSTED,
+                message: message.to_owned(),
+            })
+        }
+        LocalRunReport::DryRunAllExhausted { skipped } => {
+            let message = if skipped.is_empty() {
+                "no local profiles configured in [local].profiles or default_order"
+            } else {
+                "all configured local profiles are in cooldown or exhausted"
+            };
+            Some(JsonError {
+                code: "all_exhausted",
+                exit_code: exit_code::ALL_EXHAUSTED,
+                message: message.to_owned(),
+            })
+        }
+        LocalRunReport::AllFailed { .. } => Some(JsonError {
+            code: "all_providers_failed",
+            exit_code: exit_code::ALL_PROVIDERS_FAILED,
+            message: "all attempted local profiles failed".to_owned(),
+        }),
+    }
+}
+
+/// Writes `envelope` as a single compact JSON line to `writer`.
+///
+/// Serialization errors are mapped to a static message so no runtime values can
+/// leak through error formatting.
+pub fn write_json_envelope<T: Serialize, W: Write>(
+    writer: &mut W,
+    envelope: &JsonEnvelope<T>,
+) -> io::Result<()> {
+    serde_json::to_writer(&mut *writer, envelope)
+        .map_err(|_| io::Error::other("failed to serialize JSON output"))?;
+    writer.write_all(b"\n")?;
+    writer.flush()
+}
+
+/// Renders a [`LocalRunReport`] for human consumption.
+///
+/// Review subprocess output is preserved verbatim on `stdout` (and child
+/// `stderr` on `stderr`) so `secondchair run` stays composable in pipes, while
+/// `secondchair`'s own summary and diagnostics are written to `stderr`.
+pub fn write_human_run<WO: Write, WE: Write>(
+    out: &mut WO,
+    err: &mut WE,
+    report: &LocalRunReport,
+    warnings: &[String],
+    quiet: bool,
+) -> io::Result<()> {
+    if !quiet {
+        write_human_warnings(err, warnings)?;
+    }
+
+    match report {
+        LocalRunReport::Completed {
+            profile,
+            bucket,
+            duration_ms,
+            reused,
+            review_skipped,
+            stdout,
+            stderr,
+            ..
+        } => {
+            write_child_streams(out, err, stdout, stderr)?;
+            if !quiet {
+                let note = if *review_skipped {
+                    "; review skipped, quota released"
+                } else if *reused {
+                    "; reused checkpoint, quota released"
+                } else {
+                    ""
+                };
+                writeln!(
+                    err,
+                    "secondchair: completed profile `{profile}` (bucket `{bucket}`, {duration_ms}ms{note})"
+                )?;
+                err.flush()?;
+            }
+        }
+        LocalRunReport::GateFailed {
+            profile,
+            bucket,
+            exit_code: code,
+            duration_ms,
+            stdout,
+            stderr,
+            ..
+        } => {
+            write_child_streams(out, err, stdout, stderr)?;
+            writeln!(
+                err,
+                "error: profile `{profile}` (bucket `{bucket}`) triggered severity gate (exit code {code}, {duration_ms}ms)"
+            )?;
+            err.flush()?;
+        }
+        LocalRunReport::DryRunSelected {
+            profile,
+            bucket,
+            skipped,
+        } => {
+            writeln!(
+                out,
+                "dry-run: would run profile `{profile}` (bucket `{bucket}`)"
+            )?;
+            write_skipped_lines(out, skipped)?;
+            out.flush()?;
+        }
+        LocalRunReport::DryRunAllExhausted { skipped } => {
+            if let Some(json_err) = run_report_error(report) {
+                writeln!(err, "error: {}", json_err.message)?;
+            }
+            write_skipped_lines(err, skipped)?;
+            err.flush()?;
+        }
+        LocalRunReport::AllExhausted { skipped, attempts }
+        | LocalRunReport::AllFailed { skipped, attempts } => {
+            if let Some(json_err) = run_report_error(report) {
+                writeln!(err, "error: {}", json_err.message)?;
+            }
+            write_skipped_lines(err, skipped)?;
+            write_attempt_lines(err, attempts)?;
+            err.flush()?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Renders a [`StatusReport`] as a readable human table on `out`.
+pub fn write_human_status<W: Write>(out: &mut W, report: &StatusReport) -> io::Result<()> {
+    match report.updated_at {
+        Some(updated_at) => writeln!(
+            out,
+            "Local state: {} (updated {})",
+            report.state_file,
+            fmt_ts(updated_at)
+        )?,
+        None => writeln!(out, "Local state: {} (not yet created)", report.state_file)?,
+    }
+
+    if !report.default_order.is_empty() {
+        let joined = report
+            .default_order
+            .iter()
+            .map(ProviderName::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(out, "Default order: {joined}")?;
+    }
+
+    if report.buckets.is_empty() {
+        writeln!(out, "No local quota buckets found.")?;
+    } else {
+        let headers = [
+            "BUCKET", "PROFILES", "1H", "7D", "MONTHLY", "ACTIVE", "COOLDOWN",
+        ];
+        let mut rows: Vec<[String; 7]> = Vec::with_capacity(report.buckets.len());
+        for entry in &report.buckets {
+            let profiles = if entry.profiles.is_empty() {
+                "-".to_owned()
+            } else {
+                entry
+                    .profiles
+                    .iter()
+                    .map(ProviderName::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            rows.push([
+                entry.bucket.as_str().to_owned(),
+                profiles,
+                fmt_ratio(entry.hourly_count, entry.hourly_cap),
+                fmt_ratio(entry.rolling_7d_count, entry.rolling_7d_cap),
+                fmt_ratio(entry.monthly_count as usize, entry.monthly_cap),
+                entry.active_reservations.to_string(),
+                fmt_cooldown(entry),
+            ]);
+        }
+
+        let mut widths = headers.map(str::len);
+        for row in &rows {
+            for (idx, cell) in row.iter().enumerate() {
+                widths[idx] = widths[idx].max(cell.len());
+            }
+        }
+
+        writeln!(out)?;
+        write_table_row(out, &headers, &widths)?;
+        for row in &rows {
+            let refs = [
+                row[0].as_str(),
+                row[1].as_str(),
+                row[2].as_str(),
+                row[3].as_str(),
+                row[4].as_str(),
+                row[5].as_str(),
+                row[6].as_str(),
+            ];
+            write_table_row(out, &refs, &widths)?;
+        }
+    }
+
+    if !report.active_reservations.is_empty() {
+        writeln!(out)?;
+        writeln!(out, "Active reservations:")?;
+        for res in &report.active_reservations {
+            write!(
+                out,
+                "  {}  bucket={}  created={}  credits={}",
+                res.id,
+                res.bucket,
+                fmt_ts(res.created_at),
+                res.credits
+            )?;
+            if let Some(pid) = res.pid {
+                write!(out, "  pid={pid}")?;
+            }
+            if let Some(expires_at) = res.expires_at {
+                write!(out, "  expires={}", fmt_ts(expires_at))?;
+            }
+            writeln!(out)?;
+        }
+    }
+
+    out.flush()
+}
+
+/// Renders a [`ResetReport`] as a concise human summary on `out`.
+pub fn write_human_reset<W: Write>(out: &mut W, report: &ResetReport) -> io::Result<()> {
+    if !report.changed {
+        match &report.bucket {
+            Some(bucket) => writeln!(
+                out,
+                "No cooldowns or reservations cleared for bucket `{bucket}` ({}).",
+                report.state_file
+            )?,
+            None => writeln!(
+                out,
+                "No cooldowns or reservations cleared ({}).",
+                report.state_file
+            )?,
+        }
+        return out.flush();
+    }
+
+    if !report.cleared_cooldowns.is_empty() {
+        let buckets = report
+            .cleared_cooldowns
+            .iter()
+            .map(BucketId::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(out, "Cleared cooldowns for buckets: {buckets}")?;
+    }
+    if !report.cleared_reservations.is_empty() {
+        writeln!(
+            out,
+            "Cleared {} active reservation(s) (existing debits retained).",
+            report.cleared_reservations.len()
+        )?;
+    }
+    out.flush()
+}
+
+/// Writes a human-readable error message and any warnings to `err`.
+pub fn write_human_error<W: Write>(
+    err: &mut W,
+    message: &str,
+    warnings: &[String],
+    quiet: bool,
+) -> io::Result<()> {
+    if !quiet {
+        write_human_warnings(err, warnings)?;
+    }
+    writeln!(err, "error: {message}")?;
+    err.flush()
+}
+
+fn write_human_warnings<W: Write>(err: &mut W, warnings: &[String]) -> io::Result<()> {
+    for warning in warnings {
+        writeln!(err, "warning: {warning}")?;
+    }
+    Ok(())
+}
+
+fn write_child_streams<WO: Write, WE: Write>(
+    out: &mut WO,
+    err: &mut WE,
+    stdout: &str,
+    stderr: &str,
+) -> io::Result<()> {
+    if !stdout.is_empty() {
+        out.write_all(stdout.as_bytes())?;
+        out.flush()?;
+    }
+    if !stderr.is_empty() {
+        err.write_all(stderr.as_bytes())?;
+        if !stderr.ends_with('\n') {
+            err.write_all(b"\n")?;
+        }
+    }
+    Ok(())
+}
+
+fn write_skipped_lines<W: Write>(w: &mut W, skipped: &[LocalSkippedProfile]) -> io::Result<()> {
+    for item in skipped {
+        writeln!(
+            w,
+            "  skipped `{}` (bucket `{}`): {}",
+            item.profile,
+            item.bucket,
+            format_skip_reason(&item.reason)
+        )?;
+    }
+    Ok(())
+}
+
+fn write_attempt_lines<W: Write>(w: &mut W, attempts: &[LocalAttemptRecord]) -> io::Result<()> {
+    for item in attempts {
+        writeln!(
+            w,
+            "  attempted `{}` (bucket `{}`): {}",
+            item.profile,
+            item.bucket,
+            format_attempt_outcome(&item.outcome)
+        )?;
+    }
+    Ok(())
+}
+
+fn format_skip_reason(reason: &SkipReason) -> String {
+    match reason {
+        SkipReason::Cooldown {
+            kind,
+            until,
+            reason,
+        } => match reason {
+            Some(r) => format!(
+                "{} cooldown until {} ({})",
+                cooldown_kind_str(*kind),
+                fmt_ts(*until),
+                cooldown_reason_str(*r)
+            ),
+            None => format!(
+                "{} cooldown until {}",
+                cooldown_kind_str(*kind),
+                fmt_ts(*until)
+            ),
+        },
+        SkipReason::HourlyCapExceeded {
+            count,
+            cap,
+            ready_at,
+        } => format_cap_exceeded("hourly", *count, cap.get(), *ready_at),
+        SkipReason::Rolling7dCapExceeded {
+            count,
+            cap,
+            ready_at,
+        } => format_cap_exceeded("7d", *count, cap.get(), *ready_at),
+        SkipReason::MonthlyCapExceeded {
+            used,
+            cap,
+            ready_at,
+        } => format_cap_exceeded("monthly", *used as usize, cap.get(), *ready_at),
+    }
+}
+
+fn format_cap_exceeded(
+    label: &str,
+    used: usize,
+    cap: u32,
+    ready_at: Option<DateTime<Utc>>,
+) -> String {
+    match ready_at {
+        Some(ts) => format!(
+            "{label} cap reached ({used}/{cap}, ready at {})",
+            fmt_ts(ts)
+        ),
+        None => format!("{label} cap reached ({used}/{cap})"),
+    }
+}
+
+fn format_attempt_outcome(outcome: &LocalAttemptOutcome) -> String {
+    match outcome {
+        LocalAttemptOutcome::Completed {
+            exit_code: code,
+            duration_ms,
+            ..
+        } => format!("completed (exit code {code}, {duration_ms}ms)"),
+        LocalAttemptOutcome::GateFailed {
+            exit_code: code,
+            duration_ms,
+        } => format!("severity gate failed (exit code {code}, {duration_ms}ms)"),
+        LocalAttemptOutcome::RateLimited {
+            scope,
+            cooldown_until,
+            reason,
+            ..
+        } => match cooldown_until {
+            Some(until) => format!(
+                "rate limited ({}; {reason}; cooldown until {})",
+                limit_scope_str(*scope),
+                fmt_ts(*until)
+            ),
+            None => format!("rate limited ({}; {reason})", limit_scope_str(*scope)),
+        },
+        LocalAttemptOutcome::FailedTransient { reason, .. } => {
+            format!("transient failure: {reason}")
+        }
+        LocalAttemptOutcome::FailedConfig { reason } => format!("configuration failure: {reason}"),
+    }
+}
+
+fn fmt_ratio(count: usize, cap: Option<u32>) -> String {
+    match cap {
+        Some(limit) => format!("{count}/{limit}"),
+        None => format!("{count}/-"),
+    }
+}
+
+fn fmt_cooldown(entry: &BucketStatusEntry) -> String {
+    match entry.cooldown_until {
+        Some(until) => {
+            let kind = entry.cooldown_kind.map_or("rate_limit", cooldown_kind_str);
+            match entry.cooldown_reason {
+                Some(reason) => format!(
+                    "{kind} until {} ({})",
+                    fmt_ts(until),
+                    cooldown_reason_str(reason)
+                ),
+                None => format!("{kind} until {}", fmt_ts(until)),
+            }
+        }
+        None => "ready".to_owned(),
+    }
+}
+
+fn write_table_row<W: Write>(
+    out: &mut W,
+    cells: &[&str; 7],
+    widths: &[usize; 7],
+) -> io::Result<()> {
+    for (idx, (&cell, &width)) in cells.iter().zip(widths.iter()).enumerate() {
+        if idx + 1 == cells.len() {
+            writeln!(out, "{cell}")?;
+        } else {
+            write!(out, "{cell:<width$}  ")?;
+        }
+    }
+    Ok(())
+}
+
+fn fmt_ts(ts: DateTime<Utc>) -> String {
+    truncate_seconds(ts).to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+const fn cooldown_kind_str(kind: CooldownKind) -> &'static str {
+    match kind {
+        CooldownKind::RateLimit => "rate_limit",
+        CooldownKind::Timeout => "timeout",
+    }
+}
+
+const fn cooldown_reason_str(reason: CooldownReason) -> &'static str {
+    match reason {
+        CooldownReason::RateLimited => "rate_limited",
+        CooldownReason::FairUseLimited => "fair_use_limited",
+        CooldownReason::BillingCycleExhausted => "billing_cycle_exhausted",
+        CooldownReason::PaidCreditsConfirmationRequired => "paid_credits_confirmation_required",
+        CooldownReason::Timeout => "timeout",
+    }
+}
+
+const fn limit_scope_str(scope: LimitScope) -> &'static str {
+    match scope {
+        LimitScope::RollingWindow => "rolling_window",
+        LimitScope::FairUse => "fair_use",
+        LimitScope::BillingCycle => "billing_cycle",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+    use serde_json::Value;
+
+    use super::*;
+
+    fn utc(y: i32, m: u32, d: u32, h: u32, min: u32, s: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(y, m, d, h, min, s).unwrap()
+    }
+
+    #[test]
+    fn json_envelope_always_includes_all_seven_fields() {
+        let now = utc(2026, 12, 17, 15, 30, 45);
+        let env = JsonEnvelope::error(
+            "run",
+            now,
+            vec!["heads up".to_owned()],
+            JsonError {
+                code: "validation_error",
+                exit_code: 2,
+                message: "bad flag".to_owned(),
+            },
+        );
+        let mut buf = Vec::new();
+        write_json_envelope(&mut buf, &env).unwrap();
+        let line = String::from_utf8(buf).unwrap();
+        assert!(line.ends_with('\n'));
+        assert_eq!(line.lines().count(), 1);
+
+        let parsed: Value = serde_json::from_str(&line).unwrap();
+        let obj = parsed.as_object().unwrap();
+        assert_eq!(obj.len(), 7);
+        assert_eq!(obj["schema_version"], 1);
+        assert_eq!(obj["command"], "run");
+        assert_eq!(obj["ok"], false);
+        assert_eq!(obj["timestamp"], "2026-12-17T15:30:45Z");
+        assert!(obj["data"].is_null());
+        assert_eq!(obj["warnings"], serde_json::json!(["heads up"]));
+        assert_eq!(obj["error"]["code"], "validation_error");
+        assert_eq!(obj["error"]["exit_code"], 2);
+        assert_eq!(obj["error"]["message"], "bad flag");
+    }
+
+    #[test]
+    fn human_status_and_reset_render_cleanly() {
+        let now = utc(2026, 12, 17, 16, 0, 0);
+        let report = StatusReport {
+            backend: "file",
+            state_file: "/tmp/local-state.json".to_owned(),
+            state_exists: true,
+            schema_version: 1,
+            updated_at: Some(now),
+            default_order: vec![ProviderName::try_from("claude").unwrap()],
+            buckets: vec![BucketStatusEntry {
+                bucket: BucketId::try_from("claude-personal").unwrap(),
+                profiles: vec![ProviderName::try_from("claude").unwrap()],
+                configured: true,
+                hourly_count: 1,
+                hourly_cap: Some(3),
+                rolling_7d_count: 4,
+                rolling_7d_cap: None,
+                monthly_count: 10,
+                monthly_cap: Some(50),
+                monthly_window_start: Some(utc(2026, 12, 1, 0, 0, 0)),
+                reset_day: Some(ResetDay::default()),
+                active_reservations: 0,
+                cooldown_until: None,
+                cooldown_kind: None,
+                cooldown_reason: None,
+                last_dispatched_at: Some(now),
+                last_succeeded_at: Some(now),
+            }],
+            active_reservations: Vec::new(),
+        };
+        let mut out = Vec::new();
+        write_human_status(&mut out, &report).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Local state: /tmp/local-state.json (updated 2026-12-17T16:00:00Z)"));
+        assert!(text.contains("claude-personal"));
+        assert!(text.contains("1/3"));
+        assert!(text.contains("4/-"));
+        assert!(text.contains("10/50"));
+        assert!(text.contains("ready"));
+
+        let reset = ResetReport {
+            backend: "file",
+            state_file: "/tmp/local-state.json".to_owned(),
+            bucket: None,
+            clear_reservations: false,
+            changed: false,
+            cleared_cooldowns: BTreeSet::new(),
+            cleared_reservations: Vec::new(),
+        };
+        let mut reset_out = Vec::new();
+        write_human_reset(&mut reset_out, &reset).unwrap();
+        let reset_text = String::from_utf8(reset_out).unwrap();
+        assert!(reset_text.contains("No cooldowns or reservations cleared"));
+    }
+}

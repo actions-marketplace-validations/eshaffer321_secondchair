@@ -9,19 +9,18 @@ publish = false
 [dependencies]
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1.54", features = ["rt", "process", "time", "io-util"] }
+tokio = { version = "1.54", features = ["rt", "rt-multi-thread", "macros", "signal", "process", "time", "io-util"] }
 toml = { version = "1.2", features = ["parse", "display", "serde"] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", default-features = false, features = ["process", "std"] }
-
-[dev-dependencies]
-tokio = { version = "1.54", features = ["macros"] }
 
 [lints.rust]
 unsafe_code = "forbid"

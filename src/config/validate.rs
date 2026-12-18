@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
-use crate::config::{CONFIG_SCHEMA_VERSION, LocalProfileConfig, RepoConfig, UserConfig};
+use crate::config::{
+    CONFIG_SCHEMA_VERSION, LocalProfileConfig, RepoConfig, UserConfig, is_valid_state_file_name,
+};
 use crate::error::ValidationError;
 use crate::types::{
     BucketId, MAX_COOLDOWN_MINUTES, MAX_QUOTA_CAP, MIN_COOLDOWN_MINUTES, ProviderName,
@@ -96,7 +98,7 @@ pub fn validate_user_config(cfg: &UserConfig) -> Result<(), ValidationError> {
     validate_schema_version(cfg.schema_version)?;
 
     if let Some(ref state_file) = cfg.state_file
-        && (state_file.as_os_str().is_empty() || !state_file.is_absolute())
+        && (!state_file.is_absolute() || !is_valid_state_file_name(state_file))
     {
         return Err(ValidationError::InvalidStateFilePath);
     }
@@ -543,7 +545,16 @@ mod tests {
             ConfigError::Validation(ValidationError::InvalidMaxStdinBytes { .. })
         ));
 
-        for bad_state in ["", "local-state.json", "./state.json", "~/x.json"] {
+        for bad_state in [
+            "",
+            "local-state.json",
+            "./state.json",
+            "~/x.json",
+            "/",
+            "/var/tmp/",
+            "/var/tmp/.",
+            "/var/tmp/..",
+        ] {
             let err = UserConfig::from_toml_str(&format!(
                 "schema_version = 1\nstate_file = \"{bad_state}\"\n"
             ))

@@ -20,7 +20,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::Builder as TempFileBuilder;
 
 use crate::clock::{Clock, SystemClock};
-use crate::config::{LocalProfileConfig, is_non_empty_absolute};
+use crate::config::{LocalProfileConfig, is_non_empty_absolute, is_valid_state_file_name};
 use crate::env::EnvLookup;
 use crate::error::StateError;
 use crate::quota::{
@@ -744,6 +744,7 @@ pub struct FileLocalStore {
     path: PathBuf,
     lock_path: PathBuf,
     clock: Arc<dyn Clock>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for FileLocalStore {
@@ -753,6 +754,24 @@ impl fmt::Debug for FileLocalStore {
             .field("lock_path", &self.lock_path)
             .finish_non_exhaustive()
     }
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn cancelled_error() -> StateError {
+    StateError::BlockingTask {
+        reason: "blocking state operation was cancelled",
+    }
+}
+
+fn is_cancelled(store_flag: &AtomicBool, op_flag: &AtomicBool) -> bool {
+    store_flag.load(Ordering::Acquire) || op_flag.load(Ordering::Acquire)
 }
 
 impl FileLocalStore {
@@ -774,7 +793,17 @@ impl FileLocalStore {
             path,
             lock_path,
             clock,
+            cancelled: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Attaches a shared cancellation flag observed before, during, and
+    /// immediately after acquiring the exclusive lock so an interrupted caller
+    /// never mutates state after waking from lock contention.
+    #[must_use]
+    pub fn with_cancel_flag(mut self, cancelled: Arc<AtomicBool>) -> Self {
+        self.cancelled = cancelled;
+        self
     }
 
     /// Returns the path to the JSON state file.
@@ -802,13 +831,24 @@ impl FileLocalStore {
     /// unlocked reads observe either the complete previous or complete next
     /// state. Refuses symlinks and returns sanitized errors on corrupt JSON.
     pub async fn load(&self) -> Result<LocalState, StateError> {
+        self.load_with_exists().await.map(|(state, _)| state)
+    }
+
+    /// Loads [`LocalState`] read-only and reports whether the state file
+    /// existed during the same blocking read (avoiding a separate metadata
+    /// check / TOCTOU race).
+    pub(crate) async fn load_with_exists(&self) -> Result<(LocalState, bool), StateError> {
         let path = self.path.clone();
         let clock = Arc::clone(&self.clock);
+        let cancelled = Arc::clone(&self.cancelled);
         tokio::task::spawn_blocking(move || {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(cancelled_error());
+            }
             validate_state_path(&path)?;
             match read_state_file(&path)? {
-                Some(state) => Ok(state),
-                None => Ok(LocalState::empty(clock.now())),
+                Some(state) => Ok((state, true)),
+                None => Ok((LocalState::empty(clock.now()), false)),
             }
         })
         .await
@@ -866,26 +906,43 @@ impl FileLocalStore {
         let path = self.path.clone();
         let lock_path = self.lock_path.clone();
         let clock = Arc::clone(&self.clock);
+        let store_cancelled = Arc::clone(&self.cancelled);
+        let op_cancelled = Arc::new(AtomicBool::new(false));
+        let op_cancelled_worker = Arc::clone(&op_cancelled);
+        let _cancel_guard = CancelOnDrop(op_cancelled);
         tokio::task::spawn_blocking(move || {
+            if is_cancelled(&store_cancelled, &op_cancelled_worker) {
+                return Err(cancelled_error());
+            }
             let parent = validate_state_path(&path)?;
-            // Reject a symlinked state file before creating parent dir or lock file.
-            reject_if_symlink(&path)?;
+            // Reject a symlinked or non-regular state file (and symlinked lock
+            // file) before creating parent dirs or sidecar `.lock` files.
+            reject_if_symlink_or_non_file(&path)?;
             reject_if_symlink(&lock_path)?;
             ensure_parent_dir(parent)?;
 
             let lock_file = open_lock_file(&lock_path)?;
-            lock_exclusive(&lock_file, &lock_path)?;
+            lock_exclusive(
+                &lock_file,
+                &lock_path,
+                &store_cancelled,
+                &op_cancelled_worker,
+            )?;
 
-            let result = (|| {
-                let existed = read_state_file(&path)?;
-                let now = clock.now();
-                let mut state = existed.unwrap_or_else(|| LocalState::empty(now));
-                let (output, changed) = f(&mut state, now);
-                if changed {
-                    write_state_atomic(&path, parent, &state)?;
-                }
-                Ok(output)
-            })();
+            let result = if is_cancelled(&store_cancelled, &op_cancelled_worker) {
+                Err(cancelled_error())
+            } else {
+                (|| {
+                    let existed = read_state_file(&path)?;
+                    let now = clock.now();
+                    let mut state = existed.unwrap_or_else(|| LocalState::empty(now));
+                    let (output, changed) = f(&mut state, now);
+                    if changed {
+                        write_state_atomic(&path, parent, &state)?;
+                    }
+                    Ok(output)
+                })()
+            };
 
             let _ = lock_file.unlock();
             result
@@ -984,7 +1041,7 @@ impl TryFrom<RawLocalState> for LocalState {
 // --- Filesystem, locking, and OS helpers ---
 
 fn validate_state_path(path: &Path) -> Result<&Path, StateError> {
-    if path.as_os_str().is_empty() || path.file_name().is_none() {
+    if !is_valid_state_file_name(path) {
         return Err(StateError::Io {
             path: path.to_path_buf(),
             source: io::Error::new(ErrorKind::InvalidInput, "state path must name a file"),
@@ -994,6 +1051,24 @@ fn validate_state_path(path: &Path) -> Result<&Path, StateError> {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     })
+}
+
+fn reject_if_symlink_or_non_file(path: &Path) -> Result<(), StateError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(StateError::SymlinkRefused {
+            path: path.to_path_buf(),
+        }),
+        Ok(meta) if !meta.file_type().is_file() => Err(StateError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::new(ErrorKind::InvalidInput, "state path is not a regular file"),
+        }),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(StateError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
 }
 
 fn reject_if_symlink(path: &Path) -> Result<(), StateError> {
@@ -1228,11 +1303,23 @@ fn open_lock_file(lock_path: &Path) -> Result<File, StateError> {
     })
 }
 
-fn lock_exclusive(file: &File, lock_path: &Path) -> Result<(), StateError> {
+fn lock_exclusive(
+    file: &File,
+    lock_path: &Path,
+    store_cancelled: &AtomicBool,
+    op_cancelled: &AtomicBool,
+) -> Result<(), StateError> {
     loop {
+        if is_cancelled(store_cancelled, op_cancelled) {
+            return Err(cancelled_error());
+        }
         match file.lock() {
             Ok(()) => return Ok(()),
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == ErrorKind::Interrupted => {
+                if is_cancelled(store_cancelled, op_cancelled) {
+                    return Err(cancelled_error());
+                }
+            }
             Err(source) => {
                 return Err(StateError::Lock {
                     path: lock_path.to_path_buf(),
@@ -2285,5 +2372,91 @@ mod tests {
         assert!(!is_pid_confirmed_dead(0));
         assert!(!is_pid_confirmed_dead(u32::MAX));
         assert!(!is_pid_confirmed_dead(std::process::id()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_flag_prevents_state_mutation_after_lock_contention() {
+        let dir = tempdir().unwrap();
+        let state_path = dir.path().join("local-state.json");
+        let lock_path = lock_path_for(&state_path);
+        let now = utc(2026, 12, 17, 12, 0, 0);
+
+        // Hold an exclusive lock on the sidecar lock file before calling `reserve`.
+        let holder = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        holder.lock().unwrap();
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let store = FileLocalStore::with_clock(&state_path, Arc::new(FixedClock::new(now)))
+            .with_cancel_flag(Arc::clone(&cancelled));
+        let candidate =
+            BucketCandidate::new(BucketId::try_from("b1").unwrap(), QuotaLimits::default());
+        let reserve_task = tokio::spawn({
+            let store = store.clone();
+            async move {
+                store
+                    .reserve(vec![candidate], Duration::from_secs(60))
+                    .await
+            }
+        });
+
+        // Give the blocking thread a moment to enter `flock`, flip cancel, then release.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancelled.store(true, Ordering::Release);
+        holder.unlock().unwrap();
+
+        let err = reserve_task.await.unwrap().unwrap_err();
+        assert!(matches!(err, StateError::BlockingTask { .. }));
+        assert!(
+            !state_path.exists(),
+            "cancelled reserve must not write state file after unlock"
+        );
+
+        // Pre-populate a state with an active cooldown, hold lock, cancel `reset`, then unlock.
+        let mut initial = LocalState::empty(now);
+        initial.buckets.insert(
+            BucketId::try_from("b1").unwrap(),
+            LocalBucketState {
+                cooldown_until: Some(now + TimeDelta::minutes(30)),
+                cooldown_kind: Some(CooldownKind::RateLimit),
+                cooldown_reason: Some(CooldownReason::RateLimited),
+                ..Default::default()
+            },
+        );
+        fs::write(&state_path, initial.to_json_bytes().unwrap()).unwrap();
+
+        holder.lock().unwrap();
+        cancelled.store(false, Ordering::Release);
+        let reset_task = tokio::spawn({
+            let store = store.clone();
+            async move { store.reset(ResetOptions::default()).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancelled.store(true, Ordering::Release);
+        holder.unlock().unwrap();
+
+        let err = reset_task.await.unwrap().unwrap_err();
+        assert!(matches!(err, StateError::BlockingTask { .. }));
+        let after = LocalState::from_json_bytes(&fs::read(&state_path).unwrap()).unwrap();
+        assert!(
+            after.buckets["b1"].cooldown_until.is_some(),
+            "cancelled reset must not clear cooldown after unlock"
+        );
+    }
+
+    #[tokio::test]
+    async fn existing_directory_state_path_fails_without_creating_lock_file() {
+        let dir = tempdir().unwrap();
+        let state_dir = dir.path().join("as-dir");
+        fs::create_dir(&state_dir).unwrap();
+        let store = FileLocalStore::new(&state_dir);
+        let err = store.reset(ResetOptions::default()).await.unwrap_err();
+        assert!(matches!(err, StateError::Io { .. }));
+        assert!(!store.lock_path().exists());
     }
 }

@@ -1,0 +1,1754 @@
+//! End-to-end binary integration tests for Slice 1A.4 (`secondchair` local CLI).
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+#[cfg(unix)]
+use std::process::Stdio;
+use std::process::{Command, Output};
+#[cfg(unix)]
+use std::thread;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
+
+use chrono::{TimeDelta, Utc};
+use secondchair::error::exit_code;
+use secondchair::local::state::{
+    CooldownReason, LOCAL_STATE_SCHEMA_VERSION, LocalBucketState, LocalReservation, LocalState,
+};
+use secondchair::quota::truncate_seconds;
+use secondchair::types::{BucketId, CooldownKind};
+use serde_json::Value;
+use tempfile::tempdir;
+
+fn bin() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_secondchair"));
+    cmd.env_clear();
+    if let Ok(path) = std::env::var("PATH") {
+        cmd.env("PATH", path);
+    }
+    #[cfg(windows)]
+    for key in ["SYSTEMROOT", "COMSPEC", "TEMP", "TMP"] {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd
+}
+
+fn toml_path(path: &Path) -> String {
+    serde_json::to_string(&path.to_string_lossy().into_owned()).unwrap()
+}
+
+fn parse_envelope(output: &Output) -> Value {
+    let stdout = String::from_utf8(output.stdout.clone()).expect("stdout must be UTF-8");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "expected strictly one JSON line on stdout, got {} lines.\nstdout:\n{stdout}\nstderr:\n{}",
+        lines.len(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: Value = serde_json::from_str(lines[0]).expect("stdout line must be valid JSON");
+    let obj = parsed
+        .as_object()
+        .expect("JSON envelope must be a JSON object");
+    let keys: BTreeSet<&str> = obj.keys().map(String::as_str).collect();
+    let expected: BTreeSet<&str> = [
+        "schema_version",
+        "command",
+        "ok",
+        "timestamp",
+        "data",
+        "warnings",
+        "error",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(keys, expected, "unexpected JSON envelope keys: {obj:?}");
+    assert_eq!(obj["schema_version"], 1);
+    assert!(obj["timestamp"].as_str().unwrap().ends_with('Z'));
+    assert!(obj["warnings"].is_array());
+    parsed
+}
+
+fn exit_status_code(output: &Output) -> i32 {
+    output.status.code().expect("process exited without signal")
+}
+
+#[cfg(unix)]
+fn sh_quote(path: &Path) -> String {
+    let raw = path.to_str().expect("UTF-8 test path");
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+#[cfg(unix)]
+fn write_script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let path = dir.join(name);
+    fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[cfg(unix)]
+fn system_path() -> String {
+    std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_owned())
+}
+
+#[cfg(unix)]
+fn run_git(dir: &Path, home: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", system_path())
+        .env("HOME", home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+#[cfg(unix)]
+fn init_git_repo(dir: &Path, home: &Path, initial_branch: &str) -> String {
+    run_git(dir, home, &["init", "-q", "-b", initial_branch]);
+    fs::write(dir.join("file.txt"), "hello\n").unwrap();
+    run_git(dir, home, &["add", "file.txt"]);
+    run_git(
+        dir,
+        home,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "initial",
+        ],
+    );
+    run_git(dir, home, &["rev-parse", "HEAD"])
+}
+
+#[cfg(unix)]
+fn assert_pid_dead_eventually(raw_pid: i32) {
+    let pid = rustix::process::Pid::from_raw(raw_pid).expect("positive pid");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if matches!(
+            rustix::process::test_kill_process(pid),
+            Err(rustix::io::Errno::SRCH)
+        ) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected pid {raw_pid} to terminate within deadline"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn help_version_and_usage_errors_emit_expected_codes_and_json() {
+    let help = bin().arg("--help").output().unwrap();
+    assert_eq!(exit_status_code(&help), 0);
+    let help_text = String::from_utf8(help.stdout).unwrap();
+    assert!(help_text.contains("run"));
+    assert!(help_text.contains("status"));
+    assert!(help_text.contains("reset"));
+    assert!(!help_text.contains("dispatch"));
+    assert!(!help_text.contains("reconcile"));
+
+    let version = bin().arg("--version").output().unwrap();
+    assert_eq!(exit_status_code(&version), 0);
+
+    let missing_sub = bin().output().unwrap();
+    assert_eq!(
+        exit_status_code(&missing_sub),
+        i32::from(exit_code::USAGE_OR_VALIDATION)
+    );
+
+    for (args, expected_cmd) in [
+        (vec!["--json", "--unknown"], "secondchair"),
+        (vec!["--json", "run", "--bogus"], "run"),
+        (vec!["status", "--repo", "acme/repo", "--json"], "status"),
+        (vec!["dispatch", "--json"], "secondchair"),
+        (vec!["reset", "--bucket", "none", "--json"], "reset"),
+        (vec!["--json", "-v", "status", "-q"], "status"),
+    ] {
+        let out = bin().args(&args).output().unwrap();
+        assert_eq!(
+            exit_status_code(&out),
+            i32::from(exit_code::USAGE_OR_VALIDATION),
+            "args={args:?}"
+        );
+        let env = parse_envelope(&out);
+        assert_eq!(env["command"], expected_cmd);
+        assert_eq!(env["ok"], false);
+        assert!(env["data"].is_null());
+        assert_eq!(env["error"]["code"], "usage_error");
+        assert_eq!(env["error"]["exit_code"], 2);
+    }
+}
+
+#[test]
+fn backend_and_ci_matrix_rejects_disallowed_combinations() {
+    let dir = tempdir().unwrap();
+    let state_file = dir.path().join("state.json");
+
+    // `run --state-backend github_actions_var` -> exit 2.
+    let out = bin()
+        .args([
+            "--json",
+            "run",
+            "--state-backend",
+            "github_actions_var",
+            "--base",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&out), 2);
+    let env = parse_envelope(&out);
+    assert_eq!(env["command"], "run");
+    assert_eq!(env["ok"], false);
+    assert_eq!(env["error"]["code"], "validation_error");
+
+    // `run` under GITHUB_ACTIONS=true -> exit 2 (even with --dry-run).
+    let ci_run = bin()
+        .env("GITHUB_ACTIONS", "true")
+        .args(["--json", "run", "--dry-run", "--base", "main"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&ci_run), 2);
+    let env = parse_envelope(&ci_run);
+    assert_eq!(env["ok"], false);
+    assert!(
+        env["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("GITHUB_ACTIONS")
+    );
+
+    // Local `status` and `reset` reject `github_actions_var` (exit 2).
+    for sub in ["status", "reset"] {
+        let bad = bin()
+            .args(["--json", "--state-backend", "github_actions_var", sub])
+            .output()
+            .unwrap();
+        assert_eq!(exit_status_code(&bad), 2, "sub={sub}");
+        let env = parse_envelope(&bad);
+        assert_eq!(env["command"], sub);
+        assert_eq!(env["ok"], false);
+        assert_eq!(env["error"]["code"], "validation_error");
+    }
+
+    // Local `status` and `reset` succeed inside GITHUB_ACTIONS=true with file backend.
+    let ci_status = bin()
+        .env("GITHUB_ACTIONS", "true")
+        .args([
+            "--json",
+            "--state-backend",
+            "file",
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "status",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&ci_status), 0);
+    let env = parse_envelope(&ci_status);
+    assert_eq!(env["ok"], true);
+    assert_eq!(env["data"]["state_exists"], false);
+    assert!(!state_file.exists());
+
+    let ci_reset = bin()
+        .env("GITHUB_ACTIONS", "true")
+        .args([
+            "--json",
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "reset",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&ci_reset), 0);
+    let env = parse_envelope(&ci_reset);
+    assert_eq!(env["ok"], true);
+    assert_eq!(env["data"]["changed"], false);
+}
+
+#[test]
+fn missing_or_invalid_paths_and_corrupt_state_fail_closed_without_leaking_secrets() {
+    let dir = tempdir().unwrap();
+
+    // Unresolvable default user config (no HOME/XDG_CONFIG_HOME) -> exit 2.
+    let no_home_run = bin()
+        .current_dir(dir.path())
+        .args(["--json", "run", "--base", "main"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&no_home_run), 2);
+    assert_eq!(parse_envelope(&no_home_run)["ok"], false);
+
+    // Relative HOME=. (and APPDATA=. on Windows) fails closed -> exit 2.
+    let mut rel_cmd = bin();
+    rel_cmd.current_dir(dir.path()).env("HOME", ".");
+    #[cfg(windows)]
+    rel_cmd.env("APPDATA", ".");
+    let rel_home_run = rel_cmd
+        .args(["--json", "run", "--base", "main"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&rel_home_run), 2);
+
+    // Unresolvable default state path for status and reset -> exit 2.
+    for sub in ["status", "reset"] {
+        let out = bin().args(["--json", sub]).output().unwrap();
+        assert_eq!(exit_status_code(&out), 2, "sub={sub}");
+        assert_eq!(parse_envelope(&out)["error"]["code"], "validation_error");
+    }
+
+    // Empty/root --state-file -> exit 2.
+    for bad in ["", "/"] {
+        let out = bin()
+            .args(["--json", "--state-file", bad, "status"])
+            .output()
+            .unwrap();
+        assert_eq!(exit_status_code(&out), 2, "bad={bad:?}");
+    }
+
+    // Invalid --base values -> exit 2.
+    let valid_user = dir.path().join("user.toml");
+    fs::write(&valid_user, "schema_version = 1\ndefault_order = []\n").unwrap();
+    for bad_base in ["", "   ", "-evil", "main\nnext"] {
+        let out = bin()
+            .current_dir(dir.path())
+            .args([
+                "--json",
+                "--user-config",
+                valid_user.to_str().unwrap(),
+                "--state-file",
+                dir.path().join("s.json").to_str().unwrap(),
+                "run",
+                "--base",
+                bad_base,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(exit_status_code(&out), 2, "bad_base={bad_base:?}");
+    }
+
+    // Missing explicit --config -> exit 2.
+    let missing_repo = bin()
+        .current_dir(dir.path())
+        .args([
+            "--json",
+            "--user-config",
+            valid_user.to_str().unwrap(),
+            "--config",
+            dir.path().join("nope.toml").to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&missing_repo), 2);
+    assert_eq!(
+        parse_envelope(&missing_repo)["error"]["code"],
+        "config_error"
+    );
+
+    // Unknown profile in .secondchair.toml -> exit 2.
+    let bad_repo = dir.path().join("bad-repo.toml");
+    fs::write(
+        &bad_repo,
+        "schema_version = 1\n[local]\nprofiles = [\"does-not-exist\"]\n",
+    )
+    .unwrap();
+    let unknown_prof = bin()
+        .current_dir(dir.path())
+        .args([
+            "--json",
+            "--user-config",
+            valid_user.to_str().unwrap(),
+            "--config",
+            bad_repo.to_str().unwrap(),
+            "--state-file",
+            dir.path().join("s.json").to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&unknown_prof), 2);
+    assert_eq!(
+        parse_envelope(&unknown_prof)["error"]["code"],
+        "validation_error"
+    );
+
+    // Rejected pasted secret in user config never leaks into stdout or stderr.
+    let secret = "sk-ant-cli-sentinel-do-not-leak-42";
+    let bad_user = dir.path().join("bad-user.toml");
+    fs::write(
+        &bad_user,
+        format!(
+            "schema_version = 1\n[profiles.p]\nkind = \"command\"\nbucket = \"b\"\nargv = [\"claude\"]\napi_key_env = \"{secret}\"\n"
+        ),
+    )
+    .unwrap();
+    let leaked_check = bin()
+        .args([
+            "--json",
+            "-vv",
+            "--user-config",
+            bad_user.to_str().unwrap(),
+            "status",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&leaked_check), 2);
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&leaked_check.stdout),
+        String::from_utf8_lossy(&leaked_check.stderr)
+    );
+    assert!(!combined.contains(secret), "secret leaked: {combined}");
+
+    // Corrupt local state -> exit 1, file untouched, sentinel never leaked.
+    let corrupt_state = dir.path().join("corrupt.json");
+    let corrupt_body = format!("{{\"schema_version\": 1, \"secret\": \"{secret}");
+    fs::write(&corrupt_state, &corrupt_body).unwrap();
+    for sub in ["status", "reset"] {
+        let out = bin()
+            .args([
+                "--json",
+                "-vv",
+                "--state-file",
+                corrupt_state.to_str().unwrap(),
+                sub,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            exit_status_code(&out),
+            i32::from(exit_code::RUNTIME),
+            "sub={sub}"
+        );
+        let env = parse_envelope(&out);
+        assert_eq!(env["ok"], false);
+        assert_eq!(env["error"]["code"], "state_error");
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!combined.contains(secret), "secret leaked in {sub}");
+        assert_eq!(fs::read_to_string(&corrupt_state).unwrap(), corrupt_body);
+    }
+
+    // Empty default_order -> exit 6 with warning.
+    let empty_run = bin()
+        .current_dir(dir.path())
+        .args([
+            "--json",
+            "--user-config",
+            valid_user.to_str().unwrap(),
+            "--state-file",
+            dir.path().join("empty-state.json").to_str().unwrap(),
+            "run",
+            "--dry-run",
+            "--base",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&empty_run),
+        i32::from(exit_code::ALL_EXHAUSTED)
+    );
+    let env = parse_envelope(&empty_run);
+    assert_eq!(env["ok"], false);
+    assert_eq!(env["data"]["action"], "dry_run_all_exhausted");
+    assert!(!env["warnings"].as_array().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn run_covers_exit_codes_0_2_6_7_dry_run_and_stderr_only_logs() {
+    let dir = tempdir().unwrap();
+    let scripts = dir.path().join("bin");
+    fs::create_dir(&scripts).unwrap();
+    let work = dir.path().join("work");
+    fs::create_dir(&work).unwrap();
+
+    let marker = dir.path().join("dry-run-marker");
+    let ok_script = write_script(
+        &scripts,
+        "ok-review",
+        &format!(
+            "touch {}\nprintf 'review-ok base=%s\\n' \"$1\"\nprintf 'child-stderr-note\\n' >&2",
+            sh_quote(&marker)
+        ),
+    );
+    let gate_script = write_script(
+        &scripts,
+        "gate-cr",
+        "printf '{\"type\":\"complete\",\"status\":\"review_completed\"}\\n'\nexit 2",
+    );
+    let plain_cr_script = write_script(
+        &scripts,
+        "plain-cr",
+        "printf 'plain-coderabbit-output\\n'\nexit 0",
+    );
+    let rl_script = write_script(&scripts, "rl-review", "exit 42");
+    let fail_script = write_script(&scripts, "fail-review", "echo boom >&2\nexit 1");
+
+    let api_env_name = "MY_PRIVATE_REVIEW_API_KEY";
+    let passthrough_name = "MY_PRIVATE_PASSTHROUGH_VAR";
+    let secret_val = "sk-runtime-env-sentinel-987654";
+
+    let user_cfg = dir.path().join("user.toml");
+    fs::write(
+        &user_cfg,
+        format!(
+            r#"
+schema_version = 1
+default_order = ["ok"]
+
+[profiles.ok]
+kind = "command"
+bucket = "b-ok"
+hourly_cap = 1
+monthly_cap = 10
+api_key_env = "{api_env_name}"
+env_passthrough = ["{passthrough_name}"]
+argv = [{ok}, "{{base}}"]
+
+[profiles.gate]
+kind = "coderabbit-cli"
+bucket = "b-gate"
+argv = [{gate}, "review", "--agent", "--base", "{{base}}"]
+
+[profiles.plain-cr]
+kind = "coderabbit-cli"
+bucket = "b-plain"
+argv = [{plain_cr}, "review", "--base", "{{base}}"]
+
+[profiles.rl]
+kind = "command"
+bucket = "b-rl"
+rate_limit_exit_codes = [42]
+argv = [{rl}]
+
+[profiles.fail]
+kind = "command"
+bucket = "b-fail"
+argv = [{fail}]
+"#,
+            ok = toml_path(&ok_script),
+            gate = toml_path(&gate_script),
+            plain_cr = toml_path(&plain_cr_script),
+            rl = toml_path(&rl_script),
+            fail = toml_path(&fail_script),
+        ),
+    )
+    .unwrap();
+
+    let state_file = dir.path().join("nested").join("local-state.json");
+
+    // 1. --dry-run does not execute script or create state dir/file.
+    let dry = bin()
+        .current_dir(&work)
+        .args([
+            "--json",
+            "-vv",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+            "--dry-run",
+            "--base",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&dry), 0);
+    let env = parse_envelope(&dry);
+    assert_eq!(env["ok"], true);
+    assert_eq!(env["data"]["action"], "dry_run_selected");
+    assert_eq!(env["data"]["profile"], "ok");
+    assert!(!marker.exists());
+    assert!(!state_file.exists());
+    assert!(!state_file.parent().unwrap().exists());
+    // Verbose tracing diagnostics go to stderr, never stdout.
+    assert!(!dry.stderr.is_empty());
+
+    // 2. Exit 0 completed (with verbose logs + secret env var, stdout stays pure JSON).
+    let ok = bin()
+        .current_dir(&work)
+        .env(api_env_name, secret_val)
+        .env(passthrough_name, "pt-sentinel-value")
+        .env("RUST_LOG", "trace")
+        .args([
+            "--json",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&ok), 0);
+    let env = parse_envelope(&ok);
+    assert_eq!(env["ok"], true);
+    assert_eq!(env["data"]["action"], "completed");
+    assert_eq!(env["data"]["stdout"], "review-ok base=main\n");
+    assert_eq!(env["data"]["stderr"], "child-stderr-note\n");
+    assert!(marker.exists());
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(!combined.contains(secret_val));
+    assert!(!combined.contains("pt-sentinel-value"));
+    assert!(!combined.contains(api_env_name));
+    assert!(!combined.contains(passthrough_name));
+
+    // 3. Second run hits hourly_cap = 1 -> exit 6 (AllExhausted).
+    let exhausted = bin()
+        .current_dir(&work)
+        .env(api_env_name, secret_val)
+        .args([
+            "--json",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&exhausted),
+        i32::from(exit_code::ALL_EXHAUSTED)
+    );
+    let env = parse_envelope(&exhausted);
+    assert_eq!(env["ok"], false);
+    assert_eq!(env["data"]["action"], "all_exhausted");
+    assert_eq!(env["error"]["code"], "all_exhausted");
+
+    // 4. coderabbit-cli without --agent emits tracing::warn! strictly on stderr, JSON stays clean.
+    let plain_repo = dir.path().join("plain-repo.toml");
+    fs::write(
+        &plain_repo,
+        "schema_version = 1\n[local]\nprofiles = [\"plain-cr\"]\n",
+    )
+    .unwrap();
+    let plain_out = bin()
+        .current_dir(&work)
+        .args([
+            "--json",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--config",
+            plain_repo.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&plain_out), 0);
+    assert_eq!(parse_envelope(&plain_out)["data"]["action"], "completed");
+    assert!(
+        String::from_utf8_lossy(&plain_out.stderr).contains("--agent"),
+        "expected tracing warning about missing --agent on stderr"
+    );
+
+    // 5. GateFailed -> exit 2 without cascading to fallback `fail`.
+    let gate_repo = dir.path().join("gate-repo.toml");
+    fs::write(
+        &gate_repo,
+        "schema_version = 1\n[local]\nprofiles = [\"gate\", \"fail\"]\n",
+    )
+    .unwrap();
+    let gate_out = bin()
+        .current_dir(&work)
+        .args([
+            "--json",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--config",
+            gate_repo.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&gate_out),
+        i32::from(exit_code::USAGE_OR_VALIDATION)
+    );
+    let env = parse_envelope(&gate_out);
+    assert_eq!(env["ok"], false);
+    assert_eq!(env["data"]["action"], "gate_failed");
+    assert_eq!(env["error"]["code"], "gate_failed");
+    assert_eq!(env["data"]["attempts"].as_array().unwrap().len(), 1);
+
+    // 6. Rate-limited then transient failure -> exit 7 (AllFailed), and `b-rl` gets cooldown.
+    let fail_repo = dir.path().join("fail-repo.toml");
+    fs::write(
+        &fail_repo,
+        "schema_version = 1\n[local]\nprofiles = [\"rl\", \"fail\"]\n",
+    )
+    .unwrap();
+    let fail_out = bin()
+        .current_dir(&work)
+        .args([
+            "--json",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--config",
+            fail_repo.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&fail_out),
+        i32::from(exit_code::ALL_PROVIDERS_FAILED)
+    );
+    let env = parse_envelope(&fail_out);
+    assert_eq!(env["ok"], false);
+    assert_eq!(env["data"]["action"], "all_failed");
+    assert_eq!(env["error"]["code"], "all_providers_failed");
+
+    // 7. Human-mode run forwards child stdout verbatim and keeps summary on stderr.
+    let human_ok = bin()
+        .current_dir(&work)
+        .args([
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--config",
+            plain_repo.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&human_ok), 0);
+    assert_eq!(
+        String::from_utf8(human_ok.stdout).unwrap(),
+        "plain-coderabbit-output\n"
+    );
+    assert!(String::from_utf8_lossy(&human_ok.stderr).contains("completed profile `plain-cr`"));
+
+    // 8. Quiet mode suppresses warning and summary line on stderr while keeping child stdout.
+    let quiet_ok = bin()
+        .current_dir(&work)
+        .env("RUST_LOG", "trace")
+        .args([
+            "-q",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--config",
+            plain_repo.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&quiet_ok), 0);
+    assert_eq!(
+        String::from_utf8(quiet_ok.stdout).unwrap(),
+        "plain-coderabbit-output\n"
+    );
+    assert!(quiet_ok.stderr.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn default_base_resolution_follows_origin_head_main_master_and_strips_git_env() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let scripts = dir.path().join("bin");
+    fs::create_dir(&scripts).unwrap();
+
+    let echo_script = write_script(&scripts, "echo-base", "printf '%s' \"$1\"");
+    let user_cfg = dir.path().join("user.toml");
+    fs::write(
+        &user_cfg,
+        format!(
+            "schema_version = 1\ndefault_order = [\"p\"]\n[profiles.p]\nkind = \"command\"\nbucket = \"b\"\nargv = [{}, \"{{base}}\"]\n",
+            toml_path(&echo_script)
+        ),
+    )
+    .unwrap();
+    let state_file = dir.path().join("state.json");
+
+    let run_in = |repo_dir: &Path, extra_args: &[&str]| -> Output {
+        bin()
+            .current_dir(repo_dir)
+            .env("HOME", &home)
+            .args([
+                "--json",
+                "--user-config",
+                user_cfg.to_str().unwrap(),
+                "--state-file",
+                state_file.to_str().unwrap(),
+                "run",
+            ])
+            .args(extra_args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. Only `develop` -> exit 2.
+    let repo_dev = dir.path().join("repo-dev");
+    fs::create_dir(&repo_dev).unwrap();
+    init_git_repo(&repo_dev, &home, "develop");
+    let out = run_in(&repo_dev, &[]);
+    assert_eq!(exit_status_code(&out), 2);
+    assert_eq!(parse_envelope(&out)["error"]["code"], "validation_error");
+
+    // Explicit --base overrides failure.
+    let out = run_in(&repo_dev, &["--base", "develop"]);
+    assert_eq!(exit_status_code(&out), 0);
+    assert_eq!(parse_envelope(&out)["data"]["stdout"], "develop");
+
+    // 2. Only `master` -> resolves to `master`.
+    let repo_master = dir.path().join("repo-master");
+    fs::create_dir(&repo_master).unwrap();
+    init_git_repo(&repo_master, &home, "master");
+    let out = run_in(&repo_master, &[]);
+    assert_eq!(exit_status_code(&out), 0);
+    assert_eq!(parse_envelope(&out)["data"]["stdout"], "master");
+
+    // 3. Both `main` and `master` -> resolves to `main`.
+    run_git(&repo_master, &home, &["branch", "main"]);
+    let out = run_in(&repo_master, &[]);
+    assert_eq!(exit_status_code(&out), 0);
+    assert_eq!(parse_envelope(&out)["data"]["stdout"], "main");
+
+    // 4. Dangling `origin/HEAD` falls through to `main`.
+    run_git(
+        &repo_master,
+        &home,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/missing",
+        ],
+    );
+    let out = run_in(&repo_master, &[]);
+    assert_eq!(exit_status_code(&out), 0);
+    assert_eq!(parse_envelope(&out)["data"]["stdout"], "main");
+
+    // 5. Valid `origin/HEAD` -> `origin/trunk` wins over `main` and `master`.
+    let head_sha = run_git(&repo_master, &home, &["rev-parse", "HEAD"]);
+    run_git(
+        &repo_master,
+        &home,
+        &["update-ref", "refs/remotes/origin/trunk", &head_sha],
+    );
+    run_git(
+        &repo_master,
+        &home,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/trunk",
+        ],
+    );
+    let out = run_in(&repo_master, &[]);
+    assert_eq!(exit_status_code(&out), 0);
+    assert_eq!(parse_envelope(&out)["data"]["stdout"], "origin/trunk");
+
+    // 6. Running from a subdirectory finds repo-root `.secondchair.toml`.
+    fs::write(
+        repo_master.join(".secondchair.toml"),
+        "schema_version = 1\n[local]\nprofiles = [\"missing-from-root\"]\n",
+    )
+    .unwrap();
+    let subdir = repo_master.join("nested").join("dir");
+    fs::create_dir_all(&subdir).unwrap();
+    let out = run_in(&subdir, &[]);
+    assert_eq!(exit_status_code(&out), 2);
+    assert!(
+        parse_envelope(&out)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("missing-from-root")
+    );
+
+    // 7. `git` invocation uses env_clear() + base allowlist (strips AWS_*/ACTIONS_*).
+    let fake_bin = dir.path().join("fake-git-bin");
+    fs::create_dir(&fake_bin).unwrap();
+    let leak_log = dir.path().join("git-env.log");
+    write_script(
+        &fake_bin,
+        "git",
+        &format!(
+            "printf 'aws=%s actions=%s\\n' \"${{AWS_SECRET_ACCESS_KEY:-}}\" \"${{ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}}\" > {}\nexit 1",
+            sh_quote(&leak_log)
+        ),
+    );
+    let clean_work = dir.path().join("clean-work");
+    fs::create_dir(&clean_work).unwrap();
+    let out = bin()
+        .current_dir(&clean_work)
+        .env("PATH", format!("{}:{}", fake_bin.display(), system_path()))
+        .env("AWS_SECRET_ACCESS_KEY", "aws-secret-sentinel")
+        .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "oidc-secret-sentinel")
+        .args([
+            "--json",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&out), 2);
+    assert_eq!(fs::read_to_string(&leak_log).unwrap(), "aws= actions=\n");
+}
+
+#[test]
+fn status_and_reset_report_counts_cooldowns_reservations_and_state_file_precedence() {
+    let dir = tempdir().unwrap();
+    let xdg_state = dir.path().join("xdg-state");
+    let cfg_state = dir.path().join("cfg-state.json");
+    let cli_state = dir.path().join("cli-state.json");
+
+    let user_cfg = dir.path().join("user.toml");
+    fs::write(
+        &user_cfg,
+        format!(
+            r#"
+schema_version = 1
+default_order = ["alpha", "beta"]
+state_file = {cfg_state}
+
+[profiles.alpha]
+kind = "command"
+bucket = "b-alpha"
+hourly_cap = 3
+rolling_7d_cap = 20
+monthly_cap = 50
+api_key_env = "ALPHA_SECRET_KEY_NAME"
+env_passthrough = ["ALPHA_EXTRA_ENV_NAME"]
+argv = ["claude"]
+
+[profiles.beta]
+kind = "command"
+bucket = "b-beta"
+hourly_cap = 5
+argv = ["claude"]
+"#,
+            cfg_state = toml_path(&cfg_state),
+        ),
+    )
+    .unwrap();
+
+    // Populate `cfg_state` with active cooldowns on both buckets and one active reservation.
+    let now = truncate_seconds(Utc::now());
+    let mut state = LocalState {
+        schema_version: LOCAL_STATE_SCHEMA_VERSION,
+        updated_at: now,
+        buckets: Default::default(),
+        active_reservations: Default::default(),
+    };
+    state.buckets.insert(
+        BucketId::try_from("b-alpha").unwrap(),
+        LocalBucketState {
+            cooldown_until: Some(now + TimeDelta::minutes(30)),
+            cooldown_kind: Some(CooldownKind::RateLimit),
+            cooldown_reason: Some(CooldownReason::RateLimited),
+            dispatch_timestamps: vec![now - TimeDelta::minutes(5), now - TimeDelta::days(2)],
+            monthly_window_start: secondchair::quota::monthly_window_bounds(
+                now,
+                Default::default(),
+            )
+            .map(|(s, _)| s),
+            monthly_count: 7,
+            last_dispatched_at: Some(now - TimeDelta::minutes(5)),
+            last_succeeded_at: None,
+        },
+    );
+    state.buckets.insert(
+        BucketId::try_from("b-beta").unwrap(),
+        LocalBucketState {
+            cooldown_until: Some(now + TimeDelta::minutes(45)),
+            cooldown_kind: Some(CooldownKind::RateLimit),
+            cooldown_reason: Some(CooldownReason::FairUseLimited),
+            ..Default::default()
+        },
+    );
+    state.active_reservations.insert(
+        "res-1".to_owned(),
+        LocalReservation {
+            id: "res-1".to_owned(),
+            bucket: BucketId::try_from("b-alpha").unwrap(),
+            created_at: now - TimeDelta::minutes(1),
+            credits: 1,
+            window_start: secondchair::quota::monthly_window_bounds(now, Default::default())
+                .map(|(s, _)| s),
+            pid: Some(std::process::id()),
+            expires_at: Some(now + TimeDelta::minutes(10)),
+        },
+    );
+    fs::write(&cfg_state, state.to_json_bytes().unwrap()).unwrap();
+
+    // `user_config.state_file` wins over `XDG_STATE_HOME` / `LOCALAPPDATA`.
+    let mut status_cmd = bin();
+    status_cmd.env("XDG_STATE_HOME", &xdg_state);
+    #[cfg(windows)]
+    status_cmd.env("LOCALAPPDATA", &xdg_state);
+    let status = status_cmd
+        .args([
+            "--json",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "status",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&status), 0);
+    let env = parse_envelope(&status);
+    assert_eq!(env["ok"], true);
+    assert_eq!(env["data"]["state_file"], cfg_state.to_str().unwrap());
+    assert_eq!(env["data"]["state_exists"], true);
+    assert_eq!(
+        env["data"]["active_reservations"].as_array().unwrap().len(),
+        1
+    );
+    let buckets = env["data"]["buckets"].as_array().unwrap();
+    assert_eq!(buckets.len(), 2);
+    assert_eq!(buckets[0]["bucket"], "b-alpha");
+    assert_eq!(buckets[0]["hourly_count"], 1);
+    assert_eq!(buckets[0]["hourly_cap"], 3);
+    assert_eq!(buckets[0]["rolling_7d_count"], 2);
+    assert_eq!(buckets[0]["rolling_7d_cap"], 20);
+    assert_eq!(buckets[0]["monthly_count"], 7);
+    assert_eq!(buckets[0]["monthly_cap"], 50);
+    assert_eq!(buckets[0]["active_reservations"], 1);
+    assert_eq!(buckets[0]["cooldown_reason"], "rate_limited");
+    let raw_json = String::from_utf8_lossy(&status.stdout);
+    assert!(!raw_json.contains("ALPHA_SECRET_KEY_NAME"));
+    assert!(!raw_json.contains("ALPHA_EXTRA_ENV_NAME"));
+    assert!(!raw_json.contains("claude"));
+
+    // `--state-file` wins over `user_config.state_file`.
+    let mut override_cmd = bin();
+    override_cmd.env("XDG_STATE_HOME", &xdg_state);
+    #[cfg(windows)]
+    override_cmd.env("LOCALAPPDATA", &xdg_state);
+    let override_status = override_cmd
+        .args([
+            "--json",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--state-file",
+            cli_state.to_str().unwrap(),
+            "status",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&override_status), 0);
+    assert_eq!(
+        parse_envelope(&override_status)["data"]["state_exists"],
+        false
+    );
+    assert!(!cli_state.exists());
+
+    // Human `status` prints readable table and reservation.
+    let human_status = bin()
+        .args(["--user-config", user_cfg.to_str().unwrap(), "status"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&human_status), 0);
+    let text = String::from_utf8(human_status.stdout).unwrap();
+    assert!(text.contains("b-alpha"));
+    assert!(text.contains("1/3"));
+    assert!(text.contains("2/20"));
+    assert!(text.contains("7/50"));
+    assert!(text.contains("res-1"));
+
+    // Scoped `reset --bucket b-alpha` clears only `b-alpha` cooldown, keeps `b-beta` & reservation.
+    let reset_a = bin()
+        .args([
+            "--json",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "reset",
+            "--bucket",
+            "b-alpha",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&reset_a), 0);
+    let env = parse_envelope(&reset_a);
+    assert_eq!(env["data"]["changed"], true);
+    assert_eq!(
+        env["data"]["cleared_cooldowns"],
+        serde_json::json!(["b-alpha"])
+    );
+    assert_eq!(
+        env["data"]["cleared_reservations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let reloaded = LocalState::from_json_bytes(&fs::read(&cfg_state).unwrap()).unwrap();
+    assert!(reloaded.buckets["b-alpha"].cooldown_until.is_none());
+    assert!(reloaded.buckets["b-beta"].cooldown_until.is_some());
+    assert_eq!(reloaded.active_reservations.len(), 1);
+    assert_eq!(reloaded.buckets["b-alpha"].monthly_count, 7);
+
+    // Unscoped `reset --clear-reservations` clears remaining cooldown & reservation, retains debit.
+    let reset_all = bin()
+        .args([
+            "--json",
+            "--state-file",
+            cfg_state.to_str().unwrap(),
+            "reset",
+            "--clear-reservations",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&reset_all), 0);
+    let env = parse_envelope(&reset_all);
+    assert_eq!(env["data"]["changed"], true);
+    assert_eq!(
+        env["data"]["cleared_cooldowns"],
+        serde_json::json!(["b-beta"])
+    );
+    assert_eq!(
+        env["data"]["cleared_reservations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let reloaded = LocalState::from_json_bytes(&fs::read(&cfg_state).unwrap()).unwrap();
+    assert!(reloaded.buckets["b-beta"].cooldown_until.is_none());
+    assert!(reloaded.active_reservations.is_empty());
+    assert_eq!(reloaded.buckets["b-alpha"].monthly_count, 7);
+}
+
+#[cfg(unix)]
+#[test]
+fn sigterm_drops_in_flight_run_and_kills_child_process_group() {
+    let dir = tempdir().unwrap();
+    let scripts = dir.path().join("bin");
+    fs::create_dir(&scripts).unwrap();
+    let pid_file = dir.path().join("grandchild.pid");
+    let pid_tmp = dir.path().join("grandchild.pid.tmp");
+    let sleeper = write_script(
+        &scripts,
+        "sleep-with-child",
+        &format!(
+            "sleep 30 &\necho $! > {}\nmv {} {}\nwait",
+            sh_quote(&pid_tmp),
+            sh_quote(&pid_tmp),
+            sh_quote(&pid_file)
+        ),
+    );
+
+    let user_cfg = dir.path().join("user.toml");
+    fs::write(
+        &user_cfg,
+        format!(
+            "schema_version = 1\ndefault_order = [\"slow\"]\n[profiles.slow]\nkind = \"command\"\nbucket = \"b-slow\"\ntimeout_seconds = 60\nargv = [{}]\n",
+            toml_path(&sleeper)
+        ),
+    )
+    .unwrap();
+    let state_file = dir.path().join("state.json");
+
+    let child = bin()
+        .current_dir(dir.path())
+        .args([
+            "--json",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let grandchild_pid: i32 = loop {
+        if let Ok(text) = fs::read_to_string(&pid_file)
+            && let Ok(pid) = text.trim().parse::<i32>()
+            && pid > 0
+        {
+            break pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for grandchild pid"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    let cli_pid = rustix::process::Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+    rustix::process::kill_process(cli_pid, rustix::process::Signal::TERM).unwrap();
+
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(exit_status_code(&output), 143);
+    let env = parse_envelope(&output);
+    assert_eq!(env["command"], "run");
+    assert_eq!(env["ok"], false);
+    assert_eq!(env["error"]["code"], "interrupted");
+    assert_eq!(env["error"]["exit_code"], 143);
+
+    assert_pid_dead_eventually(grandchild_pid);
+}
+
+#[test]
+fn state_file_trailing_separator_tilde_and_explicit_config_on_status_reset_fail_closed() {
+    let dir = tempdir().unwrap();
+    let existing_dir = dir.path().join("existing-dir");
+    fs::create_dir(&existing_dir).unwrap();
+    let new_dir = dir.path().join("new-dir");
+
+    // Trailing separators, trailing dot segments, and unexpanded `~` exit 2 without creating files.
+    let trailing_existing = format!("{}/", existing_dir.display());
+    let trailing_new = format!("{}/", new_dir.display());
+    let dot_existing = format!("{}/.", existing_dir.display());
+    let dotdot_existing = format!("{}/..", existing_dir.display());
+    for bad in [
+        trailing_existing.as_str(),
+        trailing_new.as_str(),
+        dot_existing.as_str(),
+        dotdot_existing.as_str(),
+        "~",
+        "~/state.json",
+    ] {
+        for sub in ["status", "reset"] {
+            let out = bin()
+                .current_dir(dir.path())
+                .args(["--json", "--state-file", bad, sub])
+                .output()
+                .unwrap();
+            assert_eq!(exit_status_code(&out), 2, "sub={sub} bad={bad:?}");
+            assert_eq!(parse_envelope(&out)["error"]["code"], "validation_error");
+        }
+    }
+    assert!(!existing_dir.join(".lock").exists());
+    assert!(!new_dir.exists());
+    assert!(!dir.path().join("~").exists());
+
+    // Existing directory (without trailing slash) exits 1 without creating a stray `.lock` file.
+    let dir_reset = bin()
+        .args([
+            "--json",
+            "--state-file",
+            existing_dir.to_str().unwrap(),
+            "reset",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&dir_reset), 1);
+    assert_eq!(parse_envelope(&dir_reset)["error"]["code"], "state_error");
+    assert!(!dir.path().join("existing-dir.lock").exists());
+
+    // Non-file `UserConfig.state_file` (`/` or trailing slash) fails validation with exit 2.
+    for bad_cfg_state in ["/", trailing_existing.as_str()] {
+        let cfg = dir.path().join("bad-state-user.toml");
+        fs::write(
+            &cfg,
+            format!(
+                "schema_version = 1\nstate_file = {}\n",
+                serde_json::to_string(bad_cfg_state).unwrap()
+            ),
+        )
+        .unwrap();
+        let out = bin()
+            .args(["--json", "--user-config", cfg.to_str().unwrap(), "status"])
+            .output()
+            .unwrap();
+        assert_eq!(exit_status_code(&out), 2, "state_file={bad_cfg_state:?}");
+        assert_eq!(parse_envelope(&out)["error"]["code"], "config_error");
+    }
+
+    // Explicit `--config` on `status`/`reset` validates the file and warns when valid.
+    let state_file = dir.path().join("state.json");
+    let valid_repo = dir.path().join("valid-repo.toml");
+    fs::write(&valid_repo, "schema_version = 1\n[local]\nprofiles = []\n").unwrap();
+    let user_as_repo = dir.path().join("user-as-repo.toml");
+    fs::write(&user_as_repo, "schema_version = 1\ndefault_order = []\n").unwrap();
+
+    for sub in ["status", "reset"] {
+        let missing = bin()
+            .args([
+                "--json",
+                "--state-file",
+                state_file.to_str().unwrap(),
+                "--config",
+                dir.path().join("missing.toml").to_str().unwrap(),
+                sub,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(exit_status_code(&missing), 2, "sub={sub}");
+        assert_eq!(parse_envelope(&missing)["error"]["code"], "config_error");
+
+        let wrong_schema = bin()
+            .args([
+                "--json",
+                "--state-file",
+                state_file.to_str().unwrap(),
+                "--config",
+                user_as_repo.to_str().unwrap(),
+                sub,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(exit_status_code(&wrong_schema), 2, "sub={sub}");
+
+        let ok = bin()
+            .args([
+                "--json",
+                "--state-file",
+                state_file.to_str().unwrap(),
+                "--config",
+                valid_repo.to_str().unwrap(),
+                sub,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(exit_status_code(&ok), 0, "sub={sub}");
+        let env = parse_envelope(&ok);
+        let warnings = env["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].as_str().unwrap().contains("--config"));
+    }
+
+    // `status` includes reservation-only buckets and succeeds with missing default user config.
+    let now = truncate_seconds(Utc::now());
+    let mut orphan_res_state = LocalState::empty(now);
+    orphan_res_state.active_reservations.insert(
+        "res-only".to_owned(),
+        LocalReservation {
+            id: "res-only".to_owned(),
+            bucket: BucketId::try_from("ghost-bucket").unwrap(),
+            created_at: now,
+            credits: 0,
+            window_start: None,
+            pid: Some(std::process::id()),
+            expires_at: Some(now + TimeDelta::minutes(5)),
+        },
+    );
+    fs::write(&state_file, orphan_res_state.to_json_bytes().unwrap()).unwrap();
+    let orphan_status = bin()
+        .args([
+            "--json",
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "status",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&orphan_status), 0);
+    let env = parse_envelope(&orphan_status);
+    let buckets = env["data"]["buckets"].as_array().unwrap();
+    assert_eq!(buckets.len(), 1);
+    assert_eq!(buckets[0]["bucket"], "ghost-bucket");
+    assert_eq!(buckets[0]["configured"], false);
+    assert_eq!(buckets[0]["active_reservations"], 1);
+
+    let default_state_root = dir.path().join("xdg-default");
+    let mut default_status_cmd = bin();
+    default_status_cmd.env("XDG_STATE_HOME", &default_state_root);
+    default_status_cmd.env("HOME", dir.path());
+    #[cfg(windows)]
+    {
+        default_status_cmd.env("LOCALAPPDATA", &default_state_root);
+        default_status_cmd.env("APPDATA", dir.path());
+    }
+    let default_status = default_status_cmd
+        .args(["--json", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&default_status), 0);
+    let env = parse_envelope(&default_status);
+    assert_eq!(env["data"]["state_exists"], false);
+    assert!(!default_state_root.exists());
+
+    // `GITHUB_ACTIONS=false` does not block `run`.
+    let ci_false = bin()
+        .current_dir(dir.path())
+        .env("GITHUB_ACTIONS", "false")
+        .args([
+            "--json",
+            "--user-config",
+            user_as_repo.to_str().unwrap(),
+            "--state-file",
+            dir.path().join("ci-false.json").to_str().unwrap(),
+            "run",
+            "--dry-run",
+            "--base",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&ci_false), 6);
+}
+
+#[test]
+fn json_usage_errors_match_clap_and_help_version_stay_plain_text() {
+    for flag in ["--help", "--version"] {
+        let out = bin().args(["--json", flag]).output().unwrap();
+        assert_eq!(exit_status_code(&out), 0, "flag={flag}");
+        assert!(serde_json::from_slice::<Value>(&out.stdout).is_err());
+    }
+
+    for (args, expected_cmd) in [
+        (vec!["--json"], "secondchair"),
+        (vec!["run", "--base", "--json"], "run"),
+        (vec!["--config", "--json", "status"], "status"),
+        (vec!["--base", "--json", "run"], "run"),
+        (vec!["dispatch", "run", "--json"], "secondchair"),
+        (vec!["--json", "-q", "run", "-v"], "run"),
+    ] {
+        let out = bin().args(&args).output().unwrap();
+        assert_eq!(exit_status_code(&out), 2, "args={args:?}");
+        let env = parse_envelope(&out);
+        assert_eq!(env["command"], expected_cmd, "args={args:?}");
+        assert_eq!(env["ok"], false);
+        assert_eq!(env["error"]["code"], "usage_error");
+    }
+
+    // `--` after a value-taking flag terminates option scanning; `--json` after `--` is not JSON mode.
+    let after_dd = bin().args(["--config", "--", "--json"]).output().unwrap();
+    assert_eq!(exit_status_code(&after_dd), 2);
+    assert!(after_dd.stdout.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinks_direct_origin_head_flag_symref_and_head_sha_behave_as_specified() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let scripts = dir.path().join("bin");
+    fs::create_dir(&scripts).unwrap();
+
+    let echo = write_script(&scripts, "echo-args", "printf '%s|%s' \"$1\" \"$2\"");
+    let user_cfg = dir.path().join("user.toml");
+    fs::write(
+        &user_cfg,
+        format!(
+            "schema_version = 1\ndefault_order = [\"p\"]\n[profiles.p]\nkind = \"command\"\nbucket = \"b\"\nargv = [{}, \"{{base}}\", \"{{head_sha}}\"]\n",
+            toml_path(&echo)
+        ),
+    )
+    .unwrap();
+
+    // Symlinked `.secondchair.toml` -> exit 2 on `run`, `status`, and `reset`.
+    let target_cfg = dir.path().join("target.toml");
+    fs::write(&target_cfg, "schema_version = 1\n").unwrap();
+    let link_cfg = dir.path().join("link-repo.toml");
+    symlink(&target_cfg, &link_cfg).unwrap();
+    let state_file = dir.path().join("state.json");
+    for sub in ["run", "status", "reset"] {
+        let mut cmd = bin();
+        cmd.current_dir(dir.path()).args([
+            "--json",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "--config",
+            link_cfg.to_str().unwrap(),
+            sub,
+        ]);
+        if sub == "run" {
+            cmd.args(["--base", "main"]);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(exit_status_code(&out), 2, "sub={sub}");
+        assert_eq!(parse_envelope(&out)["error"]["code"], "config_error");
+    }
+
+    // Symlinked `--state-file` -> exit 1.
+    let target_state = dir.path().join("target-state.json");
+    fs::write(
+        &target_state,
+        LocalState::empty(Utc::now()).to_json_bytes().unwrap(),
+    )
+    .unwrap();
+    let link_state = dir.path().join("link-state.json");
+    symlink(&target_state, &link_state).unwrap();
+    let sym_state = bin()
+        .args([
+            "--json",
+            "--state-file",
+            link_state.to_str().unwrap(),
+            "status",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&sym_state), 1);
+
+    // Detached/direct `refs/remotes/origin/HEAD` resolves to `origin/HEAD` and populates `{head_sha}`.
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    let sha = init_git_repo(&repo, &home, "develop");
+    run_git(
+        &repo,
+        &home,
+        &["update-ref", "refs/remotes/origin/HEAD", &sha],
+    );
+    let out = bin()
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .args([
+            "--json",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&out), 0);
+    assert_eq!(
+        parse_envelope(&out)["data"]["stdout"],
+        format!("origin/HEAD|{sha}")
+    );
+
+    // Flag-like symbolic target (`-weird`) falls back to literal `origin/HEAD` when valid.
+    run_git(&repo, &home, &["update-ref", "refs/heads/-weird", &sha]);
+    run_git(
+        &repo,
+        &home,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/heads/-weird",
+        ],
+    );
+    let out = bin()
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .args([
+            "--json",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&out), 0);
+    assert_eq!(
+        parse_envelope(&out)["data"]["stdout"],
+        format!("origin/HEAD|{sha}")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sigint_exits_130_and_kills_grandchild_and_sigterm_while_locked_does_not_hang_or_mutate() {
+    use std::fs::OpenOptions;
+    use std::io::{BufRead as _, BufReader};
+
+    let dir = tempdir().unwrap();
+    let scripts = dir.path().join("bin");
+    fs::create_dir(&scripts).unwrap();
+    let pid_file = dir.path().join("gc.pid");
+    let pid_tmp = dir.path().join("gc.pid.tmp");
+    let sleeper = write_script(
+        &scripts,
+        "sleep-gc",
+        &format!(
+            "sleep 30 &\necho $! > {}\nmv {} {}\nwait",
+            sh_quote(&pid_tmp),
+            sh_quote(&pid_tmp),
+            sh_quote(&pid_file)
+        ),
+    );
+    let user_cfg = dir.path().join("user.toml");
+    fs::write(
+        &user_cfg,
+        format!(
+            "schema_version = 1\ndefault_order = [\"slow\"]\n[profiles.slow]\nkind = \"command\"\nbucket = \"b-slow\"\ntimeout_seconds = 60\nargv = [{}]\n",
+            toml_path(&sleeper)
+        ),
+    )
+    .unwrap();
+    let state_file = dir.path().join("state.json");
+
+    // 1. SIGINT exits 130 and kills grandchild process group.
+    let child = bin()
+        .current_dir(dir.path())
+        .args([
+            "--json",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let gc_pid: i32 = loop {
+        if let Ok(text) = fs::read_to_string(&pid_file)
+            && let Ok(pid) = text.trim().parse::<i32>()
+            && pid > 0
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for gc pid");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let cli_pid = rustix::process::Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+    rustix::process::kill_process(cli_pid, rustix::process::Signal::INT).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(exit_status_code(&output), 130);
+    assert_eq!(parse_envelope(&output)["error"]["exit_code"], 130);
+    assert_pid_dead_eventually(gc_pid);
+
+    // 2. SIGTERM while `<state>.lock` is exclusively held exits 143 promptly without waiting
+    //    for unlock and does not create `<state>` or mutate state.
+    let locked_state = dir.path().join("locked.json");
+    let lock_path = secondchair::local::state::lock_path_for(&locked_state);
+    let holder = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    holder.lock().unwrap();
+
+    let mut locked_child = bin()
+        .current_dir(dir.path())
+        .args([
+            "--json",
+            "-v",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--state-file",
+            locked_state.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stderr = locked_child.stderr.take().unwrap();
+    let mut reader = BufReader::new(stderr);
+    let mut line = String::new();
+    let start_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).unwrap();
+        if n == 0 || line.contains("starting local run") {
+            break;
+        }
+        assert!(
+            Instant::now() < start_deadline,
+            "timed out waiting for child to start local run"
+        );
+    }
+    // Give the blocking task a brief moment to block inside `flock`.
+    thread::sleep(Duration::from_millis(50));
+
+    let locked_pid =
+        rustix::process::Pid::from_raw(i32::try_from(locked_child.id()).unwrap()).unwrap();
+    rustix::process::kill_process(locked_pid, rustix::process::Signal::TERM).unwrap();
+
+    let exit_deadline = Instant::now() + Duration::from_secs(3);
+    let status = loop {
+        if let Some(status) = locked_child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < exit_deadline,
+            "secondchair hung on SIGTERM while blocked on state lock"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(143));
+
+    holder.unlock().unwrap();
+    assert!(
+        !locked_state.exists(),
+        "interrupted run must not write locked state file"
+    );
+    let mut stdout_bytes = Vec::new();
+    std::io::Read::read_to_end(&mut locked_child.stdout.take().unwrap(), &mut stdout_bytes)
+        .unwrap();
+    let env = parse_envelope(&Output {
+        status,
+        stdout: stdout_bytes,
+        stderr: Vec::new(),
+    });
+    assert_eq!(env["ok"], false);
+    assert_eq!(env["error"]["code"], "interrupted");
+    assert_eq!(env["error"]["exit_code"], 143);
+}

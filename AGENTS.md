@@ -6,15 +6,16 @@ Repository guidance for coding agents and contributors working on `secondchair`.
 
 The architecture is locked in `docs/design/` (see [`docs/design/00-overview.md`](docs/design/00-overview.md) through [`docs/design/06-roadmap-and-verification.md`](docs/design/06-roadmap-and-verification.md)). Implement work in the behavior-sized slices defined in `docs/design/06-roadmap-and-verification.md` without pulling later-milestone scope forward.
 
-### Current Status (Slice 1A.3)
+### Current Status (Slice 1A.4 — Milestone 1A Complete)
 
-Slices 1A.1 (crate skeleton, core types, and config trust boundary), 1A.2 (shared UTC quota math, local state, and locked file store), and 1A.3 (local subprocess runner, `coderabbit-cli`/`command` adapters, and `run_local()` cascade) are implemented:
+Slices 1A.1 (crate skeleton, core types, and config trust boundary), 1A.2 (shared UTC quota math, local state, and locked file store), 1A.3 (local subprocess runner, `coderabbit-cli`/`command` adapters, and `run_local()` cascade), and 1A.4 (local CLI binary, command/backend guards, uniform `--json` envelope, stderr-only `tracing`, and signal teardown) are implemented:
 
 ```text
-Cargo.toml                  # edition = "2024", rust-version = "1.89", [lints]
+Cargo.toml                  # edition = "2024", rust-version = "1.89", [lints], M1A deps only (no reqwest)
 clippy.toml                 # disallows std::collections::{HashMap,HashSet}
 src/
   lib.rs                    # #![forbid(unsafe_code)]; internal-only library target
+  main.rs                   # Thin entrypoint: clap parse, stderr tracing init, SIGINT/SIGTERM teardown, exit codes
   types.rs                  # Validated newtypes (RepoSlug, CommitSha, PrNumber, ProviderName, BucketId, ResetDay) & M1A enums
   error.rs                  # exit_code constants, ValidationError, ConfigError, StateError (M1A variants)
   clock.rs                  # Clock trait & SystemClock
@@ -26,15 +27,19 @@ src/
   local/
     mod.rs                  # LocalRuntime, LocalOutcome, LocalAdapter, LocalRunReport, run_local()
     state.rs                # LocalState, LocalReservation, FileLocalStore (spawn_blocking File::lock + atomic persist, orphan sweep)
-    subprocess.rs           # env_clear() allowlist, single-pass placeholders, git_diff stdin, 10 MiB caps, process-group SIGKILL
+    subprocess.rs           # env_clear() allowlist, git query helper, single-pass placeholders, git_diff stdin, 10 MiB caps, process-group SIGKILL
     coderabbit_cli.rs       # Structured `coderabbit review --agent` NDJSON adapter + exit-code fallback
     command.rs              # Generic exit-code `command` adapter
+  cli/
+    mod.rs                  # clap CLI (`run`, `status`, `reset`), backend/CI matrix guards, default `--base` resolution
+    output.rs               # Uniform `--json` envelope (schema_version = 1) & human formatters
 tests/
   local_state.rs            # Multi-process locking, unlocked sleep, dead-PID orphan sweep, and manifest invariant tests
   local_adapters.rs         # Subprocess allowlist, placeholders, git_diff, NDJSON, 10 MiB cap, timeout/cancel killpg, run_local tests
+  cli.rs                    # Binary integration tests: exit codes, `--json` envelope, CI/backend guards, `--base`, `status`, `reset`, SIGTERM
 ```
 
-There is no `src/main.rs` binary or `src/cli/` module yet (arrives in Slice 1A.4). Note for Slice 1A.4: because local subprocesses run in their own Unix process group (`process_group(0)`), terminal `SIGINT`/`SIGTERM` is delivered only to `secondchair`, so the CLI entrypoint should catch termination signals (via `tokio::signal`, enabling `tokio`'s `signal` feature) and drop the in-flight `run_local()` future to tear down the active process group. PR-only modules (`src/github/`, `src/pr/`) and the config compiler (`src/compiler/`) belong to later slices.
+Because local subprocesses run in their own Unix process group (`process_group(0)`), `src/main.rs` registers `SIGINT`/`SIGTERM` handlers (via `tokio::signal`, or Ctrl-C elsewhere) before execution and drops the in-flight future on termination so `ProcessGroupGuard` kills the active process group before exiting (`130`/`143`). PR-only modules (`src/github/`, `src/pr/`), remote CLI subcommands/flags (`dispatch`, `reconcile`, `init`, `--repo`), and the config compiler (`src/compiler/`, `sync`) belong to later slices (M1B/M3).
 
 ## Non-Negotiable Invariants
 

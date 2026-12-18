@@ -82,6 +82,26 @@ pub(crate) fn is_non_empty_absolute(dir: &str) -> bool {
     !dir.is_empty() && Path::new(dir).is_absolute()
 }
 
+/// Returns `true` if `path` is non-empty, does not end with a raw path
+/// separator (`/` on all platforms, plus `\` on Windows) or trailing `.`/`..`
+/// segment, and has a final file-name component.
+pub(crate) fn is_valid_state_file_name(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let Some(&last) = bytes.last() else {
+        return false;
+    };
+    let trailing_sep = last == b'/' || (cfg!(windows) && last == b'\\');
+    if trailing_sep || path.file_name().is_none() {
+        return false;
+    }
+    let trailing_dot = bytes == b"."
+        || bytes == b".."
+        || bytes.ends_with(b"/.")
+        || bytes.ends_with(b"/..")
+        || (cfg!(windows) && (bytes.ends_with(b"\\.") || bytes.ends_with(b"\\..")));
+    !trailing_dot
+}
+
 /// Trusted user-scoped configuration (`~/.config/secondchair/config.toml`).
 ///
 /// Deserialization routes through a private raw schema and runs full validation

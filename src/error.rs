@@ -111,7 +111,9 @@ pub enum ValidationError {
     )]
     EmptyRateLimitPattern { profile: ProviderName },
 
-    #[error("invalid `state_file`: path must be non-empty and absolute (`~` is not expanded)")]
+    #[error(
+        "invalid `state_file`: path must be non-empty, absolute, and name a file (`~` is not expanded)"
+    )]
     InvalidStateFilePath,
 
     #[error("unknown profile `{profile}` referenced in {location}")]
@@ -135,6 +137,49 @@ pub enum ValidationError {
         second_profile: ProviderName,
         field: &'static str,
     },
+
+    #[error("unsupported `--state-backend {backend}` for `{command}`: {detail}")]
+    UnsupportedBackendForCommand {
+        command: &'static str,
+        backend: &'static str,
+        detail: &'static str,
+    },
+
+    #[error(
+        "`secondchair run` cannot execute inside GitHub Actions (GITHUB_ACTIONS=true); local review subprocesses are local-only in v1"
+    )]
+    RunDisallowedInCi,
+
+    #[error("invalid `{flag}`: path must not be empty")]
+    EmptyPathFlag { flag: &'static str },
+
+    #[error(
+        "invalid `--state-file`: path must be non-empty, name a file, and not start with `~` (`~` is not expanded)"
+    )]
+    InvalidStateFileFlag,
+
+    #[error(
+        "cannot determine default user config path: set an absolute XDG_CONFIG_HOME or HOME (Windows: APPDATA), or pass --user-config"
+    )]
+    UnresolvableUserConfigPath,
+
+    #[error(
+        "cannot determine default local state path: set an absolute XDG_STATE_HOME or HOME (Windows: LOCALAPPDATA), configure state_file, or pass --state-file"
+    )]
+    UnresolvableStateFilePath,
+
+    #[error(
+        "cannot determine default base branch (checked origin/HEAD, main, master); pass --base <branch>"
+    )]
+    UnresolvableBaseRef,
+
+    #[error(
+        "invalid `--base` reference: must be non-empty, contain no NUL or newline bytes, and not start with `-`"
+    )]
+    InvalidBaseRef,
+
+    #[error("the argument `--verbose` cannot be used with `--quiet`")]
+    ConflictingVerbosityFlags,
 }
 
 impl ValidationError {

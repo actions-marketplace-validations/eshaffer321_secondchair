@@ -35,6 +35,10 @@ const READ_CHUNK_BYTES: usize = 8 * 1024;
 const GIT_STDERR_CAP_BYTES: usize = 64 * 1024;
 const POST_EXIT_DRAIN_GRACE: Duration = Duration::from_millis(200);
 
+/// Default timeout for short read-only `git` metadata queries (`rev-parse`,
+/// `symbolic-ref`).
+pub(crate) const GIT_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+
 const BASE_ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "USER", "LANG", "TERM", "TMPDIR"];
 const BASE_ENV_PREFIX_ALLOWLIST: &[&str] = &["LC_", "XDG_"];
 const KNOWN_PLACEHOLDERS: &[&str] = &["{pr}", "{repo}", "{head_sha}", "{base}"];
@@ -597,6 +601,84 @@ async fn collect_git_diff(
                 stdout_truncated: false,
                 duration_ms: elapsed_ms(started),
             })
+        }
+    }
+}
+
+/// Runs a short read-only `git` command in `worktree_root` with `env_clear()`
+/// and only the base environment allowlist (never profile `api_key_env` or
+/// `env_passthrough`).
+///
+/// Returns `Some(stdout)` with trailing ASCII CR/LF stripped when `git` exits
+/// with status `0` and emits valid UTF-8 within `GIT_STDERR_CAP_BYTES`. Returns
+/// `None` on non-zero exit, spawn/I/O error, timeout, or oversized/non-UTF-8
+/// output.
+pub(crate) async fn run_git_query(
+    worktree_root: &std::path::Path,
+    env: &dyn EnvLookup,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<String> {
+    if !worktree_root.is_dir() || timeout.is_zero() {
+        return None;
+    }
+
+    let base_env = build_base_env(env);
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .current_dir(worktree_root)
+        .env_clear()
+        .envs(base_env.iter())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    configure_process_group(&mut cmd);
+
+    let mut child = cmd.spawn().ok()?;
+    let Some(git_stdout) = child.stdout.take() else {
+        let mut guard = ProcessGroupGuard::new(child);
+        guard.terminate().await;
+        return None;
+    };
+    let Some(git_stderr) = child.stderr.take() else {
+        let mut guard = ProcessGroupGuard::new(child);
+        guard.terminate().await;
+        return None;
+    };
+
+    let mut guard = ProcessGroupGuard::new(child);
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    let mut stderr_truncated = false;
+
+    let run_result = tokio::time::timeout(timeout, async {
+        try_join_bounded_and_capped(
+            read_bounded(git_stdout, GIT_STDERR_CAP_BYTES, &mut stdout_buf),
+            read_capped(
+                git_stderr,
+                GIT_STDERR_CAP_BYTES,
+                &mut stderr_buf,
+                &mut stderr_truncated,
+            ),
+        )
+        .await?;
+        guard.wait().await.map_err(ReadBoundedError::Io)
+    })
+    .await;
+
+    match run_result {
+        Ok(Ok(status)) => {
+            guard.disarm();
+            if !status.success() {
+                return None;
+            }
+            let text = String::from_utf8(stdout_buf).ok()?;
+            Some(text.trim_end_matches(['\r', '\n']).to_owned())
+        }
+        Ok(Err(_)) | Err(_) => {
+            guard.terminate().await;
+            None
         }
     }
 }

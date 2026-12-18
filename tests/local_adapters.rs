@@ -234,24 +234,77 @@ fn placeholder_substitution_handles_pr_repo_sha_base_and_preserves_braces() {
 }
 
 #[test]
-fn m1a_manifest_excludes_deferred_crates_and_adds_only_1a3_deps() {
+fn m1a_manifest_excludes_deferred_crates_and_includes_only_m1a_deps() {
     let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     let manifest: toml::Value =
         toml::from_str(&fs::read_to_string(manifest_path).unwrap()).unwrap();
 
+    let forbidden_crates = [
+        "reqwest",
+        "serde-saphyr",
+        "similar",
+        "sha2",
+        "wiremock",
+        "proptest",
+    ];
+    let check_table = |label: &str, table: &toml::map::Map<String, toml::Value>| {
+        for forbidden in forbidden_crates {
+            assert!(
+                !table.contains_key(forbidden),
+                "`{forbidden}` must not appear in [{label}] during M1A"
+            );
+        }
+    };
     for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
         if let Some(table) = manifest.get(section).and_then(toml::Value::as_table) {
-            for forbidden in ["clap", "tracing-subscriber", "reqwest"] {
-                assert!(
-                    !table.contains_key(forbidden),
-                    "`{forbidden}` must not appear in [{section}] during Slice 1A.3"
-                );
+            check_table(section, table);
+        }
+    }
+    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+        for (target_name, target_cfg) in targets {
+            if let Some(target_table) = target_cfg.as_table() {
+                for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                    if let Some(table) = target_table.get(section).and_then(toml::Value::as_table) {
+                        check_table(&format!("target.{target_name}.{section}"), table);
+                    }
+                }
             }
         }
     }
+
+    let lock_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock");
+    let lock_text = fs::read_to_string(lock_path).unwrap();
+    for forbidden in forbidden_crates {
+        let needle = format!("name = \"{forbidden}\"");
+        assert!(
+            !lock_text.contains(&needle),
+            "`{forbidden}` must not appear in Cargo.lock during M1A"
+        );
+    }
     let deps = manifest["dependencies"].as_table().unwrap();
-    assert!(deps.contains_key("async-trait"));
-    assert!(deps.contains_key("tracing"));
+    for required in ["async-trait", "tracing", "clap", "tracing-subscriber"] {
+        assert!(deps.contains_key(required), "missing M1A dep `{required}`");
+    }
+    let tokio_features: Vec<&str> = deps["tokio"]["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(toml::Value::as_str)
+        .collect();
+    for feat in [
+        "rt",
+        "rt-multi-thread",
+        "macros",
+        "signal",
+        "process",
+        "time",
+        "io-util",
+    ] {
+        assert!(
+            tokio_features.contains(&feat),
+            "tokio missing expected M1A feature `{feat}`"
+        );
+    }
 }
 
 #[cfg(unix)]
