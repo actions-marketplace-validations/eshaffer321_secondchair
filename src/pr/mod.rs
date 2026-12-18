@@ -851,6 +851,18 @@ impl PrEngineConfig {
                 max_exclusive: max_headroom_exclusive,
             });
         }
+        if self.compaction.ledger_ttl_days == 0 {
+            return Err(ValidationError::InvalidStateRetention {
+                field: "ledger_ttl_days",
+                value: 0,
+            });
+        }
+        if self.compaction.max_ledger_entries == 0 {
+            return Err(ValidationError::InvalidStateRetention {
+                field: "max_ledger_entries",
+                value: 0,
+            });
+        }
 
         let mut seen = BTreeSet::new();
         for entry in &self.providers {

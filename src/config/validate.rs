@@ -4,9 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
 use crate::config::{
-    CONFIG_SCHEMA_VERSION, LocalProfileConfig, RepoConfig, UserConfig, is_valid_state_file_name,
+    CONFIG_SCHEMA_VERSION, LocalProfileConfig, RepoConfig, UserConfig, default_clock,
+    is_valid_state_file_name,
 };
 use crate::error::ValidationError;
+use crate::github::client::parse_base_url;
+use crate::pr::github_var::is_valid_actions_variable_name;
+use crate::pr::greptile::is_forbidden_remote_api_key_env;
 use crate::types::{
     BucketId, MAX_COOLDOWN_MINUTES, MAX_QUOTA_CAP, MIN_COOLDOWN_MINUTES, ProviderName,
 };
@@ -103,6 +107,36 @@ pub fn validate_user_config(cfg: &UserConfig) -> Result<(), ValidationError> {
         return Err(ValidationError::InvalidStateFilePath);
     }
 
+    for origin in &cfg.allowed_github_api_origins {
+        let _ = parse_base_url(origin)?;
+    }
+    for (idx, endpoint) in cfg.allowed_greptile_endpoints.iter().enumerate() {
+        let _ = parse_base_url(&endpoint.origin).map_err(|err| match err {
+            ValidationError::InvalidGithubApiBaseUrl { reason } => {
+                ValidationError::InvalidProviderField {
+                    provider: ProviderName::try_from("greptile").expect("valid provider name"),
+                    field: if idx == 0 {
+                        "allowed_greptile_endpoints.origin"
+                    } else {
+                        "allowed_greptile_endpoints[].origin"
+                    },
+                    reason,
+                }
+            }
+            other => other,
+        })?;
+        if !is_valid_env_var_name(&endpoint.api_key_env) {
+            return Err(ValidationError::InvalidEnvVarName {
+                field: format!("allowed_greptile_endpoints[{idx}].api_key_env"),
+            });
+        }
+        if is_forbidden_remote_api_key_env(&endpoint.api_key_env) {
+            return Err(ValidationError::ForbiddenRemoteApiKeyEnv {
+                provider: ProviderName::try_from("greptile").expect("valid provider name"),
+            });
+        }
+    }
+
     let mut seen_order = BTreeSet::new();
     for id in &cfg.default_order {
         if !seen_order.insert(id) {
@@ -152,6 +186,10 @@ pub fn validate_user_config(cfg: &UserConfig) -> Result<(), ValidationError> {
 }
 
 /// Validates a [`RepoConfig`].
+///
+/// Reuses `is_valid_actions_variable_name`, [`RepoConfig::build_github_client_config`],
+/// and [`RepoConfig::build_pr_engine_config`] so validation rules live in one
+/// place without duplicating engine or client bounds.
 pub fn validate_repo_config(cfg: &RepoConfig) -> Result<(), ValidationError> {
     validate_schema_version(cfg.schema_version)?;
 
@@ -166,6 +204,14 @@ pub fn validate_repo_config(cfg: &RepoConfig) -> Result<(), ValidationError> {
             }
         }
     }
+
+    if !is_valid_actions_variable_name(&cfg.state.variable_name) {
+        return Err(ValidationError::InvalidVariableName);
+    }
+
+    let clock = default_clock();
+    let _ = cfg.build_github_client_config(std::sync::Arc::clone(&clock))?;
+    let _ = cfg.build_pr_engine_config(clock)?;
 
     Ok(())
 }

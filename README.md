@@ -16,20 +16,21 @@ Because neither GitHub nor review vendors provide distributed transactions, `sec
 
 ## Project Status
 
-**Early development — Milestone 1A complete (Slices 1A.1–1A.4, `v0.1.0-alpha.1`).**
+**Early development — Milestone 1A complete (`v0.1.0-alpha.1`), Milestone 1B Slices 1B.1–1B.5 complete.**
 
 Currently implemented:
 - Crate skeleton (Rust Edition `2024`, MSRV `1.89`, `#![forbid(unsafe_code)]`, `clippy::disallowed_types` for `HashMap`/`HashSet`).
 - Validated domain newtypes (`RepoSlug`, `CommitSha`, `PrNumber`, `ProviderName`, `BucketId`, `ResetDay`) and `NonZeroU32` quota-cap bounds (`1..=1_000_000`).
 - Two-file TOML-only configuration schemas and trust split:
   - Trusted `UserConfig` (`$XDG_CONFIG_HOME/secondchair/config.toml`, fallback `~/.config/secondchair/config.toml`, Windows `%APPDATA%\secondchair\config.toml`) holding executable local profiles (`coderabbit-cli`, `command`), quota caps, and optional `state_file`.
-  - Semi-trusted `RepoConfig` (`.secondchair.toml`) accepting only `[local].profiles` profile IDs in M1A and rejecting executable fields (`argv`, `env_passthrough`, `api_key_env`, `state_file`) and symlinks.
+  - Semi-trusted `RepoConfig` (`.secondchair.toml`) accepting `[local].profiles` profile IDs plus remote PR routing (`[state]`, `[routing]`, `[triggers.dispatch]`, `[[providers]]` for `coderabbit` and `greptile`), rejecting executable fields (`argv`, `env_passthrough`, `state_file`), local provider kinds, and symlinks (`api_key_env` in `greptile` accepts env-var names only and is redacted in `Debug`).
 - Shell denylist guardrail for `argv[0]` in local user profiles.
 - Shared UTC rolling (`1h`/`7d`) and monthly (`reset_day` `1..=28`) quota math with checked arithmetic, `LocalState` keyed by `BucketId`, and `FileLocalStore` (sidecar `File::lock` via `spawn_blocking`, atomic rename, unique reservations, and dead-PID/expiry orphan sweeps).
 - Local subprocess runner (`env_clear()` allowlist, single-pass placeholders, bounded `git diff` stdin, `10 MiB` per-stream output caps, Unix process-group `SIGKILL` teardown), `coderabbit-cli` (`--agent` NDJSON) adapter, `command` adapter, and `run_local()` failover cascade.
-- Local CLI binary (`secondchair run`, `secondchair status`, `secondchair reset`), command/backend compatibility guards, uniform `--json` envelope on `stdout`, stderr-only `tracing`, and `SIGINT`/`SIGTERM` (Unix, terminating active child process groups) or Ctrl-C (non-Unix, terminating the direct child process) shutdown handling.
+- Remote PR routing engine: pure `PrState` / 4-step compaction / transition functions, dual-token GitHub REST client (`GITHUB_TOKEN` read + `SECONDCHAIR_GITHUB_TOKEN` write), `GithubActionsVarStore` with exclusive-CI-writer guard, `secondchair:v1` markers and anchored `probe_helpers`, `dispatch` (durable `Submitting` protocol), `reconcile`, `coderabbit` (comment-only) and `greptile` (REST API v1) adapters, and read-only native auto-review detector (`src/config/detect.rs`).
+- CLI binary (`secondchair run`, `status [--repo]`, `reset [--repo]`, `dispatch`, `reconcile`, `init`), command/backend/CI compatibility guards, uniform `--json` envelope on `stdout`, stderr-only `tracing`, and `SIGINT`/`SIGTERM` (Unix, terminating active child process groups) or Ctrl-C (non-Unix, terminating the direct child process) shutdown handling.
 
-Not yet implemented: PR routing engine, GitHub Actions variable store, `status --repo`, `dispatch`, `reconcile`, `reset --repo`, `init`, and GitHub Action (Milestone 1B), secondary PR adapters (Milestone 2), and the `sync` config compiler (Milestone 3). See [`docs/design/06-roadmap-and-verification.md`](docs/design/06-roadmap-and-verification.md) for the full roadmap.
+Not yet implemented: `action.yml`, release workflows, and live sandbox canary validation (Slice 1B.6; live `M0.1–M0.3` vendor fixtures/templates remain `UNVERIFIED`), secondary PR adapters (`cubic`, `sourcery` — Milestone 2), and the `sync` config compiler (Milestone 3). See [`docs/design/06-roadmap-and-verification.md`](docs/design/06-roadmap-and-verification.md) for the full roadmap.
 
 ## Local Quickstart
 
@@ -122,8 +123,67 @@ Useful global flags: `--config <path>`, `--user-config <path>`, `--state-file <p
 
 - **State location:** Defaults to `$XDG_STATE_HOME/secondchair/local-state.json` (fallback `~/.local/state/secondchair/local-state.json`; Windows `%LOCALAPPDATA%\secondchair\local-state.json`), overridden by user config `state_file` (must be absolute and name a file) and then `--state-file` (`~` is not expanded).
 - **JSON output & logs:** `--json` emits a single JSON object `{ schema_version, command, ok, timestamp, data, warnings, error }` on `stdout` (`schema_version = 1`) on both success and failure (`--help` and `--version` remain plain text and exit `0`). All `tracing` logs (controlled via `-v`/`-q` and `RUST_LOG`) are written strictly to `stderr`.
-- **CI guard:** `secondchair run` rejects `GITHUB_ACTIONS=true` and `--state-backend github_actions_var` with exit code `2` (local `status` and `reset` also reject `github_actions_var` in `v0.1.0-alpha.1`).
-- **Exit codes:** `0` success · `1` runtime/state I/O or corrupt state · `2` usage/validation/config error, disallowed backend or CI invocation, unresolvable `--base`, or local severity gate failure (`GateFailed`) · `6` all profiles exhausted or in cooldown · `7` all attempted profiles failed · `130`/`143` interrupted by `SIGINT` (or Ctrl-C) / `SIGTERM` (`5` is reserved for auth/permission errors).
+- **CI guard:** `secondchair run` rejects `GITHUB_ACTIONS=true` and `--state-backend github_actions_var` with exit code `2`. Remote state writes (`dispatch`, `reconcile`, `reset --repo`) require `GITHUB_ACTIONS=true` (except `--dry-run` on `dispatch` and `reconcile`) and reject `--state-backend file` with exit code `2`.
+- **Exit codes:** `0` success (including `dispatch` `AllExhausted` by default) · `1` runtime/state I/O, conflict, `BudgetExceeded`, or partial `reconcile` batch failure · `2` usage/validation/config error, disallowed backend or CI invocation, unresolvable `--base`, or local severity gate failure (`GateFailed`) · `3` overwrite or symlink refusal (`init`) · `5` auth/permission error or missing required GitHub token · `6` all profiles/providers exhausted (`run`, or `dispatch --fail-on-exhausted`) · `7` all attempted providers failed · `130`/`143` interrupted by `SIGINT` (or Ctrl-C) / `SIGTERM`.
+
+## Remote PR Routing & CI Setup (`v0.1` — `M0.1–M0.3` Verification Pending)
+
+> **Note:** Live Milestone 0 vendor checks (`M0.1–M0.3` in [`05-adrs-and-open-questions.md`](docs/design/05-adrs-and-open-questions.md)) are still **`UNVERIFIED`**. CodeRabbit check/comment templates and Greptile HTTP `403` / `FAILED` / repository-lookup shapes are provisional until the Slice 1B.6 live sandbox canary completes.
+
+### 1. Initialize starter files
+
+```bash
+# Writes .secondchair.toml and .github/workflows/secondchair.yml (mode 0644; refuses overwrite or symlinks with exit 3)
+secondchair init
+secondchair init --no-workflow # writes .secondchair.toml only
+secondchair init --force       # stages & syncs both files before replacing; rolls back config if workflow persist fails
+secondchair init --config .secondchair.toml --force # preserves existing repo config and regenerates workflow (disallows --no-workflow)
+```
+
+`init` renders `state.variable_name`, enabled bot `login` / `app.slug` JSON allowlists, and required provider secret mappings (`<api_key_env>: ${{ secrets.<api_key_env> }}`) from the starter config (or from `--config <path>` without modifying it; rejects `--config` targeting `.github/workflows/secondchair.yml` with exit `2` and symlinked `--config` with exit `3`). It stages, `chmod 0644`s, and `fsync`s both outputs before replacing either destination (backing up `.secondchair.toml` when replacing both with `--force`; if restoration also fails, it retains the backup on disk and reports its path and both errors with exit `1`, and on non-Unix reports a partial initialization error if a newly created config cannot be safely rolled back). Because `init` uses pure `std` without dirfd-anchored `openat`/`renameat`, run it only in trusted checkouts. It also runs a read-only check warning if native auto-review is still active in `.coderabbit.yaml` (`reviews.auto_review.enabled: false`) or `.greptile/config.json` / `greptile.json` (`"autoReview": []`). Replace `<owner>/secondchair@v0.1.0` and `actions/checkout@v6` with full commit SHAs before enabling in production.
+
+### 2. Dual-token credentials
+
+GitHub fine-grained PATs cannot call the Checks API (`GET /commits/{ref}/check-runs`), so CI uses two separate tokens:
+
+| Token | Credential | Minimum Repository Permissions | Used For |
+| :--- | :--- | :--- | :--- |
+| `github-read-token` (`GITHUB_TOKEN`) | Built-in GitHub Actions App token | `contents: read`, `checks: read`, `statuses: read`, `pull-requests: read`, `issues: read` | All GitHub `GET` requests (including Checks API) |
+| `github-write-token` (`SECONDCHAIR_GITHUB_TOKEN`) | Fine-grained PAT or GitHub App | `Variables: read and write`, `Issues: read and write` | `GET/POST/PATCH /actions/variables`, `POST /issues/{n}/comments` (and `GET /user` for PAT marker trust) |
+
+If using a GitHub App token for `SECONDCHAIR_GITHUB_TOKEN`, configure `routing.trusted_marker_authors = ["your-app[bot]"]` in `.secondchair.toml` (because `GET /user` returns HTTP `403` for App installation tokens). If enabling Greptile, also add `GREPTILE_API_KEY` (matching `api_key_env`) as a repository secret.
+
+Remote commands only send credentials to the canonical defaults (`https://api.github.com`, `https://api.greptile.com`, and `GREPTILE_API_KEY`) unless explicitly approved in trusted `UserConfig` (loaded from the default user config path or `--user-config`):
+
+```toml
+allowed_github_api_origins = ["https://github.internal.example"]
+
+[[allowed_greptile_endpoints]]
+origin = "https://greptile.internal.example"
+api_key_env = "CORP_GREPTILE_TOKEN"
+```
+
+Each Greptile entry binds an exact HTTPS `origin` to its approved `api_key_env` (defaulting to `"GREPTILE_API_KEY"`), so a token approved for an internal origin cannot be sent to `https://api.greptile.com` or vice versa. Reserved env names (`GITHUB_TOKEN`, `SECONDCHAIR_GITHUB_TOKEN`, `GITHUB_*`, `ACTIONS_*`, `RUNNER_*`) are always rejected for `api_key_env`, and trust validation runs before reading tokens or issuing any HTTP request (including `status --repo` and `--dry-run`).
+
+### 3. Remote PR commands
+
+GitHub Actions is the exclusive writer of `SECONDCHAIR_STATE` in `v0.1` (`concurrency: { group: secondchair-state-${{ github.repository }}, cancel-in-progress: false, queue: max }`). Local commands are read-only (`status --repo`, `--dry-run`):
+
+```bash
+# Read-only remote status + local native auto-review warnings (requires SECONDCHAIR_GITHUB_TOKEN)
+secondchair status --repo owner/repo
+
+# Read-only local previews (requires GITHUB_TOKEN and SECONDCHAIR_GITHUB_TOKEN)
+secondchair dispatch --repo owner/repo --pr 42 --dry-run
+secondchair reconcile --repo owner/repo --all-pending --dry-run
+
+# Remote mutations run inside GitHub Actions (via workflow_dispatch):
+gh workflow run secondchair.yml -R owner/repo -f mode=dispatch -f pr=42
+gh workflow run secondchair.yml -R owner/repo -f mode=reconcile-all
+gh workflow run secondchair.yml -R owner/repo -f mode=reset -f provider=coderabbit -f clear_pending=true
+```
+
+Inside CI (`GITHUB_ACTIONS=true`), `dispatch --repo <r> --pr <n> [--event-action <action>] [--fail-on-exhausted]`, `reconcile --repo <r> (--pr <n> | --sha <sha> | --all-pending)`, and `reset --repo <r> [--provider <name>] [--clear-pending]` persist state via `GithubActionsVarStore`. Passing `--clear-pending` removes matching pending receipts and advances `cleared_before_attempt` only for the cleared provider(s); omitting `--clear-pending` clears breakers only and leaves pending receipts and markers intact.
 
 ## Explicit Non-Goals
 

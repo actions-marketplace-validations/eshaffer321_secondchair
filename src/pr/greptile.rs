@@ -53,6 +53,17 @@ use crate::types::{LimitScope, ProviderKind, ProviderName, TriggerMode};
 /// Default Greptile REST API v1 base URL (`02 §3`, `04 §3.2`).
 pub const DEFAULT_GREPTILE_API_BASE_URL: &str = "https://api.greptile.com";
 
+/// Returns `true` for reserved GitHub/Actions/runner credential environment
+/// variables that may never be bound to a remote vendor adapter's `api_key_env`.
+#[must_use]
+pub fn is_forbidden_remote_api_key_env(name: &str) -> bool {
+    name == "GITHUB_TOKEN"
+        || name == "SECONDCHAIR_GITHUB_TOKEN"
+        || name.starts_with("GITHUB_")
+        || name.starts_with("ACTIONS_")
+        || name.starts_with("RUNNER_")
+}
+
 /// Default environment variable name holding the Greptile API key (`02 §3`, `04 §3.2`).
 pub const DEFAULT_GREPTILE_API_KEY_ENV: &str = "GREPTILE_API_KEY";
 
@@ -231,6 +242,11 @@ impl GreptileConfig {
         if !is_valid_env_var_name(&self.api_key_env) {
             return Err(ValidationError::InvalidEnvVarName {
                 field: format!("providers.{provider}.api_key_env"),
+            });
+        }
+        if is_forbidden_remote_api_key_env(&self.api_key_env) {
+            return Err(ValidationError::ForbiddenRemoteApiKeyEnv {
+                provider: provider.clone(),
             });
         }
         if let Some(ref repository_id) = self.repository_id {

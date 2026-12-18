@@ -6,17 +6,24 @@
 //! `stderr`. None of the report structs or formatters include raw environment
 //! values, `argv`, `api_key_env`, or `env_passthrough` names.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 
+use crate::config::detect::AutoReviewFinding;
 use crate::error::exit_code;
 use crate::local::state::{CooldownReason, LocalReservation, SkipReason};
 use crate::local::{LocalAttemptOutcome, LocalAttemptRecord, LocalRunReport, LocalSkippedProfile};
+use crate::pr::state::{AuthorCooldown, PendingReceipt};
+use crate::pr::{
+    AttemptDisposition, DispatchReport, ReconcileBatchReport, ReconcileOutcome, ReconcileSettlement,
+};
 use crate::quota::truncate_seconds;
-use crate::types::{BucketId, CooldownKind, LimitScope, ProviderName, ResetDay};
+use crate::types::{
+    BucketId, CooldownKind, LimitScope, ProviderKind, ProviderName, RepoSlug, ResetDay,
+};
 
 /// Current `schema_version` emitted in `--json` output envelopes.
 pub const JSON_OUTPUT_SCHEMA_VERSION: u32 = 1;
@@ -140,6 +147,135 @@ pub struct ResetReport {
     pub changed: bool,
     pub cleared_cooldowns: BTreeSet<BucketId>,
     pub cleared_reservations: Vec<LocalReservation>,
+}
+
+/// Per-provider quota, breaker, and timeout summary for remote `status --repo`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RemoteProviderStatusEntry {
+    pub provider: ProviderName,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ProviderKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    pub configured: bool,
+    pub hourly_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hourly_cap: Option<u32>,
+    pub rolling_7d_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rolling_7d_cap: Option<u32>,
+    pub monthly_count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monthly_cap: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monthly_window_start: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_day: Option<ResetDay>,
+    pub consecutive_timeouts: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cooldown_until: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cooldown_kind: Option<CooldownKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cooldown_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exhausted_until: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exhausted_reason: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub author_cooldowns: BTreeMap<String, AuthorCooldown>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_dispatched_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_succeeded_at: Option<DateTime<Utc>>,
+}
+
+/// Structured payload emitted by remote `secondchair status --repo <owner/repo>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RemoteStatusReport {
+    pub backend: &'static str,
+    pub repo: RepoSlug,
+    pub variable_name: String,
+    pub state_exists: bool,
+    pub schema_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repository_id: Option<u64>,
+    pub revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<DateTime<Utc>>,
+    pub state_bytes: usize,
+    pub max_bytes: usize,
+    pub providers: Vec<RemoteProviderStatusEntry>,
+    pub pending_dispatches: Vec<PendingReceipt>,
+    pub findings: Vec<AutoReviewFinding>,
+}
+
+/// Structured payload emitted by remote `secondchair reset --repo <owner/repo>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RemoteResetReport {
+    pub backend: &'static str,
+    pub repo: RepoSlug,
+    pub variable_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderName>,
+    pub clear_pending: bool,
+    pub changed: bool,
+    pub cleared_breakers: BTreeSet<ProviderName>,
+    pub cleared_pending: Vec<PendingReceipt>,
+}
+
+/// Structured payload emitted by `secondchair init`.
+///
+/// Intentionally omits `api_key_env` names and raw file contents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InitReport {
+    pub repo_root: String,
+    pub config_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow_path: Option<String>,
+    pub files_written: Vec<String>,
+    pub overwrote: bool,
+    pub state_variable_name: String,
+    pub enabled_providers: Vec<ProviderName>,
+    pub findings: Vec<AutoReviewFinding>,
+}
+
+/// Returns the [`JsonError`] describing a failing [`DispatchReport`] when
+/// `fail_on_exhausted` is enabled, or `None` for exit-`0` outcomes.
+#[must_use]
+pub fn dispatch_report_error(
+    report: &DispatchReport,
+    fail_on_exhausted: bool,
+) -> Option<JsonError> {
+    if fail_on_exhausted
+        && matches!(
+            report,
+            DispatchReport::AllExhausted { .. } | DispatchReport::DryRunAllExhausted { .. }
+        )
+    {
+        Some(JsonError {
+            code: "all_exhausted",
+            exit_code: exit_code::ALL_EXHAUSTED,
+            message: "all configured PR providers are in cooldown or exhausted".to_owned(),
+        })
+    } else {
+        None
+    }
+}
+
+/// Returns the [`JsonError`] describing partial failures in a
+/// [`ReconcileBatchReport`], or `None` when every PR reconciled cleanly.
+#[must_use]
+pub fn reconcile_batch_error(report: &ReconcileBatchReport) -> Option<JsonError> {
+    if report.errors.is_empty() {
+        None
+    } else {
+        Some(JsonError {
+            code: "reconcile_partial_failure",
+            exit_code: exit_code::RUNTIME,
+            message: format!("{} pending PR(s) failed to reconcile", report.errors.len()),
+        })
+    }
 }
 
 /// Returns the [`JsonError`] describing a non-zero [`LocalRunReport`], or
@@ -429,6 +565,440 @@ pub fn write_human_reset<W: Write>(out: &mut W, report: &ResetReport) -> io::Res
         )?;
     }
     out.flush()
+}
+
+/// Renders a [`RemoteStatusReport`] as a readable human table on `out`.
+pub fn write_human_remote_status<W: Write>(
+    out: &mut W,
+    report: &RemoteStatusReport,
+) -> io::Result<()> {
+    match report.updated_at {
+        Some(updated_at) => writeln!(
+            out,
+            "Remote state: {} ({}, rev {}, {}/{} bytes, updated {})",
+            report.repo,
+            report.variable_name,
+            report.revision,
+            report.state_bytes,
+            report.max_bytes,
+            fmt_ts(updated_at)
+        )?,
+        None => writeln!(
+            out,
+            "Remote state: {} ({}, not yet created, max {} bytes)",
+            report.repo, report.variable_name, report.max_bytes
+        )?,
+    }
+
+    if report.providers.is_empty() {
+        writeln!(out, "No PR providers found.")?;
+    } else {
+        let headers = [
+            "PROVIDER", "KIND", "1H", "7D", "MONTHLY", "TIMEOUTS", "BREAKER",
+        ];
+        let mut rows: Vec<[String; 7]> = Vec::with_capacity(report.providers.len());
+        for entry in &report.providers {
+            let kind = match (entry.kind, entry.enabled) {
+                (Some(k), Some(false)) => format!("{} (off)", provider_kind_str(k)),
+                (Some(k), _) => provider_kind_str(k).to_owned(),
+                (None, _) => "-".to_owned(),
+            };
+            rows.push([
+                entry.provider.as_str().to_owned(),
+                kind,
+                fmt_ratio(entry.hourly_count, entry.hourly_cap),
+                fmt_ratio(entry.rolling_7d_count, entry.rolling_7d_cap),
+                fmt_ratio(entry.monthly_count as usize, entry.monthly_cap),
+                entry.consecutive_timeouts.to_string(),
+                fmt_remote_breaker(entry),
+            ]);
+        }
+
+        let mut widths = headers.map(str::len);
+        for row in &rows {
+            for (idx, cell) in row.iter().enumerate() {
+                widths[idx] = widths[idx].max(cell.len());
+            }
+        }
+
+        writeln!(out)?;
+        write_table_row(out, &headers, &widths)?;
+        for row in &rows {
+            let refs = [
+                row[0].as_str(),
+                row[1].as_str(),
+                row[2].as_str(),
+                row[3].as_str(),
+                row[4].as_str(),
+                row[5].as_str(),
+                row[6].as_str(),
+            ];
+            write_table_row(out, &refs, &widths)?;
+        }
+    }
+
+    if !report.pending_dispatches.is_empty() {
+        writeln!(out)?;
+        writeln!(out, "Pending dispatches:")?;
+        for receipt in &report.pending_dispatches {
+            writeln!(
+                out,
+                "  PR #{}  {}  provider={}  status={:?}  attempt={}  dispatched={}",
+                receipt.pr_number,
+                receipt.sha.short(),
+                receipt.provider,
+                receipt.status,
+                receipt.attempt,
+                fmt_ts(receipt.dispatched_at)
+            )?;
+        }
+    }
+
+    out.flush()
+}
+
+/// Renders a [`RemoteResetReport`] as a concise human summary on `out`.
+pub fn write_human_remote_reset<W: Write>(
+    out: &mut W,
+    report: &RemoteResetReport,
+) -> io::Result<()> {
+    if !report.changed {
+        match &report.provider {
+            Some(provider) => writeln!(
+                out,
+                "No breakers or pending receipts cleared for provider `{provider}` ({} {}).",
+                report.repo, report.variable_name
+            )?,
+            None => writeln!(
+                out,
+                "No breakers or pending receipts cleared ({} {}).",
+                report.repo, report.variable_name
+            )?,
+        }
+        return out.flush();
+    }
+
+    if !report.cleared_breakers.is_empty() {
+        let providers = report
+            .cleared_breakers
+            .iter()
+            .map(ProviderName::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(out, "Cleared breakers for providers: {providers}")?;
+    }
+    if !report.cleared_pending.is_empty() {
+        writeln!(
+            out,
+            "Cleared {} pending receipt(s) and advanced `cleared_before_attempt` (existing debits retained).",
+            report.cleared_pending.len()
+        )?;
+    }
+    out.flush()
+}
+
+/// Renders a [`DispatchReport`] for human consumption.
+pub fn write_human_dispatch<WO: Write, WE: Write>(
+    out: &mut WO,
+    err: &mut WE,
+    report: &DispatchReport,
+    fail_on_exhausted: bool,
+) -> io::Result<()> {
+    if let Some(json_err) = dispatch_report_error(report, fail_on_exhausted) {
+        writeln!(err, "error: {}", json_err.message)?;
+        err.flush()?;
+        return Ok(());
+    }
+
+    match report {
+        DispatchReport::Skipped { pr_number, reason } => {
+            writeln!(out, "skipped PR #{pr_number}: {reason}")?;
+        }
+        DispatchReport::AlreadyPending { receipt } => {
+            writeln!(
+                out,
+                "already pending PR #{} ({}): provider `{}` ({:?}, attempt {})",
+                receipt.pr_number,
+                receipt.sha.short(),
+                receipt.provider,
+                receipt.status,
+                receipt.attempt
+            )?;
+        }
+        DispatchReport::AlreadyCompleted {
+            pr_number,
+            sha,
+            provider,
+        } => {
+            writeln!(
+                out,
+                "already completed PR #{pr_number} ({}): provider `{provider}`",
+                sha.short()
+            )?;
+        }
+        DispatchReport::Dispatched {
+            receipt,
+            superseded,
+            ..
+        } => {
+            let extra = if superseded.is_some() {
+                " (superseded previous SHA)"
+            } else {
+                ""
+            };
+            writeln!(
+                out,
+                "dispatched PR #{} ({}) to `{}` (attempt {}{extra})",
+                receipt.pr_number,
+                receipt.sha.short(),
+                receipt.provider,
+                receipt.attempt
+            )?;
+        }
+        DispatchReport::Unconfirmed {
+            receipt, reason, ..
+        } => {
+            writeln!(
+                out,
+                "unconfirmed PR #{} ({}) to `{}` (attempt {}): {reason}",
+                receipt.pr_number,
+                receipt.sha.short(),
+                receipt.provider,
+                receipt.attempt
+            )?;
+        }
+        DispatchReport::AllExhausted {
+            pr_number,
+            sha,
+            notified,
+            ..
+        } => {
+            writeln!(
+                out,
+                "all providers exhausted for PR #{pr_number} ({}; notified={notified})",
+                sha.short()
+            )?;
+        }
+        DispatchReport::DryRunSelected {
+            provider,
+            attempt,
+            would_supersede,
+            ..
+        } => {
+            writeln!(
+                out,
+                "dry-run: would dispatch to `{provider}` (attempt {attempt}, would_supersede={would_supersede})"
+            )?;
+        }
+        DispatchReport::DryRunAllExhausted { .. } => {
+            writeln!(out, "dry-run: all configured PR providers are exhausted")?;
+        }
+    }
+    out.flush()
+}
+
+/// Renders a single [`ReconcileOutcome`] for human consumption.
+pub fn write_human_reconcile<W: Write>(out: &mut W, outcome: &ReconcileOutcome) -> io::Result<()> {
+    write_reconcile_outcome_line(out, outcome)?;
+    out.flush()
+}
+
+/// Renders a [`ReconcileBatchReport`] for human consumption (errors to `err`).
+pub fn write_human_reconcile_batch<WO: Write, WE: Write>(
+    out: &mut WO,
+    err: &mut WE,
+    report: &ReconcileBatchReport,
+) -> io::Result<()> {
+    if report.results.is_empty() && report.errors.is_empty() {
+        writeln!(out, "no matching pending dispatches")?;
+    }
+    for outcome in &report.results {
+        write_reconcile_outcome_line(out, outcome)?;
+    }
+    out.flush()?;
+    for item in &report.errors {
+        match &item.provider {
+            Some(provider) => writeln!(
+                err,
+                "error: PR #{} ({provider}): {}",
+                item.pr_number, item.message
+            )?,
+            None => writeln!(err, "error: PR #{}: {}", item.pr_number, item.message)?,
+        }
+    }
+    err.flush()
+}
+
+/// Renders an [`InitReport`] as a concise human summary on `out`.
+pub fn write_human_init<W: Write>(out: &mut W, report: &InitReport) -> io::Result<()> {
+    let verb = if report.overwrote {
+        "Updated"
+    } else {
+        "Created"
+    };
+    writeln!(out, "{verb} secondchair files in {}:", report.repo_root)?;
+    for file in &report.files_written {
+        writeln!(out, "  {file}")?;
+    }
+    out.flush()
+}
+
+fn write_reconcile_outcome_line<W: Write>(
+    out: &mut W,
+    outcome: &ReconcileOutcome,
+) -> io::Result<()> {
+    match &outcome.settlement {
+        ReconcileSettlement::NoPending => writeln!(out, "no pending dispatch")?,
+        ReconcileSettlement::Waiting {
+            pr_number,
+            sha,
+            provider,
+            elapsed_seconds,
+        } => writeln!(
+            out,
+            "PR #{pr_number} ({}): waiting on `{provider}` ({elapsed_seconds}s)",
+            sha.short()
+        )?,
+        ReconcileSettlement::InProgress {
+            pr_number,
+            sha,
+            provider,
+            evidence,
+        } => writeln!(
+            out,
+            "PR #{pr_number} ({}): in progress on `{provider}` ({evidence})",
+            sha.short()
+        )?,
+        ReconcileSettlement::DeferredPollIncomplete {
+            pr_number,
+            sha,
+            provider,
+            reason,
+        } => writeln!(
+            out,
+            "PR #{pr_number} ({}): deferred `{provider}` ({reason})",
+            sha.short()
+        )?,
+        ReconcileSettlement::Adopted { receipt } => writeln!(
+            out,
+            "PR #{} ({}): adopted marker for `{}` (attempt {})",
+            receipt.pr_number,
+            receipt.sha.short(),
+            receipt.provider,
+            receipt.attempt
+        )?,
+        ReconcileSettlement::Evicted {
+            pr_number,
+            sha,
+            provider,
+            reason,
+        } => writeln!(
+            out,
+            "PR #{pr_number} ({}): evicted `{provider}` ({reason})",
+            sha.short()
+        )?,
+        ReconcileSettlement::Resolved {
+            pr_number,
+            sha,
+            provider,
+            disposition,
+        } => writeln!(
+            out,
+            "PR #{pr_number} ({}): resolved `{provider}` ({})",
+            sha.short(),
+            disposition_label(disposition)
+        )?,
+        ReconcileSettlement::TimedOut {
+            pr_number,
+            sha,
+            provider,
+            breaker_tripped,
+        } => writeln!(
+            out,
+            "PR #{pr_number} ({}): timed out `{provider}` (breaker_tripped={breaker_tripped})",
+            sha.short()
+        )?,
+    }
+    if let Some(cascade) = &outcome.cascade {
+        match cascade {
+            DispatchReport::Dispatched { receipt, .. } => writeln!(
+                out,
+                "  cascade -> dispatched to `{}` (attempt {})",
+                receipt.provider, receipt.attempt
+            )?,
+            DispatchReport::Unconfirmed { receipt, .. } => writeln!(
+                out,
+                "  cascade -> unconfirmed on `{}` (attempt {})",
+                receipt.provider, receipt.attempt
+            )?,
+            DispatchReport::AllExhausted { notified, .. } => {
+                writeln!(out, "  cascade -> all exhausted (notified={notified})")?;
+            }
+            DispatchReport::DryRunSelected { provider, .. } => {
+                writeln!(out, "  cascade -> dry-run selected `{provider}`")?;
+            }
+            DispatchReport::DryRunAllExhausted { .. } => {
+                writeln!(out, "  cascade -> dry-run all exhausted")?;
+            }
+            DispatchReport::Skipped { reason, .. } => {
+                writeln!(out, "  cascade -> skipped ({reason})")?;
+            }
+            DispatchReport::AlreadyPending { receipt } => {
+                writeln!(
+                    out,
+                    "  cascade -> already pending on `{}`",
+                    receipt.provider
+                )?;
+            }
+            DispatchReport::AlreadyCompleted { provider, .. } => {
+                writeln!(out, "  cascade -> already completed on `{provider}`")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fmt_remote_breaker(entry: &RemoteProviderStatusEntry) -> String {
+    if let Some(until) = entry.exhausted_until {
+        return match &entry.exhausted_reason {
+            Some(reason) => format!("exhausted until {} ({reason})", fmt_ts(until)),
+            None => format!("exhausted until {}", fmt_ts(until)),
+        };
+    }
+    if let Some(until) = entry.cooldown_until {
+        let kind = entry.cooldown_kind.map_or("rate_limit", cooldown_kind_str);
+        return match &entry.cooldown_reason {
+            Some(reason) => format!("{kind} until {} ({reason})", fmt_ts(until)),
+            None => format!("{kind} until {}", fmt_ts(until)),
+        };
+    }
+    if !entry.author_cooldowns.is_empty() {
+        return format!("{} author cooldown(s)", entry.author_cooldowns.len());
+    }
+    "ready".to_owned()
+}
+
+const fn provider_kind_str(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::CodeRabbit => "coderabbit",
+        ProviderKind::CodeRabbitCli => "coderabbit-cli",
+        ProviderKind::Greptile => "greptile",
+        ProviderKind::Cubic => "cubic",
+        ProviderKind::Sourcery => "sourcery",
+        ProviderKind::Command => "command",
+    }
+}
+
+const fn disposition_label(disposition: &AttemptDisposition) -> &'static str {
+    match disposition {
+        AttemptDisposition::Succeeded { .. } => "succeeded",
+        AttemptDisposition::NoOp { .. } => "no_op",
+        AttemptDisposition::Ineligible { .. } => "ineligible",
+        AttemptDisposition::TransientFailure { .. } => "transient_failure",
+        AttemptDisposition::ConfigError { .. } => "config_error",
+        AttemptDisposition::QuotaDenied { .. } => "quota_denied",
+        AttemptDisposition::Uncertain { .. } => "uncertain",
+    }
 }
 
 /// Writes a human-readable error message and any warnings to `err`.

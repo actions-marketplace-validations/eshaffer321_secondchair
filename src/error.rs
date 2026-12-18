@@ -338,6 +338,35 @@ pub enum ValidationError {
         expected: RepoSlug,
         actual: RepoSlug,
     },
+
+    #[error("invalid state `{field}`: {value} must be at least 1")]
+    InvalidStateRetention { field: &'static str, value: usize },
+
+    /// Intentionally omits the raw URL so credentials or private endpoints cannot leak.
+    #[error(
+        "untrusted API origin in `{field}`; approve custom HTTPS origins in trusted user config (`allowed_github_api_origins` / `allowed_greptile_endpoints`)"
+    )]
+    UntrustedApiOrigin { field: &'static str },
+
+    /// Intentionally omits the raw env-var name so accidentally pasted secrets cannot leak.
+    #[error(
+        "untrusted `api_key_env` pairing for PR provider `{provider}`; approve explicit `(origin, api_key_env)` entries in trusted user config (`allowed_greptile_endpoints`)"
+    )]
+    UntrustedApiKeyEnv { provider: ProviderName },
+
+    /// Intentionally omits the raw env-var name so accidentally pasted secrets cannot leak.
+    #[error(
+        "forbidden `api_key_env` for PR provider `{provider}`: GitHub/Actions/runner credential variables cannot be used as remote vendor API keys"
+    )]
+    ForbiddenRemoteApiKeyEnv { provider: ProviderName },
+
+    #[error("`--config` cannot be combined with `--no-workflow` on `init`")]
+    InitConfigWithNoWorkflow,
+
+    #[error(
+        "`--config` path resolves to the workflow output `.github/workflows/secondchair.yml`; choose a different config path or pass `--no-workflow`"
+    )]
+    InitConfigConflictsWithWorkflow,
 }
 
 impl ValidationError {

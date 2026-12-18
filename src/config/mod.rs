@@ -3,8 +3,12 @@
 //! Executable local profiles (`argv`, `stdin_mode`, `env_passthrough`,
 //! `api_key_env`, `bucket`, and optional `state_file`) live exclusively in
 //! [`UserConfig`]. Repository-scoped [`RepoConfig`] (`.secondchair.toml`) is
-//! semi-trusted and may only select approved profile IDs under `[local]`.
+//! semi-trusted: under `[local]` it may only select approved profile IDs from
+//! [`UserConfig`], and under `[state]`, `[routing]`, `[triggers.dispatch]`, and
+//! `[[providers]]` it declares remote PR routing policy (`coderabbit` and
+//! `greptile` in M1B).
 
+pub mod detect;
 pub mod validate;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,13 +17,43 @@ use std::fs;
 use std::io::ErrorKind;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use serde::de::value::MapAccessDeserializer;
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::clock::{Clock, SystemClock};
 use crate::env::EnvLookup;
 use crate::error::{ConfigError, ValidationError};
-use crate::types::{BucketId, ProviderKind, ProviderName, ResetDay};
+use crate::github::client::{
+    DEFAULT_GITHUB_API_BASE_URL, DEFAULT_GITHUB_API_VERSION, DEFAULT_MAX_GITHUB_PAGES,
+    GitHubClientConfig, ValidatedGitHubClientConfig, parse_base_url, redact_url_for_debug,
+    same_origin,
+};
+use crate::pr::coderabbit::{
+    CodeRabbitAdapter, CodeRabbitConfig, DEFAULT_CODERABBIT_APP_SLUG, DEFAULT_CODERABBIT_BOT_LOGIN,
+    DEFAULT_CODERABBIT_CHECK_NAME, DEFAULT_CODERABBIT_MENTION_COMMAND,
+};
+use crate::pr::compact::{
+    CompactionConfig, DEFAULT_LEDGER_TTL_DAYS, DEFAULT_MAX_BYTES, DEFAULT_MAX_LEDGER_ENTRIES,
+    DEFAULT_RESERVE_HEADROOM_BYTES,
+};
+use crate::pr::github_var::DEFAULT_STATE_VARIABLE_NAME;
+use crate::pr::greptile::{
+    DEFAULT_GREPTILE_API_BASE_URL, DEFAULT_GREPTILE_API_KEY_ENV, DEFAULT_GREPTILE_APP_SLUG,
+    DEFAULT_GREPTILE_BOT_LOGIN, GreptileAdapter, GreptileConfig, GreptileTier,
+    is_forbidden_remote_api_key_env,
+};
+use crate::pr::transitions::{
+    DEFAULT_HARD_TIMEOUT_SECONDS, DEFAULT_TIMEOUT_BREAKER_THRESHOLD,
+    DEFAULT_TIMEOUT_COOLDOWN_MINUTES, DEFAULT_TIMEOUT_SECONDS, ProviderPolicy, RoutingPolicy,
+};
+use crate::pr::{
+    ConfiguredPrProvider, PrDispatchTriggerConfig, PrEngineConfig, PrEngineRoutingConfig,
+};
+use crate::quota::QuotaLimits;
+use crate::types::{BreakerScope, BucketId, ProviderKind, ProviderName, ResetDay, TriggerMode};
 
 /// Supported `schema_version` for both user and repository configuration files.
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
@@ -102,13 +136,36 @@ pub(crate) fn is_valid_state_file_name(path: &Path) -> bool {
     !trailing_dot
 }
 
+/// Explicitly approved `(origin, api_key_env)` pairing for Greptile remote requests.
+///
+/// Pairing origin and environment-variable name together ensures a corporate
+/// token approved for an internal endpoint cannot be redirected to the default
+/// public Greptile origin (or vice versa).
+#[derive(Clone, PartialEq, Eq)]
+pub struct AllowedGreptileEndpoint {
+    pub origin: String,
+    pub api_key_env: String,
+}
+
+impl fmt::Debug for AllowedGreptileEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AllowedGreptileEndpoint")
+            .field("origin", &redact_url_for_debug(&self.origin))
+            .field("api_key_env", &Redacted)
+            .finish()
+    }
+}
+
 /// Trusted user-scoped configuration (`~/.config/secondchair/config.toml`).
 ///
 /// Deserialization routes through a private raw schema and runs full validation
 /// before returning a value. Prefer [`UserConfig::from_toml_str`] and
 /// [`UserConfig::load`] over calling `toml::from_str` directly so parse errors
 /// are sanitized and never retain raw TOML input.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+///
+/// [`fmt::Debug`] redacts custom origin and endpoint-credential allowlists so
+/// private endpoints or accidentally pasted secrets are never formatted.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "RawUserConfig")]
 pub struct UserConfig {
     pub schema_version: u32,
@@ -118,6 +175,31 @@ pub struct UserConfig {
     pub state_file: Option<PathBuf>,
     #[serde(default)]
     pub profiles: BTreeMap<ProviderName, LocalProfileConfig>,
+    /// Explicitly approved non-default HTTPS origins for `routing.github_api_base_url`.
+    #[serde(default)]
+    pub allowed_github_api_origins: Vec<String>,
+    /// Explicitly approved non-default `(origin, api_key_env)` pairings for Greptile.
+    #[serde(default)]
+    pub allowed_greptile_endpoints: Vec<AllowedGreptileEndpoint>,
+}
+
+impl fmt::Debug for UserConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserConfig")
+            .field("schema_version", &self.schema_version)
+            .field("default_order", &self.default_order)
+            .field("state_file", &self.state_file)
+            .field("profiles", &self.profiles)
+            .field(
+                "allowed_github_api_origins",
+                &RedactedList(self.allowed_github_api_origins.len()),
+            )
+            .field(
+                "allowed_greptile_endpoints",
+                &RedactedList(self.allowed_greptile_endpoints.len()),
+            )
+            .finish()
+    }
 }
 
 impl UserConfig {
@@ -381,20 +463,29 @@ impl fmt::Debug for RedactedList {
 
 /// Semi-trusted repository configuration (`.secondchair.toml`).
 ///
-/// In M1A, only `schema_version` and the `[local]` table are accepted.
-/// Deserialization routes through a private raw schema with
+/// Accepts `schema_version`, optional `[local]`, `[state]`, `[routing]`,
+/// `[triggers.dispatch]`, and `[[providers]]` (`coderabbit` and `greptile` only
+/// in M1B). Deserialization routes through a private raw schema with
 /// `#[serde(deny_unknown_fields)]`, rejecting executable fields (`argv`,
-/// `env_passthrough`, `api_key_env`, `state_file`, `profiles`) and positional
-/// arrays for `local`. Prefer [`RepoConfig::from_toml_str`] and
-/// [`RepoConfig::load`] over calling `toml::from_str` directly so parse errors
-/// are sanitized. PR routing and compiler sections are added in later
-/// milestones.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `env_passthrough`, `state_file`, `profiles`), local provider kinds, and
+/// positional arrays for config tables. Does not derive [`Serialize`] so
+/// unredacted URLs and `api_key_env` names cannot be serialized accidentally.
+/// Prefer [`RepoConfig::from_toml_str`] and [`RepoConfig::load`] over calling
+/// `toml::from_str` directly so parse errors are sanitized.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "RawRepoConfig")]
 pub struct RepoConfig {
     pub schema_version: u32,
     #[serde(default)]
     pub local: RepoLocalConfig,
+    #[serde(default)]
+    pub state: RepoStateConfig,
+    #[serde(default)]
+    pub routing: RepoRoutingConfig,
+    #[serde(default)]
+    pub triggers: RepoTriggersConfig,
+    #[serde(default)]
+    pub providers: Vec<RepoProviderConfig>,
 }
 
 impl RepoConfig {
@@ -429,6 +520,211 @@ impl RepoConfig {
     pub fn validate(&self) -> Result<(), ValidationError> {
         validate::validate_repo_config(self)
     }
+
+    /// Builds a validated [`ValidatedGitHubClientConfig`] from `[routing]`
+    /// (strictly requiring `https://`).
+    pub fn build_github_client_config(
+        &self,
+        clock: Arc<dyn Clock>,
+    ) -> Result<ValidatedGitHubClientConfig, ValidationError> {
+        GitHubClientConfig::with_base_url(&self.routing.github_api_base_url)
+            .api_version(&self.routing.github_api_version)
+            .max_pages(self.routing.max_github_pages)
+            .clock(clock)
+            .validate()
+    }
+
+    /// Test-only helper allowing an explicit `http://` loopback override for
+    /// GitHub API requests while keeping `https://` mandatory in production builds.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn build_github_client_config_with_loopback_for_tests(
+        &self,
+        base_url_override: Option<&str>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<ValidatedGitHubClientConfig, ValidationError> {
+        let cfg = match base_url_override {
+            Some(url) => GitHubClientConfig::with_insecure_loopback_url_for_tests(url),
+            None => GitHubClientConfig::with_base_url(&self.routing.github_api_base_url),
+        };
+        cfg.api_version(&self.routing.github_api_version)
+            .max_pages(self.routing.max_github_pages)
+            .clock(clock)
+            .validate()
+    }
+
+    /// Builds a validated [`PrEngineConfig`] pairing each configured PR
+    /// provider policy with its concrete adapter (`CodeRabbitAdapter` or
+    /// `GreptileAdapter`).
+    pub fn build_pr_engine_config(
+        &self,
+        clock: Arc<dyn Clock>,
+    ) -> Result<PrEngineConfig, ValidationError> {
+        self.build_pr_engine_config_inner(
+            clock,
+            #[cfg(any(test, feature = "test-support"))]
+            None,
+        )
+    }
+
+    /// Test-only helper allowing an explicit `http://` loopback override for
+    /// Greptile API requests while keeping `https://` mandatory in production builds.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn build_pr_engine_config_with_loopback_for_tests(
+        &self,
+        greptile_base_url_override: Option<&str>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<PrEngineConfig, ValidationError> {
+        self.build_pr_engine_config_inner(clock, greptile_base_url_override)
+    }
+
+    fn build_pr_engine_config_inner(
+        &self,
+        clock: Arc<dyn Clock>,
+        #[cfg(any(test, feature = "test-support"))] greptile_base_url_override: Option<&str>,
+    ) -> Result<PrEngineConfig, ValidationError> {
+        let mut providers = Vec::with_capacity(self.providers.len());
+        for provider in &self.providers {
+            let configured = provider.to_configured_provider(
+                Arc::clone(&clock),
+                #[cfg(any(test, feature = "test-support"))]
+                greptile_base_url_override,
+            )?;
+            providers.push(configured);
+        }
+        PrEngineConfig::new(
+            self.routing.to_engine_routing_config(),
+            self.triggers.dispatch.clone(),
+            self.state.to_compaction_config(),
+            providers,
+        )
+    }
+
+    /// Returns a map of configured PR provider names to their [`QuotaLimits`].
+    #[must_use]
+    pub fn quota_limits_map(&self) -> BTreeMap<ProviderName, QuotaLimits> {
+        self.providers
+            .iter()
+            .map(|p| (p.name().clone(), p.quota_limits()))
+            .collect()
+    }
+
+    /// Returns the deterministic set of enabled PR [`ProviderKind`]s.
+    #[must_use]
+    pub fn enabled_provider_kinds(&self) -> BTreeSet<ProviderKind> {
+        self.providers
+            .iter()
+            .filter(|p| p.enabled())
+            .map(RepoProviderConfig::kind)
+            .collect()
+    }
+
+    /// Returns `true` when this repository config overrides any default remote
+    /// API origin or Greptile `api_key_env` name and therefore requires
+    /// explicit approval in trusted [`UserConfig`].
+    #[must_use]
+    pub fn requires_remote_trust_approval(&self) -> bool {
+        let default_gh =
+            parse_base_url(DEFAULT_GITHUB_API_BASE_URL).expect("default GitHub URL is valid");
+        let gh_default = parse_base_url(&self.routing.github_api_base_url)
+            .is_ok_and(|url| same_origin(&default_gh, &url));
+        if !gh_default {
+            return true;
+        }
+        let default_gr =
+            parse_base_url(DEFAULT_GREPTILE_API_BASE_URL).expect("default Greptile URL is valid");
+        for provider in &self.providers {
+            if let RepoProviderConfig::Greptile(g) = provider {
+                let gr_default =
+                    parse_base_url(&g.api_base_url).is_ok_and(|url| same_origin(&default_gr, &url));
+                if !gr_default || g.api_key_env != DEFAULT_GREPTILE_API_KEY_ENV {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Verifies that every remote API origin and vendor `api_key_env` in this
+    /// semi-trusted repository config is either a canonical default or
+    /// explicitly approved by trusted `user_cfg`.
+    ///
+    /// Must be called **before** reading credentials or constructing any
+    /// authenticated HTTP client (`03 §6`, ADR-006).
+    pub fn validate_remote_trust(
+        &self,
+        user_cfg: Option<&UserConfig>,
+    ) -> Result<(), ValidationError> {
+        let default_gh =
+            parse_base_url(DEFAULT_GITHUB_API_BASE_URL).expect("default GitHub URL is valid");
+        let gh_url = parse_base_url(&self.routing.github_api_base_url)?;
+        if !same_origin(&default_gh, &gh_url) {
+            let approved = user_cfg.is_some_and(|u| {
+                u.allowed_github_api_origins
+                    .iter()
+                    .any(|allowed| parse_base_url(allowed).is_ok_and(|a| same_origin(&a, &gh_url)))
+            });
+            if !approved {
+                return Err(ValidationError::UntrustedApiOrigin {
+                    field: "routing.github_api_base_url",
+                });
+            }
+        }
+
+        let default_gr =
+            parse_base_url(DEFAULT_GREPTILE_API_BASE_URL).expect("default Greptile URL is valid");
+        for provider in &self.providers {
+            if let RepoProviderConfig::Greptile(g) = provider {
+                let gr_url = parse_base_url(&g.api_base_url).map_err(|err| match err {
+                    ValidationError::InvalidGithubApiBaseUrl { reason } => {
+                        ValidationError::InvalidProviderField {
+                            provider: g.name.clone(),
+                            field: "api_base_url",
+                            reason,
+                        }
+                    }
+                    other => other,
+                })?;
+                if is_forbidden_remote_api_key_env(&g.api_key_env) {
+                    return Err(ValidationError::ForbiddenRemoteApiKeyEnv {
+                        provider: g.name.clone(),
+                    });
+                }
+                let is_default_origin = same_origin(&default_gr, &gr_url);
+                let is_default_pair =
+                    is_default_origin && g.api_key_env == DEFAULT_GREPTILE_API_KEY_ENV;
+                if !is_default_pair {
+                    let origin_approved = is_default_origin
+                        || user_cfg.is_some_and(|u| {
+                            u.allowed_greptile_endpoints.iter().any(|entry| {
+                                parse_base_url(&entry.origin)
+                                    .is_ok_and(|allowed| same_origin(&allowed, &gr_url))
+                            })
+                        });
+                    if !origin_approved {
+                        return Err(ValidationError::UntrustedApiOrigin {
+                            field: "providers.greptile.api_base_url",
+                        });
+                    }
+                    let pair_approved = user_cfg.is_some_and(|u| {
+                        u.allowed_greptile_endpoints.iter().any(|entry| {
+                            entry.api_key_env == g.api_key_env
+                                && parse_base_url(&entry.origin)
+                                    .is_ok_and(|allowed| same_origin(&allowed, &gr_url))
+                        })
+                    });
+                    if !pair_approved {
+                        return Err(ValidationError::UntrustedApiKeyEnv {
+                            provider: g.name.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
 }
 
 /// Optional `[local]` table inside `.secondchair.toml`.
@@ -441,6 +737,407 @@ pub struct RepoLocalConfig {
     /// back to `UserConfig::default_order`.
     #[serde(default)]
     pub profiles: Option<Vec<ProviderName>>,
+}
+
+/// Optional `[state]` table inside `.secondchair.toml` (`02 §3–§4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoStateConfig {
+    pub variable_name: String,
+    pub max_bytes: usize,
+    pub reserve_headroom_bytes: usize,
+    pub ledger_ttl_days: u32,
+    pub max_ledger_entries: usize,
+}
+
+impl Default for RepoStateConfig {
+    fn default() -> Self {
+        Self {
+            variable_name: DEFAULT_STATE_VARIABLE_NAME.to_owned(),
+            max_bytes: DEFAULT_MAX_BYTES,
+            reserve_headroom_bytes: DEFAULT_RESERVE_HEADROOM_BYTES,
+            ledger_ttl_days: DEFAULT_LEDGER_TTL_DAYS,
+            max_ledger_entries: DEFAULT_MAX_LEDGER_ENTRIES,
+        }
+    }
+}
+
+impl RepoStateConfig {
+    /// Converts this section into a [`CompactionConfig`].
+    #[must_use]
+    pub const fn to_compaction_config(&self) -> CompactionConfig {
+        CompactionConfig {
+            max_bytes: self.max_bytes,
+            reserve_headroom_bytes: self.reserve_headroom_bytes,
+            ledger_ttl_days: self.ledger_ttl_days,
+            max_ledger_entries: self.max_ledger_entries,
+        }
+    }
+}
+
+/// Optional `[routing]` table inside `.secondchair.toml` (`02 §3–§4`).
+///
+/// [`fmt::Debug`] redacts `github_api_base_url` via `redact_url_for_debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RepoRoutingConfig {
+    pub sticky_pr_provider: bool,
+    pub timeout_seconds: u64,
+    pub hard_timeout_seconds: u64,
+    pub timeout_breaker_threshold: u32,
+    pub timeout_cooldown_minutes: u64,
+    pub comment_marker_idempotency: bool,
+    pub trusted_marker_authors: Vec<String>,
+    pub post_exhausted_comment: bool,
+    pub github_api_base_url: String,
+    pub github_api_version: String,
+    pub max_github_pages: usize,
+}
+
+impl Default for RepoRoutingConfig {
+    fn default() -> Self {
+        Self {
+            sticky_pr_provider: true,
+            timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
+            hard_timeout_seconds: DEFAULT_HARD_TIMEOUT_SECONDS,
+            timeout_breaker_threshold: DEFAULT_TIMEOUT_BREAKER_THRESHOLD,
+            timeout_cooldown_minutes: DEFAULT_TIMEOUT_COOLDOWN_MINUTES,
+            comment_marker_idempotency: true,
+            trusted_marker_authors: Vec::new(),
+            post_exhausted_comment: false,
+            github_api_base_url: DEFAULT_GITHUB_API_BASE_URL.to_owned(),
+            github_api_version: DEFAULT_GITHUB_API_VERSION.to_owned(),
+            max_github_pages: DEFAULT_MAX_GITHUB_PAGES,
+        }
+    }
+}
+
+impl fmt::Debug for RepoRoutingConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RepoRoutingConfig")
+            .field("sticky_pr_provider", &self.sticky_pr_provider)
+            .field("timeout_seconds", &self.timeout_seconds)
+            .field("hard_timeout_seconds", &self.hard_timeout_seconds)
+            .field("timeout_breaker_threshold", &self.timeout_breaker_threshold)
+            .field("timeout_cooldown_minutes", &self.timeout_cooldown_minutes)
+            .field(
+                "comment_marker_idempotency",
+                &self.comment_marker_idempotency,
+            )
+            .field("trusted_marker_authors", &self.trusted_marker_authors)
+            .field("post_exhausted_comment", &self.post_exhausted_comment)
+            .field(
+                "github_api_base_url",
+                &redact_url_for_debug(&self.github_api_base_url),
+            )
+            .field("github_api_version", &self.github_api_version)
+            .field("max_github_pages", &self.max_github_pages)
+            .finish()
+    }
+}
+
+impl RepoRoutingConfig {
+    /// Returns the pure-transition [`RoutingPolicy`] derived from this table.
+    #[must_use]
+    pub const fn to_routing_policy(&self) -> RoutingPolicy {
+        RoutingPolicy {
+            sticky_pr_provider: self.sticky_pr_provider,
+            timeout_seconds: self.timeout_seconds,
+            hard_timeout_seconds: self.hard_timeout_seconds,
+            timeout_breaker_threshold: self.timeout_breaker_threshold,
+            timeout_cooldown_minutes: self.timeout_cooldown_minutes,
+        }
+    }
+
+    /// Returns the [`PrEngineRoutingConfig`] derived from this table.
+    #[must_use]
+    pub fn to_engine_routing_config(&self) -> PrEngineRoutingConfig {
+        PrEngineRoutingConfig {
+            policy: self.to_routing_policy(),
+            comment_marker_idempotency: self.comment_marker_idempotency,
+            trusted_marker_authors: self.trusted_marker_authors.clone(),
+            post_exhausted_comment: self.post_exhausted_comment,
+        }
+    }
+}
+
+/// Optional `[triggers]` table inside `.secondchair.toml` (`02 §3`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RepoTriggersConfig {
+    pub dispatch: PrDispatchTriggerConfig,
+}
+
+/// Semi-trusted remote PR provider entry under `[[providers]]` (`02 §3–§4`).
+///
+/// Only `coderabbit` (comment-only) and `greptile` (REST API v1) are supported
+/// in M1B. Does not derive [`Serialize`] so `api_key_env` and unredacted URLs
+/// are never serialized accidentally.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepoProviderConfig {
+    CodeRabbit(RepoCodeRabbitProviderConfig),
+    Greptile(RepoGreptileProviderConfig),
+}
+
+impl RepoProviderConfig {
+    /// Returns the provider's unique identifier.
+    #[must_use]
+    pub const fn name(&self) -> &ProviderName {
+        match self {
+            Self::CodeRabbit(p) => &p.name,
+            Self::Greptile(p) => &p.name,
+        }
+    }
+
+    /// Returns the corresponding remote [`ProviderKind`].
+    #[must_use]
+    pub const fn kind(&self) -> ProviderKind {
+        match self {
+            Self::CodeRabbit(_) => ProviderKind::CodeRabbit,
+            Self::Greptile(_) => ProviderKind::Greptile,
+        }
+    }
+
+    /// Returns the provider's trigger mode.
+    #[must_use]
+    pub const fn trigger_mode(&self) -> TriggerMode {
+        match self {
+            Self::CodeRabbit(_) => TriggerMode::Comment,
+            Self::Greptile(_) => TriggerMode::Api,
+        }
+    }
+
+    /// Returns whether this provider is enabled.
+    #[must_use]
+    pub const fn enabled(&self) -> bool {
+        match self {
+            Self::CodeRabbit(p) => p.enabled,
+            Self::Greptile(p) => p.enabled,
+        }
+    }
+
+    /// Returns the provider's rate-limit breaker scope.
+    #[must_use]
+    pub const fn breaker_scope(&self) -> BreakerScope {
+        match self {
+            Self::CodeRabbit(p) => p.breaker_scope,
+            Self::Greptile(p) => p.breaker_scope,
+        }
+    }
+
+    /// Returns the fallback cooldown duration in minutes.
+    #[must_use]
+    pub const fn cooldown_minutes_fallback(&self) -> u64 {
+        match self {
+            Self::CodeRabbit(p) => p.cooldown_minutes_fallback,
+            Self::Greptile(p) => p.cooldown_minutes_fallback,
+        }
+    }
+
+    /// Returns the optional per-provider timeout override in seconds.
+    #[must_use]
+    pub const fn timeout_seconds(&self) -> Option<u64> {
+        match self {
+            Self::CodeRabbit(p) => p.timeout_seconds,
+            Self::Greptile(p) => p.timeout_seconds,
+        }
+    }
+
+    /// Returns the provider's configured [`QuotaLimits`].
+    #[must_use]
+    pub const fn quota_limits(&self) -> QuotaLimits {
+        match self {
+            Self::CodeRabbit(p) => QuotaLimits {
+                hourly_cap: p.hourly_cap,
+                rolling_7d_cap: p.rolling_7d_cap,
+                monthly_cap: p.monthly_cap,
+                reset_day: p.reset_day,
+                credits_per_dispatch: p.credits_per_dispatch,
+            },
+            Self::Greptile(p) => QuotaLimits {
+                hourly_cap: p.hourly_cap,
+                rolling_7d_cap: p.rolling_7d_cap,
+                monthly_cap: p.monthly_cap,
+                reset_day: p.reset_day,
+                credits_per_dispatch: p.credits_per_dispatch,
+            },
+        }
+    }
+
+    /// Returns the GitHub bot login configured for this provider.
+    #[must_use]
+    pub fn bot_login(&self) -> &str {
+        match self {
+            Self::CodeRabbit(p) => &p.bot_login,
+            Self::Greptile(p) => &p.bot_login,
+        }
+    }
+
+    /// Returns the GitHub App slug configured for this provider.
+    #[must_use]
+    pub fn app_slug(&self) -> &str {
+        match self {
+            Self::CodeRabbit(p) => &p.app_slug,
+            Self::Greptile(p) => &p.app_slug,
+        }
+    }
+
+    /// Returns the API-key environment variable name (for `greptile` only).
+    #[must_use]
+    pub fn api_key_env(&self) -> Option<&str> {
+        match self {
+            Self::CodeRabbit(_) => None,
+            Self::Greptile(p) => Some(&p.api_key_env),
+        }
+    }
+
+    /// Converts this entry into a [`ProviderPolicy`].
+    #[must_use]
+    pub fn to_policy(&self) -> ProviderPolicy {
+        ProviderPolicy {
+            name: self.name().clone(),
+            kind: self.kind(),
+            trigger_mode: self.trigger_mode(),
+            enabled: self.enabled(),
+            breaker_scope: self.breaker_scope(),
+            cooldown_minutes_fallback: self.cooldown_minutes_fallback(),
+            timeout_seconds: self.timeout_seconds(),
+            limits: self.quota_limits(),
+        }
+    }
+
+    fn to_configured_provider(
+        &self,
+        clock: Arc<dyn Clock>,
+        #[cfg(any(test, feature = "test-support"))] greptile_base_url_override: Option<&str>,
+    ) -> Result<ConfiguredPrProvider, ValidationError> {
+        let policy = self.to_policy();
+        match self {
+            Self::CodeRabbit(p) => {
+                let adapter = CodeRabbitAdapter::new(p.name.clone(), p.to_coderabbit_config())?;
+                ConfiguredPrProvider::new(policy, Arc::new(adapter))
+            }
+            Self::Greptile(p) => {
+                #[cfg(any(test, feature = "test-support"))]
+                let cfg = match greptile_base_url_override {
+                    Some(url) => p.to_greptile_config_with_loopback_for_tests(url),
+                    None => p.to_greptile_config(),
+                };
+                #[cfg(not(any(test, feature = "test-support")))]
+                let cfg = p.to_greptile_config();
+                let adapter = GreptileAdapter::with_clock(p.name.clone(), cfg, clock)?;
+                ConfiguredPrProvider::new(policy, Arc::new(adapter))
+            }
+        }
+    }
+}
+
+/// Configuration for a `kind = "coderabbit"` entry under `[[providers]]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoCodeRabbitProviderConfig {
+    pub name: ProviderName,
+    pub enabled: bool,
+    pub cooldown_minutes_fallback: u64,
+    pub hourly_cap: Option<NonZeroU32>,
+    pub rolling_7d_cap: Option<NonZeroU32>,
+    pub monthly_cap: Option<NonZeroU32>,
+    pub reset_day: ResetDay,
+    pub credits_per_dispatch: NonZeroU32,
+    pub breaker_scope: BreakerScope,
+    pub timeout_seconds: Option<u64>,
+    pub mention_command: String,
+    pub bot_login: String,
+    pub app_slug: String,
+    pub check_name: String,
+}
+
+impl RepoCodeRabbitProviderConfig {
+    /// Converts provider-specific fields into [`CodeRabbitConfig`].
+    #[must_use]
+    pub fn to_coderabbit_config(&self) -> CodeRabbitConfig {
+        CodeRabbitConfig {
+            mention_command: self.mention_command.clone(),
+            bot_login: self.bot_login.clone(),
+            app_slug: self.app_slug.clone(),
+            check_name: self.check_name.clone(),
+        }
+    }
+}
+
+/// Configuration for a `kind = "greptile"` entry under `[[providers]]`.
+///
+/// [`fmt::Debug`] redacts `api_base_url` via `redact_url_for_debug` and redacts
+/// `api_key_env` so accidentally pasted secrets are never formatted.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RepoGreptileProviderConfig {
+    pub name: ProviderName,
+    pub enabled: bool,
+    pub cooldown_minutes_fallback: u64,
+    pub hourly_cap: Option<NonZeroU32>,
+    pub rolling_7d_cap: Option<NonZeroU32>,
+    pub monthly_cap: Option<NonZeroU32>,
+    pub reset_day: ResetDay,
+    pub credits_per_dispatch: NonZeroU32,
+    pub breaker_scope: BreakerScope,
+    pub timeout_seconds: Option<u64>,
+    pub api_base_url: String,
+    pub api_key_env: String,
+    pub repository_id: Option<String>,
+    pub post_comments: bool,
+    pub tier: Option<GreptileTier>,
+    pub bot_login: String,
+    pub app_slug: String,
+}
+
+impl fmt::Debug for RepoGreptileProviderConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RepoGreptileProviderConfig")
+            .field("name", &self.name)
+            .field("enabled", &self.enabled)
+            .field("cooldown_minutes_fallback", &self.cooldown_minutes_fallback)
+            .field("hourly_cap", &self.hourly_cap)
+            .field("rolling_7d_cap", &self.rolling_7d_cap)
+            .field("monthly_cap", &self.monthly_cap)
+            .field("reset_day", &self.reset_day)
+            .field("credits_per_dispatch", &self.credits_per_dispatch)
+            .field("breaker_scope", &self.breaker_scope)
+            .field("timeout_seconds", &self.timeout_seconds)
+            .field("api_base_url", &redact_url_for_debug(&self.api_base_url))
+            .field("api_key_env", &Redacted)
+            .field("repository_id", &self.repository_id)
+            .field("post_comments", &self.post_comments)
+            .field("tier", &self.tier)
+            .field("bot_login", &self.bot_login)
+            .field("app_slug", &self.app_slug)
+            .finish()
+    }
+}
+
+impl RepoGreptileProviderConfig {
+    /// Converts provider-specific fields into [`GreptileConfig`] (strictly `https://`).
+    #[must_use]
+    pub fn to_greptile_config(&self) -> GreptileConfig {
+        let mut cfg = GreptileConfig::with_api_base_url(&self.api_base_url);
+        cfg.api_key_env.clone_from(&self.api_key_env);
+        cfg.repository_id.clone_from(&self.repository_id);
+        cfg.post_comments = self.post_comments;
+        cfg.tier = self.tier;
+        cfg.bot_login.clone_from(&self.bot_login);
+        cfg.app_slug.clone_from(&self.app_slug);
+        cfg
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn to_greptile_config_with_loopback_for_tests(
+        &self,
+        base_url_override: &str,
+    ) -> GreptileConfig {
+        let mut cfg = GreptileConfig::with_insecure_loopback_url_for_tests(base_url_override);
+        cfg.api_key_env.clone_from(&self.api_key_env);
+        cfg.repository_id.clone_from(&self.repository_id);
+        cfg.post_comments = self.post_comments;
+        cfg.tier = self.tier;
+        cfg.bot_login.clone_from(&self.bot_login);
+        cfg.app_slug.clone_from(&self.app_slug);
+        cfg
+    }
 }
 
 /// Validates both configurations and resolves the ordered list of local
@@ -487,6 +1184,14 @@ pub fn resolve_local_profiles<'a>(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawAllowedGreptileEndpoint {
+    origin: String,
+    #[serde(default = "default_greptile_api_key_env")]
+    api_key_env: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawUserConfig {
     schema_version: u32,
     #[serde(default)]
@@ -495,6 +1200,10 @@ struct RawUserConfig {
     state_file: Option<PathBuf>,
     #[serde(default)]
     profiles: BTreeMap<ProviderName, RawLocalProfileConfig>,
+    #[serde(default)]
+    allowed_github_api_origins: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_table_vec")]
+    allowed_greptile_endpoints: Vec<RawAllowedGreptileEndpoint>,
 }
 
 #[derive(Deserialize)]
@@ -569,56 +1278,276 @@ struct RawCommandProfile {
 #[serde(deny_unknown_fields)]
 struct RawRepoConfig {
     schema_version: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_table_only")]
     local: RawRepoLocalConfig,
+    #[serde(default, deserialize_with = "deserialize_table_only")]
+    state: RawRepoStateConfig,
+    #[serde(default, deserialize_with = "deserialize_table_only")]
+    routing: RawRepoRoutingConfig,
+    #[serde(default, deserialize_with = "deserialize_table_only")]
+    triggers: RawRepoTriggersConfig,
+    #[serde(default, deserialize_with = "deserialize_table_vec")]
+    providers: Vec<RawRepoProviderConfig>,
 }
 
-#[derive(Default)]
+/// Deserializes a TOML array strictly as table elements, rejecting Serde's
+/// positional-sequence representation (e.g., `providers = [["coderabbit", "cr"]]`).
+fn deserialize_table_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct TableOnlyItem<T>(T);
+
+    impl<'de, T: Deserialize<'de>> Deserialize<'de> for TableOnlyItem<T> {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            deserialize_table_only(d).map(Self)
+        }
+    }
+
+    Vec::<TableOnlyItem<T>>::deserialize(deserializer)
+        .map(|items| items.into_iter().map(|item| item.0).collect())
+}
+
+/// Deserializes a TOML section strictly from a map/table, rejecting Serde's
+/// default positional-sequence representation (e.g., `local = []` or
+/// `routing = []`) and arrays of tables (`[[local]]`).
+fn deserialize_table_only<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct TableOnlyVisitor<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T> Visitor<'de> for TableOnlyVisitor<T>
+    where
+        T: Deserialize<'de>,
+    {
+        type Value = T;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a TOML table")
+        }
+
+        fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(TableOnlyVisitor(std::marker::PhantomData))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawRepoLocalConfig {
+    #[serde(default)]
     profiles: Option<Vec<ProviderName>>,
 }
 
-/// Requires `[local]` to be deserialized strictly from a TOML table/map,
-/// rejecting Serde's default positional-sequence representation (e.g.,
-/// `local = []` or `local = [["claude"]]`) and arrays of tables (`[[local]]`).
-impl<'de> Deserialize<'de> for RawRepoLocalConfig {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct RepoLocalVisitor;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRepoStateConfig {
+    #[serde(default = "default_state_variable_name")]
+    variable_name: String,
+    #[serde(default = "default_state_max_bytes")]
+    max_bytes: usize,
+    #[serde(default = "default_reserve_headroom_bytes")]
+    reserve_headroom_bytes: usize,
+    #[serde(default = "default_ledger_ttl_days")]
+    ledger_ttl_days: u32,
+    #[serde(default = "default_max_ledger_entries")]
+    max_ledger_entries: usize,
+}
 
-        impl<'de> Visitor<'de> for RepoLocalVisitor {
-            type Value = RawRepoLocalConfig;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a TOML table for `[local]`")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut profiles: Option<Vec<ProviderName>> = None;
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "profiles" => {
-                            if profiles.is_some() {
-                                return Err(serde::de::Error::duplicate_field("profiles"));
-                            }
-                            profiles = Some(map.next_value()?);
-                        }
-                        other => {
-                            return Err(serde::de::Error::unknown_field(other, &["profiles"]));
-                        }
-                    }
-                }
-                Ok(RawRepoLocalConfig { profiles })
-            }
+impl Default for RawRepoStateConfig {
+    fn default() -> Self {
+        let d = RepoStateConfig::default();
+        Self {
+            variable_name: d.variable_name,
+            max_bytes: d.max_bytes,
+            reserve_headroom_bytes: d.reserve_headroom_bytes,
+            ledger_ttl_days: d.ledger_ttl_days,
+            max_ledger_entries: d.max_ledger_entries,
         }
-
-        deserializer.deserialize_map(RepoLocalVisitor)
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRepoRoutingConfig {
+    #[serde(default = "default_true")]
+    sticky_pr_provider: bool,
+    #[serde(default = "default_pr_timeout_seconds")]
+    timeout_seconds: u64,
+    #[serde(default = "default_hard_timeout_seconds")]
+    hard_timeout_seconds: u64,
+    #[serde(default = "default_timeout_breaker_threshold")]
+    timeout_breaker_threshold: u32,
+    #[serde(default = "default_timeout_cooldown_minutes")]
+    timeout_cooldown_minutes: u64,
+    #[serde(default = "default_true")]
+    comment_marker_idempotency: bool,
+    #[serde(default)]
+    trusted_marker_authors: Vec<String>,
+    #[serde(default)]
+    post_exhausted_comment: bool,
+    #[serde(default = "default_github_api_base_url")]
+    github_api_base_url: String,
+    #[serde(default = "default_github_api_version")]
+    github_api_version: String,
+    #[serde(default = "default_max_github_pages")]
+    max_github_pages: usize,
+}
+
+impl Default for RawRepoRoutingConfig {
+    fn default() -> Self {
+        let d = RepoRoutingConfig::default();
+        Self {
+            sticky_pr_provider: d.sticky_pr_provider,
+            timeout_seconds: d.timeout_seconds,
+            hard_timeout_seconds: d.hard_timeout_seconds,
+            timeout_breaker_threshold: d.timeout_breaker_threshold,
+            timeout_cooldown_minutes: d.timeout_cooldown_minutes,
+            comment_marker_idempotency: d.comment_marker_idempotency,
+            trusted_marker_authors: d.trusted_marker_authors,
+            post_exhausted_comment: d.post_exhausted_comment,
+            github_api_base_url: d.github_api_base_url,
+            github_api_version: d.github_api_version,
+            max_github_pages: d.max_github_pages,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRepoTriggersConfig {
+    #[serde(default, deserialize_with = "deserialize_table_only")]
+    dispatch: RawRepoDispatchTriggerConfig,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRepoDispatchTriggerConfig {
+    #[serde(default = "default_true")]
+    on_open: bool,
+    #[serde(default = "default_true")]
+    on_synchronize: bool,
+    #[serde(default)]
+    on_reopened: bool,
+    #[serde(default = "default_true")]
+    on_ready_for_review: bool,
+    #[serde(default)]
+    drafts: bool,
+    #[serde(default)]
+    forks: bool,
+    #[serde(default = "default_ignore_authors")]
+    ignore_authors: Vec<String>,
+    #[serde(default = "default_ignore_labels")]
+    ignore_labels: Vec<String>,
+    #[serde(default)]
+    include_base_branches: Vec<String>,
+    #[serde(default)]
+    ignore_base_branches: Vec<String>,
+}
+
+impl Default for RawRepoDispatchTriggerConfig {
+    fn default() -> Self {
+        let d = PrDispatchTriggerConfig::default();
+        Self {
+            on_open: d.on_open,
+            on_synchronize: d.on_synchronize,
+            on_reopened: d.on_reopened,
+            on_ready_for_review: d.on_ready_for_review,
+            drafts: d.drafts,
+            forks: d.forks,
+            ignore_authors: d.ignore_authors,
+            ignore_labels: d.ignore_labels,
+            include_base_branches: d.include_base_branches,
+            ignore_base_branches: d.ignore_base_branches,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind")]
+enum RawRepoProviderConfig {
+    #[serde(rename = "coderabbit")]
+    CodeRabbit(RawRepoCodeRabbitProvider),
+    #[serde(rename = "greptile")]
+    Greptile(RawRepoGreptileProvider),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRepoCodeRabbitProvider {
+    name: ProviderName,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default = "default_cooldown_minutes_fallback")]
+    cooldown_minutes_fallback: u64,
+    #[serde(default)]
+    hourly_cap: Option<u32>,
+    #[serde(default)]
+    rolling_7d_cap: Option<u32>,
+    #[serde(default)]
+    monthly_cap: Option<u32>,
+    #[serde(default)]
+    reset_day: ResetDay,
+    #[serde(default = "default_raw_credits_per_dispatch")]
+    credits_per_dispatch: u32,
+    #[serde(default)]
+    breaker_scope: BreakerScope,
+    #[serde(default)]
+    timeout_seconds: Option<u64>,
+    #[serde(default = "default_coderabbit_mention_command")]
+    mention_command: String,
+    #[serde(default = "default_coderabbit_bot_login")]
+    bot_login: String,
+    #[serde(default = "default_coderabbit_app_slug")]
+    app_slug: String,
+    #[serde(default = "default_coderabbit_check_name")]
+    check_name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRepoGreptileProvider {
+    name: ProviderName,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default = "default_cooldown_minutes_fallback")]
+    cooldown_minutes_fallback: u64,
+    #[serde(default)]
+    hourly_cap: Option<u32>,
+    #[serde(default)]
+    rolling_7d_cap: Option<u32>,
+    #[serde(default)]
+    monthly_cap: Option<u32>,
+    #[serde(default)]
+    reset_day: ResetDay,
+    #[serde(default = "default_raw_credits_per_dispatch")]
+    credits_per_dispatch: u32,
+    #[serde(default)]
+    breaker_scope: BreakerScope,
+    #[serde(default)]
+    timeout_seconds: Option<u64>,
+    #[serde(default = "default_greptile_api_base_url")]
+    api_base_url: String,
+    #[serde(default = "default_greptile_api_key_env")]
+    api_key_env: String,
+    #[serde(default)]
+    repository_id: Option<String>,
+    #[serde(default = "default_true")]
+    post_comments: bool,
+    #[serde(default)]
+    tier: Option<GreptileTier>,
+    #[serde(default = "default_greptile_bot_login")]
+    bot_login: String,
+    #[serde(default = "default_greptile_app_slug")]
+    app_slug: String,
 }
 
 impl TryFrom<RawUserConfig> for UserConfig {
@@ -635,6 +1564,15 @@ impl TryFrom<RawUserConfig> for UserConfig {
             default_order: raw.default_order,
             state_file: raw.state_file,
             profiles,
+            allowed_github_api_origins: raw.allowed_github_api_origins,
+            allowed_greptile_endpoints: raw
+                .allowed_greptile_endpoints
+                .into_iter()
+                .map(|entry| AllowedGreptileEndpoint {
+                    origin: entry.origin,
+                    api_key_env: entry.api_key_env,
+                })
+                .collect(),
         };
         cfg.validate()?;
         Ok(cfg)
@@ -692,21 +1630,157 @@ impl TryFrom<RawRepoConfig> for RepoConfig {
     type Error = ValidationError;
 
     fn try_from(raw: RawRepoConfig) -> Result<Self, Self::Error> {
+        let mut providers = Vec::with_capacity(raw.providers.len());
+        for raw_provider in raw.providers {
+            providers.push(RepoProviderConfig::from_raw(raw_provider)?);
+        }
         let cfg = Self {
             schema_version: raw.schema_version,
             local: RepoLocalConfig {
                 profiles: raw.local.profiles,
             },
+            state: RepoStateConfig {
+                variable_name: raw.state.variable_name,
+                max_bytes: raw.state.max_bytes,
+                reserve_headroom_bytes: raw.state.reserve_headroom_bytes,
+                ledger_ttl_days: raw.state.ledger_ttl_days,
+                max_ledger_entries: raw.state.max_ledger_entries,
+            },
+            routing: RepoRoutingConfig {
+                sticky_pr_provider: raw.routing.sticky_pr_provider,
+                timeout_seconds: raw.routing.timeout_seconds,
+                hard_timeout_seconds: raw.routing.hard_timeout_seconds,
+                timeout_breaker_threshold: raw.routing.timeout_breaker_threshold,
+                timeout_cooldown_minutes: raw.routing.timeout_cooldown_minutes,
+                comment_marker_idempotency: raw.routing.comment_marker_idempotency,
+                trusted_marker_authors: raw.routing.trusted_marker_authors,
+                post_exhausted_comment: raw.routing.post_exhausted_comment,
+                github_api_base_url: raw.routing.github_api_base_url,
+                github_api_version: raw.routing.github_api_version,
+                max_github_pages: raw.routing.max_github_pages,
+            },
+            triggers: RepoTriggersConfig {
+                dispatch: PrDispatchTriggerConfig {
+                    on_open: raw.triggers.dispatch.on_open,
+                    on_synchronize: raw.triggers.dispatch.on_synchronize,
+                    on_reopened: raw.triggers.dispatch.on_reopened,
+                    on_ready_for_review: raw.triggers.dispatch.on_ready_for_review,
+                    drafts: raw.triggers.dispatch.drafts,
+                    forks: raw.triggers.dispatch.forks,
+                    ignore_authors: raw.triggers.dispatch.ignore_authors,
+                    ignore_labels: raw.triggers.dispatch.ignore_labels,
+                    include_base_branches: raw.triggers.dispatch.include_base_branches,
+                    ignore_base_branches: raw.triggers.dispatch.ignore_base_branches,
+                },
+            },
+            providers,
         };
         cfg.validate()?;
         Ok(cfg)
     }
 }
 
-fn non_zero_cap(id: &ProviderName, name: &str, raw: u32) -> Result<NonZeroU32, ValidationError> {
+impl RepoProviderConfig {
+    fn from_raw(raw: RawRepoProviderConfig) -> Result<Self, ValidationError> {
+        match raw {
+            RawRepoProviderConfig::CodeRabbit(p) => {
+                let id = p.name;
+                Ok(Self::CodeRabbit(RepoCodeRabbitProviderConfig {
+                    hourly_cap: opt_non_zero_cap_at("providers", &id, "hourly_cap", p.hourly_cap)?,
+                    rolling_7d_cap: opt_non_zero_cap_at(
+                        "providers",
+                        &id,
+                        "rolling_7d_cap",
+                        p.rolling_7d_cap,
+                    )?,
+                    monthly_cap: opt_non_zero_cap_at(
+                        "providers",
+                        &id,
+                        "monthly_cap",
+                        p.monthly_cap,
+                    )?,
+                    credits_per_dispatch: non_zero_cap_at(
+                        "providers",
+                        &id,
+                        "credits_per_dispatch",
+                        p.credits_per_dispatch,
+                    )?,
+                    name: id,
+                    enabled: p.enabled,
+                    cooldown_minutes_fallback: p.cooldown_minutes_fallback,
+                    reset_day: p.reset_day,
+                    breaker_scope: p.breaker_scope,
+                    timeout_seconds: p.timeout_seconds,
+                    mention_command: p.mention_command,
+                    bot_login: p.bot_login,
+                    app_slug: p.app_slug,
+                    check_name: p.check_name,
+                }))
+            }
+            RawRepoProviderConfig::Greptile(p) => {
+                let id = p.name;
+                Ok(Self::Greptile(RepoGreptileProviderConfig {
+                    hourly_cap: opt_non_zero_cap_at("providers", &id, "hourly_cap", p.hourly_cap)?,
+                    rolling_7d_cap: opt_non_zero_cap_at(
+                        "providers",
+                        &id,
+                        "rolling_7d_cap",
+                        p.rolling_7d_cap,
+                    )?,
+                    monthly_cap: opt_non_zero_cap_at(
+                        "providers",
+                        &id,
+                        "monthly_cap",
+                        p.monthly_cap,
+                    )?,
+                    credits_per_dispatch: non_zero_cap_at(
+                        "providers",
+                        &id,
+                        "credits_per_dispatch",
+                        p.credits_per_dispatch,
+                    )?,
+                    name: id,
+                    enabled: p.enabled,
+                    cooldown_minutes_fallback: p.cooldown_minutes_fallback,
+                    reset_day: p.reset_day,
+                    breaker_scope: p.breaker_scope,
+                    timeout_seconds: p.timeout_seconds,
+                    api_base_url: p.api_base_url,
+                    api_key_env: p.api_key_env,
+                    repository_id: p.repository_id,
+                    post_comments: p.post_comments,
+                    tier: p.tier,
+                    bot_login: p.bot_login,
+                    app_slug: p.app_slug,
+                }))
+            }
+        }
+    }
+}
+
+fn non_zero_cap_at(
+    prefix: &str,
+    id: &ProviderName,
+    name: &str,
+    raw: u32,
+) -> Result<NonZeroU32, ValidationError> {
     NonZeroU32::new(raw).ok_or_else(|| ValidationError::ZeroCap {
-        field: format!("profiles.{id}.{name}"),
+        field: format!("{prefix}.{id}.{name}"),
     })
+}
+
+fn opt_non_zero_cap_at(
+    prefix: &str,
+    id: &ProviderName,
+    name: &str,
+    raw: Option<u32>,
+) -> Result<Option<NonZeroU32>, ValidationError> {
+    raw.map(|value| non_zero_cap_at(prefix, id, name, value))
+        .transpose()
+}
+
+fn non_zero_cap(id: &ProviderName, name: &str, raw: u32) -> Result<NonZeroU32, ValidationError> {
+    non_zero_cap_at("profiles", id, name, raw)
 }
 
 fn opt_non_zero_cap(
@@ -714,7 +1788,7 @@ fn opt_non_zero_cap(
     name: &str,
     raw: Option<u32>,
 ) -> Result<Option<NonZeroU32>, ValidationError> {
-    raw.map(|value| non_zero_cap(id, name, value)).transpose()
+    opt_non_zero_cap_at("profiles", id, name, raw)
 }
 
 fn read_config_file(path: &Path) -> Result<String, ConfigError> {
@@ -759,6 +1833,104 @@ const fn default_command_timeout_seconds() -> u64 {
 
 const fn default_max_stdin_bytes() -> usize {
     DEFAULT_MAX_STDIN_BYTES
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+fn default_state_variable_name() -> String {
+    DEFAULT_STATE_VARIABLE_NAME.to_owned()
+}
+
+const fn default_state_max_bytes() -> usize {
+    DEFAULT_MAX_BYTES
+}
+
+const fn default_reserve_headroom_bytes() -> usize {
+    DEFAULT_RESERVE_HEADROOM_BYTES
+}
+
+const fn default_ledger_ttl_days() -> u32 {
+    DEFAULT_LEDGER_TTL_DAYS
+}
+
+const fn default_max_ledger_entries() -> usize {
+    DEFAULT_MAX_LEDGER_ENTRIES
+}
+
+const fn default_pr_timeout_seconds() -> u64 {
+    DEFAULT_TIMEOUT_SECONDS
+}
+
+const fn default_hard_timeout_seconds() -> u64 {
+    DEFAULT_HARD_TIMEOUT_SECONDS
+}
+
+const fn default_timeout_breaker_threshold() -> u32 {
+    DEFAULT_TIMEOUT_BREAKER_THRESHOLD
+}
+
+const fn default_timeout_cooldown_minutes() -> u64 {
+    DEFAULT_TIMEOUT_COOLDOWN_MINUTES
+}
+
+fn default_github_api_base_url() -> String {
+    DEFAULT_GITHUB_API_BASE_URL.to_owned()
+}
+
+fn default_github_api_version() -> String {
+    DEFAULT_GITHUB_API_VERSION.to_owned()
+}
+
+const fn default_max_github_pages() -> usize {
+    DEFAULT_MAX_GITHUB_PAGES
+}
+
+fn default_ignore_authors() -> Vec<String> {
+    PrDispatchTriggerConfig::default().ignore_authors
+}
+
+fn default_ignore_labels() -> Vec<String> {
+    PrDispatchTriggerConfig::default().ignore_labels
+}
+
+fn default_coderabbit_mention_command() -> String {
+    DEFAULT_CODERABBIT_MENTION_COMMAND.to_owned()
+}
+
+fn default_coderabbit_bot_login() -> String {
+    DEFAULT_CODERABBIT_BOT_LOGIN.to_owned()
+}
+
+fn default_coderabbit_app_slug() -> String {
+    DEFAULT_CODERABBIT_APP_SLUG.to_owned()
+}
+
+fn default_coderabbit_check_name() -> String {
+    DEFAULT_CODERABBIT_CHECK_NAME.to_owned()
+}
+
+fn default_greptile_api_base_url() -> String {
+    DEFAULT_GREPTILE_API_BASE_URL.to_owned()
+}
+
+fn default_greptile_api_key_env() -> String {
+    DEFAULT_GREPTILE_API_KEY_ENV.to_owned()
+}
+
+fn default_greptile_bot_login() -> String {
+    DEFAULT_GREPTILE_BOT_LOGIN.to_owned()
+}
+
+fn default_greptile_app_slug() -> String {
+    DEFAULT_GREPTILE_APP_SLUG.to_owned()
+}
+
+// Keep `SystemClock` import referenced when `validate_repo_config` runs.
+#[must_use]
+pub(crate) fn default_clock() -> Arc<dyn Clock> {
+    Arc::new(SystemClock)
 }
 
 #[cfg(test)]
@@ -1361,5 +2533,302 @@ hourly_cap = 0
                 "C:\\Users\\alice\\AppData\\Roaming\\secondchair\\config.toml"
             ))
         );
+    }
+
+    const DOC_REPO_CONFIG_V01: &str = r#"
+schema_version = 1
+
+[local]
+profiles = ["coderabbit-cli", "claude"]
+
+[state]
+variable_name = "SECONDCHAIR_STATE"
+max_bytes = 44000
+reserve_headroom_bytes = 2048
+ledger_ttl_days = 30
+max_ledger_entries = 200
+
+[routing]
+sticky_pr_provider = true
+timeout_seconds = 300
+hard_timeout_seconds = 900
+timeout_breaker_threshold = 3
+timeout_cooldown_minutes = 30
+comment_marker_idempotency = true
+trusted_marker_authors = []
+post_exhausted_comment = false
+github_api_base_url = "https://api.github.com"
+github_api_version = "2026-03-10"
+max_github_pages = 5
+
+[triggers.dispatch]
+on_open = true
+on_synchronize = true
+on_reopened = false
+on_ready_for_review = true
+drafts = false
+forks = false
+ignore_authors = ["dependabot[bot]", "renovate[bot]"]
+ignore_labels = ["secondchair-ignore", "no-ai-review"]
+include_base_branches = []
+ignore_base_branches = []
+
+[[providers]]
+name = "coderabbit"
+kind = "coderabbit"
+enabled = true
+breaker_scope = "provider+author"
+cooldown_minutes_fallback = 60
+
+[[providers]]
+name = "greptile"
+kind = "greptile"
+enabled = true
+api_base_url = "https://api.greptile.com"
+api_key_env = "GREPTILE_API_KEY"
+post_comments = true
+tier = "base"
+monthly_cap = 50
+credits_per_dispatch = 1
+reset_day = 1
+cooldown_minutes_fallback = 60
+"#;
+
+    #[test]
+    fn full_v01_repo_config_example_parses_validates_and_builds_engine() {
+        let cfg = RepoConfig::from_toml_str(DOC_REPO_CONFIG_V01).unwrap();
+        assert_eq!(cfg.schema_version, 1);
+        assert_eq!(cfg.local.profiles.as_ref().map(Vec::len), Some(2));
+        assert_eq!(cfg.state.variable_name, "SECONDCHAIR_STATE");
+        assert_eq!(cfg.state.max_bytes, 44_000);
+        assert_eq!(cfg.state.reserve_headroom_bytes, 2_048);
+        assert_eq!(cfg.providers.len(), 2);
+        assert_eq!(cfg.providers[0].kind(), ProviderKind::CodeRabbit);
+        assert_eq!(
+            cfg.providers[0].breaker_scope(),
+            BreakerScope::ProviderAuthor
+        );
+        assert_eq!(cfg.providers[1].kind(), ProviderKind::Greptile);
+        assert_eq!(cfg.providers[1].api_key_env(), Some("GREPTILE_API_KEY"));
+
+        let clock = default_clock();
+        let gh = cfg.build_github_client_config(Arc::clone(&clock)).unwrap();
+        assert_eq!(gh.base_url(), "https://api.github.com/");
+        assert_eq!(gh.api_version(), "2026-03-10");
+        assert_eq!(gh.max_pages(), 5);
+
+        let engine = cfg.build_pr_engine_config(clock).unwrap();
+        assert_eq!(engine.providers.len(), 2);
+    }
+
+    #[test]
+    fn repo_config_pr_schema_rejects_invalid_fields_and_redacts_secrets() {
+        let sentinel = "sk-repo-sentinel-DoNotLeak-987";
+        let secret_url = format!("https://user:{sentinel}@api.example.com/v1?token={sentinel}");
+
+        // ADR-006 & M1B restrictions: local kinds, M2 kinds, api_key_env in coderabbit,
+        // argv/env_passthrough/state_file in providers, positional table arrays.
+        let rejected = [
+            "schema_version = 1\nstate = []\n",
+            "schema_version = 1\nrouting = []\n",
+            "schema_version = 1\ntriggers = []\n",
+            "schema_version = 1\n[triggers]\ndispatch = []\n",
+            "schema_version = 1\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit-cli\"\n",
+            "schema_version = 1\n[[providers]]\nname = \"cmd\"\nkind = \"command\"\n",
+            "schema_version = 1\n[[providers]]\nname = \"cu\"\nkind = \"cubic\"\n",
+            "schema_version = 1\n[[providers]]\nname = \"so\"\nkind = \"sourcery\"\n",
+            "schema_version = 1\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit\"\napi_key_env = \"X\"\n",
+            "schema_version = 1\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\nargv = [\"sh\"]\n",
+            "schema_version = 1\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\nenv_passthrough = [\"AWS_KEY\"]\n",
+            "schema_version = 1\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\nstate_file = \"/tmp/x\"\n",
+            "schema_version = 1\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\nunknown = 1\n",
+            "schema_version = 1\n[[providers]]\nname = \"dup\"\nkind = \"coderabbit\"\n[[providers]]\nname = \"dup\"\nkind = \"greptile\"\n",
+            "schema_version = 1\n[state]\nvariable_name = \"GITHUB_TOKEN\"\n",
+            "schema_version = 1\n[state]\nmax_bytes = 8191\n",
+            "schema_version = 1\n[state]\nmax_bytes = 48001\n",
+            "schema_version = 1\n[state]\nmax_bytes = 8192\nreserve_headroom_bytes = 2048\n",
+            "schema_version = 1\n[routing]\ntimeout_seconds = 29\n",
+            "schema_version = 1\n[routing]\nhard_timeout_seconds = 59\n",
+            "schema_version = 1\n[routing]\ntimeout_breaker_threshold = 0\n",
+            "schema_version = 1\n[routing]\nmax_github_pages = 51\n",
+            "schema_version = 1\n[routing]\ngithub_api_base_url = \"http://127.0.0.1:8080\"\n",
+            "schema_version = 1\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\napi_base_url = \"http://127.0.0.1:8080\"\n",
+            "schema_version = 1\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\nmonthly_cap = 0\n",
+            "schema_version = 1\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\nmonthly_cap = 1000001\n",
+            "schema_version = 1\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\nhourly_cap = 0\n",
+            "schema_version = 1\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\nrolling_7d_cap = 0\n",
+            "schema_version = 1\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\ncredits_per_dispatch = 0\n",
+            "schema_version = 1\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\ntimeout_seconds = 1000\n",
+            "schema_version = 1\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\ntier = \"ultra\"\n",
+        ];
+        for case in rejected {
+            let err = RepoConfig::from_toml_str(case).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "expected exit 2 for:\n{case}");
+        }
+
+        // Secret-bearing api_key_env, api_base_url, and github_api_base_url never echo.
+        for secret_case in [
+            format!(
+                "schema_version = 1\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\napi_key_env = \"{sentinel}\"\n"
+            ),
+            format!(
+                "schema_version = 1\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\napi_base_url = \"{secret_url}\"\n"
+            ),
+            format!("schema_version = 1\n[routing]\ngithub_api_base_url = \"{secret_url}\"\n"),
+        ] {
+            let err = RepoConfig::from_toml_str(&secret_case).unwrap_err();
+            assert_eq!(err.exit_code(), 2);
+            assert_error_chain_redacts(&err, sentinel, "repo PR schema secret");
+        }
+
+        // Debug redacts api_key_env and URLs unconditionally (including path credentials).
+        let path_sentinel = "sk-url-path-sentinel-DoNotLeak-654";
+        let path_secret_url = format!("https://api.example.com/v1/{path_sentinel}");
+        let mut cfg = RepoConfig::from_toml_str(DOC_REPO_CONFIG_V01).unwrap();
+        cfg.routing.github_api_base_url.clone_from(&secret_url);
+        if let RepoProviderConfig::Greptile(ref mut g) = cfg.providers[1] {
+            g.api_base_url.clone_from(&path_secret_url);
+            g.api_key_env = sentinel.to_owned();
+        }
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains(sentinel), "Debug leaked sentinel: {dbg}");
+        assert!(
+            !dbg.contains(path_sentinel),
+            "Debug leaked path sentinel: {dbg}"
+        );
+        assert!(
+            !dbg.contains("api.example.com"),
+            "Debug leaked host in URL: {dbg}"
+        );
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("[REDACTED_OR_INVALID_URL]"));
+    }
+
+    #[test]
+    fn repo_config_rejects_positional_providers_zero_retention_and_forbidden_env() {
+        let sentinel = "sk-forbidden-env-sentinel-123";
+        for case in [
+            "schema_version = 1\nproviders = [[\"coderabbit\", \"cr\"], [\"greptile\", \"gr\"]]\n",
+            "schema_version = 1\nproviders = [[\"coderabbit\", \"cr\", true, 1, 2, 3, 1, 1, \"provider\", 60, \"coderabbitai[bot]\", \"coderabbitai\"]]\n",
+            "schema_version = 1\n[state]\nledger_ttl_days = 0\n",
+            "schema_version = 1\n[state]\nmax_ledger_entries = 0\n",
+            "schema_version = 1\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\napi_key_env = \"GITHUB_TOKEN\"\n",
+            "schema_version = 1\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\napi_key_env = \"SECONDCHAIR_GITHUB_TOKEN\"\n",
+            "schema_version = 1\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\napi_key_env = \"ACTIONS_ID_TOKEN_REQUEST_TOKEN\"\n",
+            "schema_version = 1\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\napi_key_env = \"RUNNER_TEMP\"\n",
+        ] {
+            let err = RepoConfig::from_toml_str(case).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "expected exit 2 for:\n{case}");
+            assert!(!err.to_string().contains("SECONDCHAIR_GITHUB_TOKEN"));
+        }
+
+        // UserConfig allowlists reject invalid URLs, invalid env names, reserved env names,
+        // and positional endpoint arrays.
+        let bad_env_user = format!(
+            "schema_version = 1\n[[allowed_greptile_endpoints]]\norigin = \"https://api.greptile.com\"\napi_key_env = \"{sentinel}\"\n"
+        );
+        for bad_user in [
+            "schema_version = 1\nallowed_github_api_origins = [\"http://127.0.0.1:8080\"]\n",
+            "schema_version = 1\n[[allowed_greptile_endpoints]]\norigin = \"https://user:pass@api.example.com\"\napi_key_env = \"CORP_KEY\"\n",
+            bad_env_user.as_str(),
+            "schema_version = 1\n[[allowed_greptile_endpoints]]\norigin = \"https://api.greptile.com\"\napi_key_env = \"SECONDCHAIR_GITHUB_TOKEN\"\n",
+            "schema_version = 1\nallowed_greptile_endpoints = [[\"https://greptile.internal.example\", \"CORP_KEY\"]]\n",
+        ] {
+            let err = UserConfig::from_toml_str(bad_user).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "expected exit 2 for:\n{bad_user}");
+            assert_error_chain_redacts(&err, sentinel, "user allowlist secret");
+        }
+    }
+
+    #[test]
+    fn remote_trust_requires_user_config_approval_for_custom_origins_and_env_names() {
+        let custom_gh = "https://github.internal.example/api/v3";
+        let custom_gr = "https://greptile.internal.example";
+        let custom_env = "CORP_GREPTILE_TOKEN";
+
+        let repo_default = RepoConfig::from_toml_str(DOC_REPO_CONFIG_V01).unwrap();
+        assert!(!repo_default.requires_remote_trust_approval());
+        assert!(repo_default.validate_remote_trust(None).is_ok());
+
+        let repo_custom_gh = RepoConfig::from_toml_str(&format!(
+            "schema_version = 1\n[routing]\ngithub_api_base_url = \"{custom_gh}\"\n"
+        ))
+        .unwrap();
+        assert!(repo_custom_gh.requires_remote_trust_approval());
+        assert!(matches!(
+            repo_custom_gh.validate_remote_trust(None),
+            Err(ValidationError::UntrustedApiOrigin {
+                field: "routing.github_api_base_url"
+            })
+        ));
+
+        let repo_custom_gr = RepoConfig::from_toml_str(&format!(
+            "schema_version = 1\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\napi_base_url = \"{custom_gr}\"\napi_key_env = \"{custom_env}\"\n"
+        ))
+        .unwrap();
+        assert!(repo_custom_gr.requires_remote_trust_approval());
+        assert!(matches!(
+            repo_custom_gr.validate_remote_trust(None),
+            Err(ValidationError::UntrustedApiOrigin {
+                field: "providers.greptile.api_base_url"
+            })
+        ));
+
+        // Pairing approved strictly for internal origin must NOT allow sending
+        // `CORP_GREPTILE_TOKEN` to the default public Greptile origin (or sending
+        // default `GREPTILE_API_KEY` to the internal origin).
+        let corp_pair_user = UserConfig::from_toml_str(&format!(
+            "schema_version = 1\nallowed_github_api_origins = [\"https://github.internal.example\"]\n[[allowed_greptile_endpoints]]\norigin = \"{custom_gr}\"\napi_key_env = \"{custom_env}\"\n"
+        ))
+        .unwrap();
+        assert!(
+            repo_custom_gh
+                .validate_remote_trust(Some(&corp_pair_user))
+                .is_ok()
+        );
+        assert!(
+            repo_custom_gr
+                .validate_remote_trust(Some(&corp_pair_user))
+                .is_ok()
+        );
+
+        let repo_cross_to_public = RepoConfig::from_toml_str(&format!(
+            "schema_version = 1\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\napi_base_url = \"https://api.greptile.com\"\napi_key_env = \"{custom_env}\"\n"
+        ))
+        .unwrap();
+        assert!(matches!(
+            repo_cross_to_public.validate_remote_trust(Some(&corp_pair_user)),
+            Err(ValidationError::UntrustedApiKeyEnv { .. })
+        ));
+
+        let repo_cross_default_key = RepoConfig::from_toml_str(&format!(
+            "schema_version = 1\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\napi_base_url = \"{custom_gr}\"\napi_key_env = \"GREPTILE_API_KEY\"\n"
+        ))
+        .unwrap();
+        assert!(matches!(
+            repo_cross_default_key.validate_remote_trust(Some(&corp_pair_user)),
+            Err(ValidationError::UntrustedApiKeyEnv { .. })
+        ));
+
+        // Origin paired with default `GREPTILE_API_KEY` rejects `CORP_GREPTILE_TOKEN`.
+        let default_key_internal_user = UserConfig::from_toml_str(&format!(
+            "schema_version = 1\n[[allowed_greptile_endpoints]]\norigin = \"{custom_gr}\"\n"
+        ))
+        .unwrap();
+        assert!(
+            repo_cross_default_key
+                .validate_remote_trust(Some(&default_key_internal_user))
+                .is_ok()
+        );
+        assert!(matches!(
+            repo_custom_gr.validate_remote_trust(Some(&default_key_internal_user)),
+            Err(ValidationError::UntrustedApiKeyEnv { .. })
+        ));
+
+        let user_dbg = format!("{corp_pair_user:?}");
+        assert!(!user_dbg.contains("github.internal.example"));
+        assert!(!user_dbg.contains("greptile.internal.example"));
+        assert!(!user_dbg.contains(custom_env));
+        assert!(user_dbg.contains("[REDACTED; 1 items]"));
     }
 }

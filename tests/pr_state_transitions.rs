@@ -3670,3 +3670,194 @@ fn crash_replay_covers_remaining_boundaries_and_orphan_cascade_marker() {
     assert_eq!(entry.last_attempt, 2);
     assert_eq!(entry.attempted_providers, vec![cr.name, gr.name]);
 }
+
+#[test]
+fn reset_clear_pending_preserves_new_watermarks_under_tight_ledger_limits_and_fails_on_budget() {
+    let now = utc(2026, 12, 17, 12, 0, 0);
+    let cr = coderabbit_policy();
+    let gr = greptile_policy(Some(10), 1);
+    let policies = vec![cr.clone(), gr.clone()];
+    let cfg = configured(&policies);
+    let routing = RoutingPolicy::default();
+    let normal_comp = CompactionConfig::default();
+    let c0 = ctx(&cfg, &routing, &normal_comp, now, false);
+
+    let s0 = PrState::empty(now);
+    let (s1, _r1) = submit_and_commit(&s0, 10, sha("aa"), "alice", &cr, &c0);
+    let (s2, _r2) = submit_and_commit(&s1, 11, sha("bb"), "bob", &gr, &c0);
+
+    // Constrained `max_ledger_entries = 1`: clearing both pending receipts must
+    // preserve BOTH newly established `cleared_before_attempt` watermarks.
+    let tight_comp = CompactionConfig {
+        max_ledger_entries: 1,
+        ..CompactionConfig::default()
+    };
+    let tight_ctx = ctx(
+        &cfg,
+        &routing,
+        &tight_comp,
+        now + TimeDelta::seconds(5),
+        false,
+    );
+    let update = reset_providers(
+        &s2,
+        &PrResetOptions {
+            provider: None,
+            clear_pending: true,
+        },
+        &tight_ctx,
+    )
+    .unwrap();
+    assert_eq!(update.outcome.cleared_pending.len(), 2);
+    let next = update.next_state.unwrap();
+    assert!(next.pending_dispatches.is_empty());
+    assert_eq!(
+        next.providers[&cr.name]
+            .cleared_before_attempt
+            .get(&format!("10:{}", sha("aa").as_str()))
+            .copied(),
+        Some(1)
+    );
+    assert_eq!(
+        next.providers[&gr.name]
+            .cleared_before_attempt
+            .get(&format!("11:{}", sha("bb").as_str()))
+            .copied(),
+        Some(1)
+    );
+    assert!(next.ledger_entry(pr(10), &sha("aa")).is_some());
+    assert!(next.ledger_entry(pr(11), &sha("bb")).is_some());
+
+    // Subsequent ordinary state transition with `max_ledger_entries = 1` (and
+    // empty protected_keys) must STILL preserve both non-expired watermarks.
+    let mut after_second = next.clone();
+    compact_pr_state(
+        &mut after_second,
+        &cfg,
+        &tight_comp,
+        CompactionMode::Standard,
+        now + TimeDelta::seconds(10),
+    )
+    .unwrap();
+    assert_eq!(
+        after_second.providers[&cr.name]
+            .cleared_before_attempt
+            .get(&format!("10:{}", sha("aa").as_str()))
+            .copied(),
+        Some(1)
+    );
+    assert_eq!(
+        after_second.providers[&gr.name]
+            .cleared_before_attempt
+            .get(&format!("11:{}", sha("bb").as_str()))
+            .copied(),
+        Some(1)
+    );
+
+    // Same-save orphan retention: unconfigured provider with >7d old pending
+    // receipt, no monthly debit, and no active breaker must retain its entry
+    // and newly created watermark during reset --clear-pending.
+    let legacy_name = pname("legacy-removed");
+    let old_ts = now - TimeDelta::days(10);
+    let mut orphan_state = PrState::empty_for_repo(REPO_ID, old_ts);
+    orphan_state.pending_dispatches.insert(
+        pr(77),
+        PendingReceipt {
+            attempt_id: format_attempt_id(pr(77), &sha("cc"), 1),
+            pr_number: pr(77),
+            sha: sha("cc"),
+            provider: legacy_name.clone(),
+            provider_kind: ProviderKind::CodeRabbit,
+            trigger_mode: TriggerMode::Comment,
+            attempt: 1,
+            status: AttemptStatus::Pending,
+            pr_author: "alice".to_owned(),
+            dispatched_at: old_ts,
+            first_in_progress_at: None,
+            trigger_comment_id: Some(770),
+            baseline_check_run_id: None,
+            baseline_status_id: None,
+            baseline_review_id: None,
+            remote_review_id: None,
+            charged_window_start: None,
+            charged_credits: 0,
+            reservation_settled: false,
+        },
+    );
+    orphan_state
+        .providers
+        .insert(legacy_name.clone(), PrProviderState::default());
+    let orphan_reset = reset_providers(
+        &orphan_state,
+        &PrResetOptions {
+            provider: Some(legacy_name.clone()),
+            clear_pending: true,
+        },
+        &tight_ctx,
+    )
+    .unwrap();
+    let orphan_next = orphan_reset.next_state.unwrap();
+    assert_eq!(
+        orphan_next.providers[&legacy_name]
+            .cleared_before_attempt
+            .get(&format!("77:{}", sha("cc").as_str()))
+            .copied(),
+        Some(1)
+    );
+    assert!(orphan_next.ledger_entry(pr(77), &sha("cc")).is_some());
+
+    // Once TTL expires the final watermark of that unconfigured provider, a single
+    // compaction pass drops the orphan provider immediately (idempotent on rerun).
+    let mut after_ttl = orphan_next.clone();
+    let ttl_report = compact_pr_state(
+        &mut after_ttl,
+        &cfg,
+        &tight_comp,
+        CompactionMode::Standard,
+        now + TimeDelta::days(35),
+    )
+    .unwrap();
+    assert_eq!(ttl_report.dropped_ledger_ttl, 1);
+    assert_eq!(ttl_report.pruned_cleared_watermarks, 1);
+    assert_eq!(ttl_report.dropped_orphan_providers, 1);
+    assert!(!after_ttl.providers.contains_key(&legacy_name));
+    let bytes_once = after_ttl.to_json_bytes().unwrap();
+    let ttl_rerun = compact_pr_state(
+        &mut after_ttl,
+        &cfg,
+        &tight_comp,
+        CompactionMode::Standard,
+        now + TimeDelta::days(35),
+    )
+    .unwrap();
+    assert_eq!(ttl_rerun.dropped_orphan_providers, 0);
+    assert_eq!(after_ttl.to_json_bytes().unwrap(), bytes_once);
+
+    // Budget too small to hold the protected recovery entries must fail BEFORE saving.
+    let tiny_comp = CompactionConfig {
+        max_bytes: 200,
+        reserve_headroom_bytes: 0,
+        max_ledger_entries: 1,
+        ..CompactionConfig::default()
+    };
+    let tiny_ctx = ctx(
+        &cfg,
+        &routing,
+        &tiny_comp,
+        now + TimeDelta::seconds(5),
+        false,
+    );
+    let err = reset_providers(
+        &s2,
+        &PrResetOptions {
+            provider: None,
+            clear_pending: true,
+        },
+        &tiny_ctx,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, StateError::BudgetExceeded { .. }),
+        "got {err:?}"
+    );
+}

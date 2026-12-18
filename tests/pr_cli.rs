@@ -1,0 +1,1506 @@
+//! `wiremock` integration tests for Slice 1B.5 remote PR CLI commands
+//! (`status --repo`, `dispatch`, `reconcile`, `reset --repo`).
+//!
+//! Uses `execute_with_test_urls` (enabled strictly by the dev-only
+//! `test-support` feature) so `.secondchair.toml` keeps `https://` URLs while
+//! requests route to local loopback `wiremock` servers.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use chrono::{DateTime, TimeDelta, TimeZone, Utc};
+use secondchair::cli::{
+    Cli, CliError, CommandReport, TestEndpointOverrides, execute_with_test_urls, render_outcome,
+};
+use secondchair::clock::Clock;
+use secondchair::env::EnvLookup;
+use secondchair::error::exit_code;
+use secondchair::pr::state::{
+    AttemptLedgerEntry, PR_STATE_SCHEMA_VERSION, PendingReceipt, PrProviderState, PrState,
+    format_attempt_id, ledger_key,
+};
+use secondchair::types::{
+    AttemptStatus, CommitSha, CooldownKind, PrNumber, ProviderKind, ProviderName, TriggerMode,
+};
+use serde_json::{Value, json};
+use tempfile::tempdir;
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const READ_TOKEN_SENTINEL: &str = "ghs_read_sentinel_9F8E7D6C5B4A";
+const WRITE_TOKEN_SENTINEL: &str = "github_pat_write_sentinel_1A2B3C4D5E";
+const GREPTILE_KEY_SENTINEL: &str = "gr_api_sentinel_AABBCCDDEEFF";
+const ALT_GREPTILE_KEY_SENTINEL: &str = "alt_gr_api_sentinel_112233445566";
+
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+    type Writer = LogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        LogWriter(Arc::clone(&self.0))
+    }
+}
+
+impl LogBuffer {
+    fn len(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+
+    fn slice_from(&self, start: usize) -> String {
+        let guard = self.0.lock().unwrap();
+        let slice = guard.get(start..).unwrap_or(&[]);
+        String::from_utf8_lossy(slice).into_owned()
+    }
+}
+
+/// Installs a single process-wide tracing subscriber so parallel tests never
+/// race thread-local callsite interest caching (matching `tests/github_client.rs`).
+fn init_tracing() -> &'static LogBuffer {
+    static BUFFER: OnceLock<LogBuffer> = OnceLock::new();
+    BUFFER.get_or_init(|| {
+        let buf = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new("secondchair=trace"))
+            .with_ansi(false)
+            .with_target(true)
+            .with_writer(buf.clone())
+            .finish();
+        tracing::subscriber::set_global_default(subscriber)
+            .expect("no other test in pr_cli installs a global tracing subscriber");
+        buf
+    })
+}
+
+fn assert_logs_captured_and_redacted(logs: &LogBuffer, start: usize) {
+    let captured = logs.slice_from(start);
+    assert!(
+        captured.contains("secondchair::"),
+        "expected secondchair tracing diagnostics to be captured; got:\n{captured}"
+    );
+    assert_no_sentinels(&captured);
+}
+
+const SHA_A: &str = "0123456789abcdef0123456789abcdef01234567";
+const SHA_B: &str = "fedcba9876543210fedcba9876543210fedcba98";
+
+#[derive(Clone)]
+struct FixedClock(DateTime<Utc>);
+
+impl Clock for FixedClock {
+    fn now(&self) -> DateTime<Utc> {
+        self.0
+    }
+}
+
+#[derive(Default, Clone)]
+struct MapEnv(BTreeMap<String, String>);
+
+impl MapEnv {
+    fn from_pairs<const N: usize>(pairs: [(&str, &str); N]) -> Self {
+        Self(
+            pairs
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+        )
+    }
+}
+
+impl EnvLookup for MapEnv {
+    fn get(&self, key: &str) -> Option<String> {
+        self.0.get(key).cloned()
+    }
+
+    fn vars_with_prefix(&self, prefix: &str) -> BTreeMap<String, String> {
+        self.0
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+}
+
+fn utc(y: i32, m: u32, d: u32, h: u32, min: u32, s: u32) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(y, m, d, h, min, s).unwrap()
+}
+
+fn base_repo_toml() -> &'static str {
+    r#"
+schema_version = 1
+
+[state]
+variable_name = "SECONDCHAIR_STATE"
+
+[routing]
+comment_marker_idempotency = false
+post_exhausted_comment = false
+
+[[providers]]
+name = "coderabbit"
+kind = "coderabbit"
+enabled = true
+cooldown_minutes_fallback = 60
+
+[[providers]]
+name = "greptile"
+kind = "greptile"
+enabled = true
+api_base_url = "https://api.greptile.com"
+api_key_env = "GREPTILE_API_KEY"
+repository_id = "repo-1"
+monthly_cap = 10
+credits_per_dispatch = 1
+reset_day = 1
+"#
+}
+
+fn pr_json(number: u64, sha: &str, state: &str, merged: bool) -> Value {
+    json!({
+        "number": number,
+        "state": state,
+        "merged": merged,
+        "draft": false,
+        "user": { "id": 10, "login": "octocat", "type": "User" },
+        "labels": [],
+        "base": {
+            "ref": "main",
+            "repo": { "id": 123456, "full_name": "acme/repo" }
+        },
+        "head": {
+            "sha": sha,
+            "repo": { "id": 123456, "full_name": "acme/repo" }
+        }
+    })
+}
+
+fn var_json(name: &str, state: &PrState) -> Value {
+    json!({
+        "name": name,
+        "value": state.to_json_string().unwrap()
+    })
+}
+
+fn assert_no_sentinels(text: &str) {
+    for sentinel in [
+        READ_TOKEN_SENTINEL,
+        WRITE_TOKEN_SENTINEL,
+        GREPTILE_KEY_SENTINEL,
+        ALT_GREPTILE_KEY_SENTINEL,
+    ] {
+        assert!(
+            !text.contains(sentinel),
+            "leaked sentinel {sentinel}:\n{text}"
+        );
+    }
+}
+
+fn make_pending(
+    pr: u64,
+    sha: &str,
+    provider: &str,
+    kind: ProviderKind,
+    mode: TriggerMode,
+    attempt: u32,
+    dispatched_at: DateTime<Utc>,
+) -> PendingReceipt {
+    let pr_number = PrNumber::try_from(pr).unwrap();
+    let sha_val: CommitSha = sha.parse().unwrap();
+    PendingReceipt {
+        attempt_id: format_attempt_id(pr_number, &sha_val, attempt),
+        pr_number,
+        sha: sha_val,
+        provider: ProviderName::try_from(provider).unwrap(),
+        provider_kind: kind,
+        trigger_mode: mode,
+        attempt,
+        status: AttemptStatus::Pending,
+        pr_author: "octocat".to_owned(),
+        dispatched_at,
+        first_in_progress_at: None,
+        trigger_comment_id: (mode == TriggerMode::Comment).then_some(500 + pr),
+        baseline_check_run_id: None,
+        baseline_status_id: None,
+        baseline_review_id: None,
+        remote_review_id: (mode == TriggerMode::Api).then(|| format!("rev-{pr}")),
+        charged_window_start: None,
+        charged_credits: 0,
+        reservation_settled: false,
+    }
+}
+
+fn overrides_for(gh: &MockServer, gr: Option<&MockServer>) -> TestEndpointOverrides {
+    TestEndpointOverrides {
+        github_api_base_url: Some(gh.uri()),
+        greptile_api_base_url: gr.map(MockServer::uri),
+    }
+}
+
+#[tokio::test]
+async fn status_repo_handles_404_populated_detect_warnings_and_redacts_tokens() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join(".secondchair.toml"), base_repo_toml()).unwrap();
+    fs::write(
+        dir.path().join(".coderabbit.yaml"),
+        "reviews:\n  auto_review:\n    enabled: true\n",
+    )
+    .unwrap();
+    let now = utc(2026, 12, 18, 12, 0, 0);
+    let clock = Arc::new(FixedClock(now));
+    let gh = MockServer::start().await;
+
+    // 1. 404 variable -> state_exists=false, works outside CI, surfaces detect warning.
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/repo/actions/variables/SECONDCHAIR_STATE"))
+        .and(header(
+            "authorization",
+            format!("Bearer {WRITE_TOKEN_SENTINEL}"),
+        ))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&gh)
+        .await;
+
+    let env = Arc::new(MapEnv::from_pairs([(
+        "SECONDCHAIR_GITHUB_TOKEN",
+        WRITE_TOKEN_SENTINEL,
+    )]));
+    let logs = init_tracing();
+    let log_start = logs.len();
+    let cli =
+        Cli::try_parse_from_checked(["secondchair", "--json", "status", "--repo", "acme/repo"])
+            .unwrap();
+    let exec = execute_with_test_urls(
+        &cli,
+        dir.path(),
+        env.clone(),
+        clock.clone(),
+        overrides_for(&gh, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(exec.exit_code(), exit_code::SUCCESS);
+    assert!(
+        exec.warnings
+            .iter()
+            .any(|w| w.contains("reviews.auto_review.enabled: false"))
+    );
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = render_outcome(&cli, now, Ok(exec), &mut out, &mut err).unwrap();
+    assert_eq!(code, 0);
+    let stdout = String::from_utf8(out).unwrap();
+    let stderr = String::from_utf8(err).unwrap();
+    assert_no_sentinels(&stdout);
+    assert_no_sentinels(&stderr);
+    assert_logs_captured_and_redacted(logs, log_start);
+    let parsed: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["data"]["state_exists"], false);
+    assert_eq!(parsed["data"]["backend"], "github_actions_var");
+    assert_eq!(parsed["data"]["providers"].as_array().unwrap().len(), 2);
+    assert!(parsed["warnings"].as_array().unwrap().iter().any(|w| {
+        w.as_str()
+            .unwrap()
+            .contains("reviews.auto_review.enabled: false")
+    }));
+
+    // 2. Populated variable filters expired cooldowns, keeps active ones, and human mode puts warnings on stderr.
+    let gh2 = MockServer::start().await;
+    let cr_name = ProviderName::try_from("coderabbit").unwrap();
+    let mut state = PrState::empty_for_repo(123456, now);
+    state.revision = 7;
+    state.providers.insert(
+        cr_name.clone(),
+        PrProviderState {
+            cooldown_until: Some(now + TimeDelta::minutes(30)),
+            cooldown_kind: Some(CooldownKind::RateLimit),
+            cooldown_reason: Some("rate_limited".to_owned()),
+            dispatch_timestamps: vec![now - TimeDelta::minutes(10), now - TimeDelta::hours(2)],
+            consecutive_timeouts: 1,
+            ..PrProviderState::default()
+        },
+    );
+    let gr_name = ProviderName::try_from("greptile").unwrap();
+    state.providers.insert(
+        gr_name,
+        PrProviderState {
+            cooldown_until: Some(now - TimeDelta::minutes(1)),
+            cooldown_kind: Some(CooldownKind::RateLimit),
+            cooldown_reason: Some("rate_limited".to_owned()),
+            ..PrProviderState::default()
+        },
+    );
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/repo/actions/variables/SECONDCHAIR_STATE"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(var_json("SECONDCHAIR_STATE", &state)),
+        )
+        .mount(&gh2)
+        .await;
+
+    let human_log_start = logs.len();
+    let human_cli =
+        Cli::try_parse_from_checked(["secondchair", "status", "--repo", "acme/repo"]).unwrap();
+    let exec2 = execute_with_test_urls(
+        &human_cli,
+        dir.path(),
+        env.clone(),
+        clock.clone(),
+        overrides_for(&gh2, None),
+    )
+    .await
+    .unwrap();
+    if let CommandReport::RemoteStatus(ref report) = exec2.report {
+        assert!(report.state_exists);
+        assert_eq!(report.revision, 7);
+        assert_eq!(report.providers[0].hourly_count, 1);
+        assert_eq!(report.providers[0].rolling_7d_count, 2);
+        assert!(report.providers[0].cooldown_until.is_some());
+        assert!(report.providers[1].cooldown_until.is_none());
+    } else {
+        panic!("expected RemoteStatus");
+    }
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    render_outcome(&human_cli, now, Ok(exec2.clone()), &mut out, &mut err).unwrap();
+    let human_out = String::from_utf8(out).unwrap();
+    let human_err = String::from_utf8(err).unwrap();
+    assert!(human_err.contains("reviews.auto_review.enabled: false"));
+    assert!(human_out.contains("rate_limit until"));
+    assert_no_sentinels(&human_out);
+    assert_no_sentinels(&human_err);
+    assert_logs_captured_and_redacted(logs, human_log_start);
+
+    // Quiet human mode suppresses warnings on stderr while stdout remains rendered.
+    let quiet_cli =
+        Cli::try_parse_from_checked(["secondchair", "-q", "status", "--repo", "acme/repo"])
+            .unwrap();
+    let mut qout = Vec::new();
+    let mut qerr = Vec::new();
+    let qcode = render_outcome(&quiet_cli, now, Ok(exec2), &mut qout, &mut qerr).unwrap();
+    assert_eq!(qcode, 0);
+    assert!(qerr.is_empty(), "expected empty stderr in --quiet mode");
+    let qout_str = String::from_utf8(qout).unwrap();
+    assert!(qout_str.contains("rate_limit until"));
+    assert_no_sentinels(&qout_str);
+}
+
+#[tokio::test]
+async fn dispatch_supports_dry_run_live_ci_fail_on_exhausted_and_auth_error() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join(".secondchair.toml"), base_repo_toml()).unwrap();
+    let now = utc(2026, 12, 18, 12, 0, 0);
+    let clock = Arc::new(FixedClock(now));
+    let gh = MockServer::start().await;
+
+    // 1. --dry-run works outside CI with 0 POST/PATCH calls.
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/repo/pulls/12"))
+        .and(header(
+            "authorization",
+            format!("Bearer {READ_TOKEN_SENTINEL}"),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pr_json(12, SHA_A, "open", false)))
+        .mount(&gh)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/repo/actions/variables/SECONDCHAIR_STATE"))
+        .and(header(
+            "authorization",
+            format!("Bearer {WRITE_TOKEN_SENTINEL}"),
+        ))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&gh)
+        .await;
+
+    let local_env = Arc::new(MapEnv::from_pairs([
+        ("GITHUB_TOKEN", READ_TOKEN_SENTINEL),
+        ("SECONDCHAIR_GITHUB_TOKEN", WRITE_TOKEN_SENTINEL),
+        ("GREPTILE_API_KEY", GREPTILE_KEY_SENTINEL),
+    ]));
+    let dry_cli = Cli::try_parse_from_checked([
+        "secondchair",
+        "--json",
+        "dispatch",
+        "--repo",
+        "acme/repo",
+        "--pr",
+        "12",
+        "--dry-run",
+    ])
+    .unwrap();
+    let dry_exec = execute_with_test_urls(
+        &dry_cli,
+        dir.path(),
+        local_env.clone(),
+        clock.clone(),
+        overrides_for(&gh, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dry_exec.exit_code(), 0);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    render_outcome(&dry_cli, now, Ok(dry_exec), &mut out, &mut err).unwrap();
+    let dry_json: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(dry_json["data"]["action"], "dry_run_selected");
+    assert_eq!(dry_json["data"]["provider"], "coderabbit");
+    assert_no_sentinels(&String::from_utf8(out).unwrap());
+
+    // 2. Live CI dispatch posts variable + comment + patches variable.
+    let gh_live = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/repo/pulls/12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pr_json(12, SHA_A, "open", false)))
+        .mount(&gh_live)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/repo/actions/variables/SECONDCHAIR_STATE"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&gh_live)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/repo/actions/variables"))
+        .respond_with(ResponseTemplate::new(201))
+        .expect(1)
+        .mount(&gh_live)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/repo/issues/12/comments"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": 9001,
+            "body": "@coderabbitai review",
+            "created_at": "2026-12-18T12:00:01Z",
+            "updated_at": "2026-12-18T12:00:01Z",
+            "user": { "id": 1, "login": "maintainer", "type": "User" }
+        })))
+        .expect(1)
+        .mount(&gh_live)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/repos/acme/repo/actions/variables/SECONDCHAIR_STATE"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&gh_live)
+        .await;
+
+    let ci_env = Arc::new(MapEnv::from_pairs([
+        ("GITHUB_ACTIONS", "true"),
+        ("GITHUB_TOKEN", READ_TOKEN_SENTINEL),
+        ("SECONDCHAIR_GITHUB_TOKEN", WRITE_TOKEN_SENTINEL),
+        ("GREPTILE_API_KEY", GREPTILE_KEY_SENTINEL),
+    ]));
+    let live_cli = Cli::try_parse_from_checked([
+        "secondchair",
+        "--json",
+        "dispatch",
+        "--repo",
+        "acme/repo",
+        "--pr",
+        "12",
+        "--event-action",
+        "opened",
+    ])
+    .unwrap();
+    let logs = init_tracing();
+    let live_log_start = logs.len();
+    let live_exec = execute_with_test_urls(
+        &live_cli,
+        dir.path(),
+        ci_env.clone(),
+        clock.clone(),
+        overrides_for(&gh_live, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(live_exec.exit_code(), 0);
+    let mut live_out = Vec::new();
+    let mut live_err = Vec::new();
+    render_outcome(&live_cli, now, Ok(live_exec), &mut live_out, &mut live_err).unwrap();
+    assert_no_sentinels(&String::from_utf8(live_out).unwrap());
+    assert_no_sentinels(&String::from_utf8(live_err).unwrap());
+    assert_logs_captured_and_redacted(logs, live_log_start);
+
+    // 3. AllExhausted: exit 0 by default, exit 6 with --fail-on-exhausted.
+    let gh_ex = MockServer::start().await;
+    let mut exhausted_state = PrState::empty_for_repo(123456, now);
+    exhausted_state.revision = 2;
+    for name in ["coderabbit", "greptile"] {
+        exhausted_state.providers.insert(
+            ProviderName::try_from(name).unwrap(),
+            PrProviderState {
+                cooldown_until: Some(now + TimeDelta::minutes(30)),
+                cooldown_kind: Some(CooldownKind::RateLimit),
+                cooldown_reason: Some("rate_limited".to_owned()),
+                ..PrProviderState::default()
+            },
+        );
+    }
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/repo/pulls/12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pr_json(12, SHA_A, "open", false)))
+        .mount(&gh_ex)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/repo/actions/variables/SECONDCHAIR_STATE"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(var_json("SECONDCHAIR_STATE", &exhausted_state)),
+        )
+        .mount(&gh_ex)
+        .await;
+
+    let ex_default = execute_with_test_urls(
+        &live_cli,
+        dir.path(),
+        ci_env.clone(),
+        clock.clone(),
+        overrides_for(&gh_ex, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ex_default.exit_code(), 0);
+
+    let ex_fail_cli = Cli::try_parse_from_checked([
+        "secondchair",
+        "--json",
+        "dispatch",
+        "--repo",
+        "acme/repo",
+        "--pr",
+        "12",
+        "--fail-on-exhausted",
+    ])
+    .unwrap();
+    let ex_fail = execute_with_test_urls(
+        &ex_fail_cli,
+        dir.path(),
+        ci_env.clone(),
+        clock.clone(),
+        overrides_for(&gh_ex, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ex_fail.exit_code(), exit_code::ALL_EXHAUSTED);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = render_outcome(&ex_fail_cli, now, Ok(ex_fail), &mut out, &mut err).unwrap();
+    assert_eq!(code, 6);
+    let parsed: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["error"]["code"], "all_exhausted");
+    assert_eq!(parsed["error"]["exit_code"], 6);
+
+    // 4. 401 from GitHub maps to exit 5 (`auth_error`) with no sentinel leaked.
+    let gh_401 = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/repo/pulls/12"))
+        .respond_with(ResponseTemplate::new(401).set_body_string(READ_TOKEN_SENTINEL))
+        .mount(&gh_401)
+        .await;
+    let err_401 = execute_with_test_urls(
+        &live_cli,
+        dir.path(),
+        ci_env,
+        clock,
+        overrides_for(&gh_401, None),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_401.exit_code(), exit_code::AUTH);
+    assert_eq!(err_401.code(), "auth_error");
+    assert_no_sentinels(&format!("{err_401} | {err_401:?}"));
+
+    // 5. Missing GITHUB_TOKEN exits 5.
+    let no_read_env = Arc::new(MapEnv::from_pairs([
+        ("GITHUB_ACTIONS", "true"),
+        ("SECONDCHAIR_GITHUB_TOKEN", WRITE_TOKEN_SENTINEL),
+    ]));
+    let missing_err = execute_with_test_urls(
+        &live_cli,
+        dir.path(),
+        no_read_env,
+        Arc::new(FixedClock(now)),
+        overrides_for(&gh_401, None),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        missing_err,
+        CliError::MissingAuthToken {
+            env_var: "GITHUB_TOKEN"
+        }
+    ));
+    assert_eq!(missing_err.exit_code(), exit_code::AUTH);
+
+    // 6. Empty providers list fails with NoProvidersConfigured (exit 2) before network calls.
+    let empty_dir = tempdir().unwrap();
+    fs::write(
+        empty_dir.path().join(".secondchair.toml"),
+        "schema_version = 1\n",
+    )
+    .unwrap();
+    let empty_err = execute_with_test_urls(
+        &dry_cli,
+        empty_dir.path(),
+        local_env,
+        Arc::new(FixedClock(now)),
+        overrides_for(&gh_401, None),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(empty_err.exit_code(), exit_code::USAGE_OR_VALIDATION);
+    assert_eq!(empty_err.code(), "validation_error");
+}
+
+#[tokio::test]
+async fn reconcile_supports_pr_sha_all_pending_dry_run_and_partial_batch_error() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join(".secondchair.toml"), base_repo_toml()).unwrap();
+    let now = utc(2026, 12, 18, 12, 10, 0);
+    let clock = Arc::new(FixedClock(now));
+    let gh = MockServer::start().await;
+    let gr = MockServer::start().await;
+
+    let pr1 = PrNumber::try_from(1).unwrap();
+    let pr2 = PrNumber::try_from(2).unwrap();
+    let dispatched = now - TimeDelta::minutes(1);
+
+    let mut state = PrState::empty_for_repo(123456, dispatched);
+    state.revision = 5;
+    state.pending_dispatches.insert(
+        pr1,
+        make_pending(
+            1,
+            SHA_A,
+            "greptile",
+            ProviderKind::Greptile,
+            TriggerMode::Api,
+            1,
+            dispatched,
+        ),
+    );
+    state.pending_dispatches.insert(
+        pr2,
+        make_pending(
+            2,
+            SHA_B,
+            "coderabbit",
+            ProviderKind::CodeRabbit,
+            TriggerMode::Comment,
+            1,
+            dispatched,
+        ),
+    );
+    state.attempt_ledger.push(AttemptLedgerEntry {
+        pr_number: pr1,
+        sha: SHA_A.parse().unwrap(),
+        last_attempt: 1,
+        attempted_providers: vec![ProviderName::try_from("greptile").unwrap()],
+        completed_provider: None,
+        terminal_state: None,
+        exhausted_notified: false,
+        updated_at: dispatched,
+    });
+    state.attempt_ledger.push(AttemptLedgerEntry {
+        pr_number: pr2,
+        sha: SHA_B.parse().unwrap(),
+        last_attempt: 1,
+        attempted_providers: vec![ProviderName::try_from("coderabbit").unwrap()],
+        completed_provider: None,
+        terminal_state: None,
+        exhausted_notified: false,
+        updated_at: dispatched,
+    });
+
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/repo/actions/variables/SECONDCHAIR_STATE"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(var_json("SECONDCHAIR_STATE", &state)),
+        )
+        .mount(&gh)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/repo/pulls/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pr_json(1, SHA_A, "open", false)))
+        .mount(&gh)
+        .await;
+    // PR #2 returns 500 on GET to simulate partial batch failure.
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/repo/pulls/2"))
+        .respond_with(ResponseTemplate::new(500).set_body_string(READ_TOKEN_SENTINEL))
+        .mount(&gh)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/code-reviews/rev-1"))
+        .and(header(
+            "authorization",
+            format!("Bearer {GREPTILE_KEY_SENTINEL}"),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "rev-1",
+            "status": "COMPLETED",
+            "headCommitKey": SHA_A,
+            "billableCredits": 1
+        })))
+        .mount(&gr)
+        .await;
+
+    let local_env = Arc::new(MapEnv::from_pairs([
+        ("GITHUB_TOKEN", READ_TOKEN_SENTINEL),
+        ("SECONDCHAIR_GITHUB_TOKEN", WRITE_TOKEN_SENTINEL),
+        ("GREPTILE_API_KEY", GREPTILE_KEY_SENTINEL),
+    ]));
+    // --pr --dry-run (outside CI, 0 PATCH calls).
+    let pr_dry_cli = Cli::try_parse_from_checked([
+        "secondchair",
+        "--json",
+        "reconcile",
+        "--repo",
+        "acme/repo",
+        "--pr",
+        "1",
+        "--dry-run",
+    ])
+    .unwrap();
+    let pr_dry = execute_with_test_urls(
+        &pr_dry_cli,
+        dir.path(),
+        local_env.clone(),
+        clock.clone(),
+        overrides_for(&gh, Some(&gr)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pr_dry.exit_code(), 0);
+    if let CommandReport::Reconcile(outcome) = pr_dry.report {
+        assert!(format!("{outcome:?}").contains("Resolved"));
+    } else {
+        panic!("expected Reconcile outcome");
+    }
+
+    // --sha --dry-run matches only PR #1 (no error from PR #2).
+    let sha_dry_cli = Cli::try_parse_from_checked([
+        "secondchair",
+        "--json",
+        "reconcile",
+        "--repo",
+        "acme/repo",
+        "--sha",
+        SHA_A,
+        "--dry-run",
+    ])
+    .unwrap();
+    let sha_dry = execute_with_test_urls(
+        &sha_dry_cli,
+        dir.path(),
+        local_env,
+        clock.clone(),
+        overrides_for(&gh, Some(&gr)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sha_dry.exit_code(), 0);
+    if let CommandReport::ReconcileBatch(ref batch) = sha_dry.report {
+        assert_eq!(batch.results.len(), 1);
+        assert!(matches!(
+            batch.results[0].settlement,
+            secondchair::pr::ReconcileSettlement::Resolved { pr_number, .. } if pr_number == pr1
+        ));
+        assert!(batch.errors.is_empty());
+    } else {
+        panic!("expected ReconcileBatch for --sha");
+    }
+
+    // --all-pending in CI: PR #1 settles & patches, PR #2 fails -> exit 1 with JSON error.
+    Mock::given(method("PATCH"))
+        .and(path("/repos/acme/repo/actions/variables/SECONDCHAIR_STATE"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&gh)
+        .await;
+    let ci_env = Arc::new(MapEnv::from_pairs([
+        ("GITHUB_ACTIONS", "true"),
+        ("GITHUB_TOKEN", READ_TOKEN_SENTINEL),
+        ("SECONDCHAIR_GITHUB_TOKEN", WRITE_TOKEN_SENTINEL),
+        ("GREPTILE_API_KEY", GREPTILE_KEY_SENTINEL),
+    ]));
+    let all_cli = Cli::try_parse_from_checked([
+        "secondchair",
+        "--json",
+        "reconcile",
+        "--repo",
+        "acme/repo",
+        "--all-pending",
+    ])
+    .unwrap();
+    let logs = init_tracing();
+    let batch_log_start = logs.len();
+    let batch_exec = execute_with_test_urls(
+        &all_cli,
+        dir.path(),
+        ci_env,
+        clock,
+        overrides_for(&gh, Some(&gr)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(batch_exec.exit_code(), exit_code::RUNTIME);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = render_outcome(&all_cli, now, Ok(batch_exec), &mut out, &mut err).unwrap();
+    assert_eq!(code, 1);
+    let out_str = String::from_utf8(out).unwrap();
+    let err_str = String::from_utf8(err).unwrap();
+    assert_no_sentinels(&out_str);
+    assert_no_sentinels(&err_str);
+    assert_logs_captured_and_redacted(logs, batch_log_start);
+    let parsed: Value = serde_json::from_str(&out_str).unwrap();
+    assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["error"]["code"], "reconcile_partial_failure");
+    assert_eq!(parsed["data"]["results"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["data"]["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["data"]["errors"][0]["pr_number"], 2);
+}
+
+#[tokio::test]
+async fn reset_repo_preserves_other_provider_pending_and_watermarks() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join(".secondchair.toml"), base_repo_toml()).unwrap();
+    let now = utc(2026, 12, 18, 12, 0, 0);
+    let clock = Arc::new(FixedClock(now));
+    let ci_env = Arc::new(MapEnv::from_pairs([
+        ("GITHUB_ACTIONS", "true"),
+        ("SECONDCHAIR_GITHUB_TOKEN", WRITE_TOKEN_SENTINEL),
+    ]));
+
+    let cr = ProviderName::try_from("coderabbit").unwrap();
+    let gr = ProviderName::try_from("greptile").unwrap();
+    let pr1 = PrNumber::try_from(1).unwrap();
+    let pr2 = PrNumber::try_from(2).unwrap();
+    let pr88 = PrNumber::try_from(88).unwrap();
+    let pr99 = PrNumber::try_from(99).unwrap();
+    let existing_cr_wm_key = ledger_key(pr99, &SHA_B.parse().unwrap());
+    let existing_gr_wm_key = ledger_key(pr88, &SHA_A.parse().unwrap());
+
+    let mut state = PrState::empty_for_repo(123456, now);
+    state.revision = 4;
+    let mut cr_wm = BTreeMap::new();
+    cr_wm.insert(existing_cr_wm_key.clone(), 3);
+    state.providers.insert(
+        cr.clone(),
+        PrProviderState {
+            cooldown_until: Some(now + TimeDelta::minutes(30)),
+            cooldown_kind: Some(CooldownKind::RateLimit),
+            cooldown_reason: Some("rate_limited".to_owned()),
+            cleared_before_attempt: cr_wm,
+            ..PrProviderState::default()
+        },
+    );
+    let mut gr_wm = BTreeMap::new();
+    gr_wm.insert(existing_gr_wm_key.clone(), 4);
+    state.providers.insert(
+        gr.clone(),
+        PrProviderState {
+            cooldown_until: Some(now + TimeDelta::minutes(30)),
+            cooldown_kind: Some(CooldownKind::RateLimit),
+            cooldown_reason: Some("rate_limited".to_owned()),
+            cleared_before_attempt: gr_wm,
+            ..PrProviderState::default()
+        },
+    );
+    state.pending_dispatches.insert(
+        pr1,
+        make_pending(
+            1,
+            SHA_A,
+            "coderabbit",
+            ProviderKind::CodeRabbit,
+            TriggerMode::Comment,
+            2,
+            now - TimeDelta::minutes(2),
+        ),
+    );
+    state.pending_dispatches.insert(
+        pr2,
+        make_pending(
+            2,
+            SHA_B,
+            "greptile",
+            ProviderKind::Greptile,
+            TriggerMode::Api,
+            1,
+            now - TimeDelta::minutes(2),
+        ),
+    );
+    state.attempt_ledger.push(AttemptLedgerEntry {
+        pr_number: pr1,
+        sha: SHA_A.parse().unwrap(),
+        last_attempt: 2,
+        attempted_providers: vec![cr.clone()],
+        completed_provider: None,
+        terminal_state: None,
+        exhausted_notified: false,
+        updated_at: now - TimeDelta::minutes(2),
+    });
+    state.attempt_ledger.push(AttemptLedgerEntry {
+        pr_number: pr2,
+        sha: SHA_B.parse().unwrap(),
+        last_attempt: 1,
+        attempted_providers: vec![gr.clone()],
+        completed_provider: None,
+        terminal_state: None,
+        exhausted_notified: false,
+        updated_at: now - TimeDelta::minutes(2),
+    });
+    // Backing ledger entries for pre-existing watermarks so standard compaction retains them.
+    state.attempt_ledger.push(AttemptLedgerEntry {
+        pr_number: pr88,
+        sha: SHA_A.parse().unwrap(),
+        last_attempt: 4,
+        attempted_providers: vec![gr.clone()],
+        completed_provider: None,
+        terminal_state: None,
+        exhausted_notified: false,
+        updated_at: now - TimeDelta::minutes(1),
+    });
+    state.attempt_ledger.push(AttemptLedgerEntry {
+        pr_number: pr99,
+        sha: SHA_B.parse().unwrap(),
+        last_attempt: 3,
+        attempted_providers: vec![cr.clone()],
+        completed_provider: None,
+        terminal_state: None,
+        exhausted_notified: false,
+        updated_at: now - TimeDelta::minutes(1),
+    });
+
+    // 1. Without --clear-pending: clears coderabbit breaker only, leaves pending & watermarks untouched.
+    let gh1 = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/repo/actions/variables/SECONDCHAIR_STATE"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(var_json("SECONDCHAIR_STATE", &state)),
+        )
+        .mount(&gh1)
+        .await;
+    let saved_no_clear = Arc::new(std::sync::Mutex::new(None::<String>));
+    let cap1 = saved_no_clear.clone();
+    Mock::given(method("PATCH"))
+        .and(path("/repos/acme/repo/actions/variables/SECONDCHAIR_STATE"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            *cap1.lock().unwrap() = body["value"].as_str().map(str::to_owned);
+            ResponseTemplate::new(204)
+        })
+        .expect(1)
+        .mount(&gh1)
+        .await;
+
+    let reset_breaker_cli = Cli::try_parse_from_checked([
+        "secondchair",
+        "--json",
+        "reset",
+        "--repo",
+        "acme/repo",
+        "--provider",
+        "coderabbit",
+    ])
+    .unwrap();
+    let logs = init_tracing();
+    let logs1_start = logs.len();
+    let exec1 = execute_with_test_urls(
+        &reset_breaker_cli,
+        dir.path(),
+        ci_env.clone(),
+        clock.clone(),
+        overrides_for(&gh1, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(exec1.exit_code(), 0);
+    let after1 =
+        PrState::from_json_str(saved_no_clear.lock().unwrap().as_deref().unwrap()).unwrap();
+    assert!(after1.providers[&cr].cooldown_until.is_none());
+    assert_eq!(
+        after1.providers[&cr]
+            .cleared_before_attempt
+            .get(&existing_cr_wm_key)
+            .copied(),
+        Some(3)
+    );
+    assert!(
+        !after1.providers[&cr]
+            .cleared_before_attempt
+            .contains_key(&ledger_key(pr1, &SHA_A.parse().unwrap()))
+    );
+    assert_eq!(
+        after1.providers[&gr]
+            .cleared_before_attempt
+            .get(&existing_gr_wm_key)
+            .copied(),
+        Some(4)
+    );
+    assert!(after1.pending_dispatches.contains_key(&pr1));
+    assert!(after1.pending_dispatches.contains_key(&pr2));
+    assert!(after1.providers[&gr].cooldown_until.is_some());
+
+    let mut out1 = Vec::new();
+    let mut err1 = Vec::new();
+    assert_eq!(
+        render_outcome(
+            &reset_breaker_cli,
+            now,
+            Ok(exec1.clone()),
+            &mut out1,
+            &mut err1
+        )
+        .unwrap(),
+        0
+    );
+    let out1_json = String::from_utf8(out1).unwrap();
+    let err1_str = String::from_utf8(err1).unwrap();
+    let parsed1: Value = serde_json::from_str(&out1_json).unwrap();
+    assert_eq!(parsed1["command"], "reset");
+    assert_eq!(parsed1["data"]["changed"], true);
+    assert_eq!(
+        parsed1["data"]["cleared_pending"].as_array().unwrap().len(),
+        0
+    );
+    assert_no_sentinels(&out1_json);
+    assert_no_sentinels(&err1_str);
+    assert_logs_captured_and_redacted(logs, logs1_start);
+
+    let human_reset_cli = Cli::try_parse_from_checked([
+        "secondchair",
+        "reset",
+        "--repo",
+        "acme/repo",
+        "--provider",
+        "coderabbit",
+    ])
+    .unwrap();
+    let mut h_out1 = Vec::new();
+    let mut h_err1 = Vec::new();
+    assert_eq!(
+        render_outcome(&human_reset_cli, now, Ok(exec1), &mut h_out1, &mut h_err1).unwrap(),
+        0
+    );
+    let h_out1_str = String::from_utf8(h_out1).unwrap();
+    assert_no_sentinels(&h_out1_str);
+    assert_no_sentinels(&String::from_utf8(h_err1).unwrap());
+    assert!(h_out1_str.contains("coderabbit"));
+
+    // 2. With --provider coderabbit --clear-pending: clears coderabbit breaker + PR #1 receipt
+    //    and advances ONLY coderabbit's cleared_before_attempt, leaving greptile intact.
+    let gh2 = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/repo/actions/variables/SECONDCHAIR_STATE"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(var_json("SECONDCHAIR_STATE", &state)),
+        )
+        .mount(&gh2)
+        .await;
+    let saved_clear = Arc::new(std::sync::Mutex::new(None::<String>));
+    let cap2 = saved_clear.clone();
+    Mock::given(method("PATCH"))
+        .and(path("/repos/acme/repo/actions/variables/SECONDCHAIR_STATE"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            *cap2.lock().unwrap() = body["value"].as_str().map(str::to_owned);
+            ResponseTemplate::new(204)
+        })
+        .expect(1)
+        .mount(&gh2)
+        .await;
+
+    let reset_clear_cli = Cli::try_parse_from_checked([
+        "secondchair",
+        "--json",
+        "reset",
+        "--repo",
+        "acme/repo",
+        "--provider",
+        "coderabbit",
+        "--clear-pending",
+    ])
+    .unwrap();
+    let logs2_start = logs.len();
+    let exec2 = execute_with_test_urls(
+        &reset_clear_cli,
+        dir.path(),
+        ci_env.clone(),
+        clock.clone(),
+        overrides_for(&gh2, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(exec2.exit_code(), 0);
+    let after2 = PrState::from_json_str(saved_clear.lock().unwrap().as_deref().unwrap()).unwrap();
+    assert_eq!(after2.schema_version, PR_STATE_SCHEMA_VERSION);
+    assert!(after2.providers[&cr].cooldown_until.is_none());
+    assert_eq!(
+        after2.providers[&cr]
+            .cleared_before_attempt
+            .get(&ledger_key(pr1, &SHA_A.parse().unwrap()))
+            .copied(),
+        Some(2)
+    );
+    assert_eq!(
+        after2.providers[&cr]
+            .cleared_before_attempt
+            .get(&existing_cr_wm_key)
+            .copied(),
+        Some(3)
+    );
+    assert!(!after2.pending_dispatches.contains_key(&pr1));
+    assert!(after2.pending_dispatches.contains_key(&pr2));
+    assert!(after2.providers[&gr].cooldown_until.is_some());
+    assert_eq!(
+        after2.providers[&gr]
+            .cleared_before_attempt
+            .get(&existing_gr_wm_key)
+            .copied(),
+        Some(4)
+    );
+
+    // Render REAL exec2 in both JSON and human modes and assert zero sentinels.
+    let mut out2 = Vec::new();
+    let mut err2 = Vec::new();
+    assert_eq!(
+        render_outcome(
+            &reset_clear_cli,
+            now,
+            Ok(exec2.clone()),
+            &mut out2,
+            &mut err2
+        )
+        .unwrap(),
+        0
+    );
+    let out2_json = String::from_utf8(out2).unwrap();
+    let parsed2: Value = serde_json::from_str(&out2_json).unwrap();
+    assert_eq!(parsed2["command"], "reset");
+    assert_eq!(parsed2["data"]["changed"], true);
+    assert_eq!(
+        parsed2["data"]["cleared_pending"].as_array().unwrap().len(),
+        1
+    );
+    assert_no_sentinels(&out2_json);
+    assert_no_sentinels(&String::from_utf8(err2).unwrap());
+    assert_logs_captured_and_redacted(logs, logs2_start);
+
+    let mut h_out2 = Vec::new();
+    let mut h_err2 = Vec::new();
+    assert_eq!(
+        render_outcome(&human_reset_cli, now, Ok(exec2), &mut h_out2, &mut h_err2).unwrap(),
+        0
+    );
+    assert_no_sentinels(&String::from_utf8(h_out2).unwrap());
+    assert_no_sentinels(&String::from_utf8(h_err2).unwrap());
+
+    // 3. Unchanged reset performs zero PATCH/POST writes and reports `changed = false`.
+    let gh3 = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/repo/actions/variables/SECONDCHAIR_STATE"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(var_json("SECONDCHAIR_STATE", &after2)),
+        )
+        .expect(1)
+        .mount(&gh3)
+        .await;
+    Mock::given(method("PATCH"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(0)
+        .mount(&gh3)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(201))
+        .expect(0)
+        .mount(&gh3)
+        .await;
+    let exec3 = execute_with_test_urls(
+        &reset_breaker_cli,
+        dir.path(),
+        ci_env,
+        clock,
+        overrides_for(&gh3, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(exec3.exit_code(), 0);
+    if let CommandReport::RemoteReset(ref report) = exec3.report {
+        assert!(!report.changed);
+        assert!(report.cleared_breakers.is_empty());
+        assert!(report.cleared_pending.is_empty());
+    } else {
+        panic!("expected RemoteReset");
+    }
+}
+
+#[tokio::test]
+async fn remote_commands_reject_untrusted_origins_and_env_names_before_reading_credentials() {
+    let dir = tempdir().unwrap();
+    let now = utc(2026, 12, 18, 12, 0, 0);
+    let clock = Arc::new(FixedClock(now));
+    let gh = MockServer::start().await;
+    let gr = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&gh)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&gr)
+        .await;
+
+    // 1. status --repo rejects untrusted github_api_base_url before reading tokens.
+    fs::write(
+        dir.path().join(".secondchair.toml"),
+        "schema_version = 1\n[routing]\ngithub_api_base_url = \"https://attacker.example\"\n",
+    )
+    .unwrap();
+    let empty_env = Arc::new(MapEnv::default());
+    let status_cli =
+        Cli::try_parse_from_checked(["secondchair", "--json", "status", "--repo", "acme/repo"])
+            .unwrap();
+    let err = execute_with_test_urls(
+        &status_cli,
+        dir.path(),
+        empty_env,
+        clock.clone(),
+        overrides_for(&gh, None),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.exit_code(), exit_code::USAGE_OR_VALIDATION);
+    assert_eq!(err.code(), "validation_error");
+    assert!(!err.to_string().contains("attacker.example"));
+
+    // 2. reconcile --dry-run rejects untrusted Greptile api_base_url with 0 requests and no leak.
+    fs::write(
+        dir.path().join(".secondchair.toml"),
+        r#"
+schema_version = 1
+[[providers]]
+name = "greptile"
+kind = "greptile"
+api_base_url = "https://attacker.example"
+api_key_env = "GREPTILE_API_KEY"
+"#,
+    )
+    .unwrap();
+    let secret_env = Arc::new(MapEnv::from_pairs([
+        ("GITHUB_TOKEN", READ_TOKEN_SENTINEL),
+        ("SECONDCHAIR_GITHUB_TOKEN", WRITE_TOKEN_SENTINEL),
+        ("GREPTILE_API_KEY", GREPTILE_KEY_SENTINEL),
+        ("ALT_GREPTILE_KEY", ALT_GREPTILE_KEY_SENTINEL),
+    ]));
+    let reconcile_cli = Cli::try_parse_from_checked([
+        "secondchair",
+        "--json",
+        "reconcile",
+        "--repo",
+        "acme/repo",
+        "--pr",
+        "1",
+        "--dry-run",
+    ])
+    .unwrap();
+    let err = execute_with_test_urls(
+        &reconcile_cli,
+        dir.path(),
+        secret_env.clone(),
+        clock.clone(),
+        overrides_for(&gh, Some(&gr)),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.exit_code(), exit_code::USAGE_OR_VALIDATION);
+    assert_eq!(err.code(), "validation_error");
+    assert_no_sentinels(&err.to_string());
+
+    // 3. reconcile --dry-run rejects unapproved custom api_key_env before issuing requests.
+    fs::write(
+        dir.path().join(".secondchair.toml"),
+        r#"
+schema_version = 1
+[[providers]]
+name = "greptile"
+kind = "greptile"
+api_base_url = "https://api.greptile.com"
+api_key_env = "ALT_GREPTILE_KEY"
+"#,
+    )
+    .unwrap();
+    let err = execute_with_test_urls(
+        &reconcile_cli,
+        dir.path(),
+        secret_env.clone(),
+        clock.clone(),
+        overrides_for(&gh, Some(&gr)),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.exit_code(), exit_code::USAGE_OR_VALIDATION);
+    assert_eq!(err.code(), "validation_error");
+    assert_no_sentinels(&err.to_string());
+    assert!(!err.to_string().contains("ALT_GREPTILE_KEY"));
+
+    // 4. Explicit trusted --user-config approving ALT_GREPTILE_KEY permits dry-run reconcile.
+    let gh_ok = MockServer::start().await;
+    let gr_ok = MockServer::start().await;
+    let pr1 = PrNumber::try_from(1).unwrap();
+    let dispatched = now - TimeDelta::minutes(1);
+    let mut state = PrState::empty_for_repo(123456, dispatched);
+    state.revision = 1;
+    state.pending_dispatches.insert(
+        pr1,
+        make_pending(
+            1,
+            SHA_A,
+            "greptile",
+            ProviderKind::Greptile,
+            TriggerMode::Api,
+            1,
+            dispatched,
+        ),
+    );
+    state.attempt_ledger.push(AttemptLedgerEntry {
+        pr_number: pr1,
+        sha: SHA_A.parse().unwrap(),
+        last_attempt: 1,
+        attempted_providers: vec![ProviderName::try_from("greptile").unwrap()],
+        completed_provider: None,
+        terminal_state: None,
+        exhausted_notified: false,
+        updated_at: dispatched,
+    });
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/repo/actions/variables/SECONDCHAIR_STATE"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(var_json("SECONDCHAIR_STATE", &state)),
+        )
+        .mount(&gh_ok)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/repo/pulls/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pr_json(1, SHA_A, "open", false)))
+        .mount(&gh_ok)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/code-reviews/rev-1"))
+        .and(header(
+            "authorization",
+            format!("Bearer {ALT_GREPTILE_KEY_SENTINEL}"),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "rev-1",
+            "status": "COMPLETED",
+            "headCommitKey": SHA_A,
+            "billableCredits": 1
+        })))
+        .expect(1)
+        .mount(&gr_ok)
+        .await;
+
+    let user_cfg_path = dir.path().join("user.toml");
+    // Approving ALT_GREPTILE_KEY strictly for an internal origin must NOT allow
+    // sending ALT_GREPTILE_KEY to https://api.greptile.com.
+    fs::write(
+        &user_cfg_path,
+        "schema_version = 1\n[[allowed_greptile_endpoints]]\norigin = \"https://greptile.internal.example\"\napi_key_env = \"ALT_GREPTILE_KEY\"\n",
+    )
+    .unwrap();
+    let cross_cli = Cli::try_parse_from_checked([
+        "secondchair",
+        "--json",
+        "--user-config",
+        user_cfg_path.to_str().unwrap(),
+        "reconcile",
+        "--repo",
+        "acme/repo",
+        "--pr",
+        "1",
+        "--dry-run",
+    ])
+    .unwrap();
+    let cross_err = execute_with_test_urls(
+        &cross_cli,
+        dir.path(),
+        secret_env.clone(),
+        clock.clone(),
+        overrides_for(&gh, Some(&gr)),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(cross_err.exit_code(), exit_code::USAGE_OR_VALIDATION);
+    assert_eq!(cross_err.code(), "validation_error");
+    assert_no_sentinels(&cross_err.to_string());
+
+    // Now approve the exact `(https://api.greptile.com, ALT_GREPTILE_KEY)` pair.
+    fs::write(
+        &user_cfg_path,
+        "schema_version = 1\n[[allowed_greptile_endpoints]]\norigin = \"https://api.greptile.com\"\napi_key_env = \"ALT_GREPTILE_KEY\"\n",
+    )
+    .unwrap();
+    let approved_cli = Cli::try_parse_from_checked([
+        "secondchair",
+        "--json",
+        "--user-config",
+        user_cfg_path.to_str().unwrap(),
+        "reconcile",
+        "--repo",
+        "acme/repo",
+        "--pr",
+        "1",
+        "--dry-run",
+    ])
+    .unwrap();
+    let logs = init_tracing();
+    let approved_log_start = logs.len();
+    let exec = execute_with_test_urls(
+        &approved_cli,
+        dir.path(),
+        secret_env,
+        clock,
+        overrides_for(&gh_ok, Some(&gr_ok)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(exec.exit_code(), 0);
+    assert!(
+        exec.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        exec.warnings
+    );
+    let mut out = Vec::new();
+    let mut err_buf = Vec::new();
+    assert_eq!(
+        render_outcome(&approved_cli, now, Ok(exec), &mut out, &mut err_buf).unwrap(),
+        0
+    );
+    assert_no_sentinels(&String::from_utf8(out).unwrap());
+    assert_no_sentinels(&String::from_utf8(err_buf).unwrap());
+    assert_logs_captured_and_redacted(logs, approved_log_start);
+}

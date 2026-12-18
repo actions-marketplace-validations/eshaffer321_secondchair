@@ -168,8 +168,9 @@ fn help_version_and_usage_errors_emit_expected_codes_and_json() {
     assert!(help_text.contains("run"));
     assert!(help_text.contains("status"));
     assert!(help_text.contains("reset"));
-    assert!(!help_text.contains("dispatch"));
-    assert!(!help_text.contains("reconcile"));
+    assert!(help_text.contains("dispatch"));
+    assert!(help_text.contains("reconcile"));
+    assert!(help_text.contains("init"));
 
     let version = bin().arg("--version").output().unwrap();
     assert_eq!(exit_status_code(&version), 0);
@@ -183,9 +184,9 @@ fn help_version_and_usage_errors_emit_expected_codes_and_json() {
     for (args, expected_cmd) in [
         (vec!["--json", "--unknown"], "secondchair"),
         (vec!["--json", "run", "--bogus"], "run"),
-        (vec!["status", "--repo", "acme/repo", "--json"], "status"),
         (vec!["dispatch", "--json"], "dispatch"),
         (vec!["reconcile", "--json"], "reconcile"),
+        (vec!["init", "--bogus", "--json"], "init"),
         (vec!["sync", "--json"], "secondchair"),
         (vec!["reset", "--bucket", "none", "--json"], "reset"),
         (vec!["--json", "-v", "status", "-q"], "status"),
@@ -203,6 +204,18 @@ fn help_version_and_usage_errors_emit_expected_codes_and_json() {
         assert_eq!(env["error"]["code"], "usage_error");
         assert_eq!(env["error"]["exit_code"], 2);
     }
+
+    // `status --repo` is now accepted by clap and fails cleanly with exit 5 when unauthenticated.
+    let unauth_status = bin()
+        .args(["status", "--repo", "acme/repo", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&unauth_status), i32::from(exit_code::AUTH));
+    let env = parse_envelope(&unauth_status);
+    assert_eq!(env["command"], "status");
+    assert_eq!(env["ok"], false);
+    assert_eq!(env["error"]["code"], "auth_error");
+    assert_eq!(env["error"]["exit_code"], 5);
 }
 
 #[test]
@@ -1540,19 +1553,30 @@ fn exclusive_ci_writer_guard_blocks_local_remote_writes_and_allows_dry_run_or_ci
             assert!(msg.contains(expected_mode), "msg={msg}");
         }
 
-        // Inside CI (`GITHUB_ACTIONS=true`) -> guard passes (reaches 1B.5 stub exit 1).
+        // Inside CI (`GITHUB_ACTIONS=true`) -> guard passes (reaches config or auth check).
+        let ci_dir = tempdir().unwrap();
         let ci_out = bin()
+            .current_dir(ci_dir.path())
             .env("GITHUB_ACTIONS", "true")
             .args(args)
             .output()
             .unwrap();
-        assert_eq!(
-            exit_status_code(&ci_out),
-            i32::from(exit_code::RUNTIME),
-            "expected guard bypass in CI for {args:?}"
-        );
         let env = parse_envelope(&ci_out);
-        assert_eq!(env["error"]["code"], "not_implemented");
+        if expected_cmd == "reset" {
+            assert_eq!(
+                exit_status_code(&ci_out),
+                i32::from(exit_code::AUTH),
+                "expected auth failure in CI without token for {args:?}"
+            );
+            assert_eq!(env["error"]["code"], "auth_error");
+        } else {
+            assert_eq!(
+                exit_status_code(&ci_out),
+                i32::from(exit_code::USAGE_OR_VALIDATION),
+                "expected config_error in CI without .secondchair.toml for {args:?}"
+            );
+            assert_eq!(env["error"]["code"], "config_error");
+        }
 
         // Inside CI with `--state-backend file` -> rejected (exit 2).
         let bad_backend = bin()
@@ -1569,7 +1593,13 @@ fn exclusive_ci_writer_guard_blocks_local_remote_writes_and_allows_dry_run_or_ci
         );
     }
 
-    // `--dry-run` on `dispatch` and `reconcile` bypasses the guard outside CI.
+    // `--dry-run` on `dispatch` and `reconcile` bypasses the guard outside CI (fails on missing token once config exists).
+    let repo_dir = tempdir().unwrap();
+    fs::write(
+        repo_dir.path().join(".secondchair.toml"),
+        "schema_version = 1\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit\"\n",
+    )
+    .unwrap();
     for args in [
         &[
             "--json",
@@ -1591,18 +1621,37 @@ fn exclusive_ci_writer_guard_blocks_local_remote_writes_and_allows_dry_run_or_ci
         ][..],
     ] {
         let out = bin()
+            .current_dir(repo_dir.path())
             .env_remove("GITHUB_ACTIONS")
             .args(args)
             .output()
             .unwrap();
         assert_eq!(
             exit_status_code(&out),
-            i32::from(exit_code::RUNTIME),
-            "expected --dry-run guard bypass for {args:?}"
+            i32::from(exit_code::AUTH),
+            "expected --dry-run guard bypass reaching auth check for {args:?}"
         );
         let env = parse_envelope(&out);
-        assert_eq!(env["error"]["code"], "not_implemented");
+        assert_eq!(env["error"]["code"], "auth_error");
     }
+
+    // `status --repo` rejects `--state-backend file` (exit 2).
+    let bad_status_backend = bin()
+        .args([
+            "--json",
+            "--state-backend",
+            "file",
+            "status",
+            "--repo",
+            "acme/repo",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&bad_status_backend), 2);
+    assert_eq!(
+        parse_envelope(&bad_status_backend)["error"]["code"],
+        "validation_error"
+    );
 
     // Mixing local `--bucket` with remote `--repo` fails usage validation (exit 2).
     let conflict = bin()
@@ -1892,4 +1941,201 @@ fn sigint_exits_130_and_kills_grandchild_and_sigterm_while_locked_does_not_hang_
     assert_eq!(env["ok"], false);
     assert_eq!(env["error"]["code"], "interrupted");
     assert_eq!(env["error"]["exit_code"], 143);
+}
+
+#[test]
+fn init_binary_writes_valid_config_workflow_warnings_and_refuses_overwrite_or_symlinks() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join(".coderabbit.yaml"),
+        "reviews:\n  auto_review:\n    enabled: true\n",
+    )
+    .unwrap();
+    fs::create_dir(dir.path().join(".greptile")).unwrap();
+    fs::write(
+        dir.path().join(".greptile/config.json"),
+        r#"{"autoReview": ["open"]}"#,
+    )
+    .unwrap();
+
+    // First init succeeds with detect warnings and pin reminder.
+    let out = bin()
+        .current_dir(dir.path())
+        .args(["--json", "init"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&out), 0);
+    let env = parse_envelope(&out);
+    assert_eq!(env["command"], "init");
+    assert_eq!(env["ok"], true);
+    let warnings = env["warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|w| {
+        w.as_str()
+            .unwrap()
+            .contains("reviews.auto_review.enabled: false")
+    }));
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("\"autoReview\": []"))
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("actions/checkout@v6"))
+    );
+
+    let cfg_text = fs::read_to_string(dir.path().join(".secondchair.toml")).unwrap();
+    assert!(secondchair::config::RepoConfig::from_toml_str(&cfg_text).is_ok());
+    let wf_text = fs::read_to_string(dir.path().join(".github/workflows/secondchair.yml")).unwrap();
+    assert!(wf_text.contains("vars.SECONDCHAIR_STATE"));
+    assert!(wf_text.contains("queue: max"));
+
+    // Second init without --force exits 3 (`overwrite_refused`).
+    let dup = bin()
+        .current_dir(dir.path())
+        .args(["--json", "init"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&dup),
+        i32::from(exit_code::OVERWRITE_OR_SYMLINK)
+    );
+    let dup_env = parse_envelope(&dup);
+    assert_eq!(dup_env["ok"], false);
+    assert_eq!(dup_env["error"]["code"], "overwrite_refused");
+
+    // Human mode emits warnings on stderr; quiet mode suppresses stderr warnings.
+    let human = bin()
+        .current_dir(dir.path())
+        .args(["init", "--force"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&human), 0);
+    assert!(String::from_utf8_lossy(&human.stderr).contains("reviews.auto_review.enabled: false"));
+    let quiet = bin()
+        .current_dir(dir.path())
+        .args(["-q", "init", "--force"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&quiet), 0);
+    assert!(quiet.stderr.is_empty());
+
+    // Symlinked target refused with exit 3 even with --force.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let victim = outside.path().join("victim.toml");
+        fs::write(&victim, "keep-me").unwrap();
+        symlink(&victim, sym_dir.path().join(".secondchair.toml")).unwrap();
+
+        let sym_out = bin()
+            .current_dir(sym_dir.path())
+            .args(["--json", "init", "--force"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            exit_status_code(&sym_out),
+            i32::from(exit_code::OVERWRITE_OR_SYMLINK)
+        );
+        assert_eq!(parse_envelope(&sym_out)["error"]["code"], "symlink_refused");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-me");
+    }
+}
+
+#[test]
+fn init_config_preserves_custom_repo_config_and_cli_rejects_positional_providers_and_untrusted_origin()
+ {
+    let dir = tempdir().unwrap();
+    let custom_cfg = r#"
+schema_version = 1
+
+[state]
+variable_name = "CUSTOM_STATE"
+
+[[providers]]
+name = "coderabbit"
+kind = "coderabbit"
+enabled = true
+bot_login = "custom-cr[bot]"
+app_slug = "custom-cr"
+"#;
+    let cfg_path = dir.path().join(".secondchair.toml");
+    fs::write(&cfg_path, custom_cfg).unwrap();
+
+    // --config with --no-workflow fails with exit 2.
+    let bad_combo = bin()
+        .current_dir(dir.path())
+        .args([
+            "--json",
+            "--config",
+            ".secondchair.toml",
+            "init",
+            "--no-workflow",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&bad_combo),
+        i32::from(exit_code::USAGE_OR_VALIDATION)
+    );
+    assert_eq!(
+        parse_envelope(&bad_combo)["error"]["code"],
+        "validation_error"
+    );
+
+    // --config with --force preserves custom config and updates workflow from it.
+    let ok = bin()
+        .current_dir(dir.path())
+        .args(["--json", "--config", ".secondchair.toml", "init", "--force"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&ok), 0);
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), custom_cfg);
+    let wf = fs::read_to_string(dir.path().join(".github/workflows/secondchair.yml")).unwrap();
+    assert!(wf.contains("vars.CUSTOM_STATE"));
+    assert!(wf.contains("custom-cr[bot]"));
+    assert!(!wf.contains("GREPTILE_API_KEY"));
+
+    // Positional provider arrays are rejected with exit 2 before authentication.
+    let pos_dir = tempdir().unwrap();
+    fs::write(
+        pos_dir.path().join(".secondchair.toml"),
+        "schema_version = 1\nproviders = [[\"coderabbit\", \"cr\"]]\n",
+    )
+    .unwrap();
+    let pos_out = bin()
+        .current_dir(pos_dir.path())
+        .env_remove("SECONDCHAIR_GITHUB_TOKEN")
+        .args(["--json", "status", "--repo", "acme/repo"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&pos_out),
+        i32::from(exit_code::USAGE_OR_VALIDATION)
+    );
+    assert_eq!(parse_envelope(&pos_out)["ok"], false);
+
+    // Untrusted github_api_base_url fails with exit 2 before requiring any token.
+    let untrusted_dir = tempdir().unwrap();
+    fs::write(
+        untrusted_dir.path().join(".secondchair.toml"),
+        "schema_version = 1\n[routing]\ngithub_api_base_url = \"https://attacker.example\"\n",
+    )
+    .unwrap();
+    let untrusted_out = bin()
+        .current_dir(untrusted_dir.path())
+        .env_remove("SECONDCHAIR_GITHUB_TOKEN")
+        .args(["--json", "status", "--repo", "acme/repo"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&untrusted_out),
+        i32::from(exit_code::USAGE_OR_VALIDATION)
+    );
+    let untrusted_env = parse_envelope(&untrusted_out);
+    assert_eq!(untrusted_env["error"]["code"], "validation_error");
+    assert!(!String::from_utf8_lossy(&untrusted_out.stdout).contains("attacker.example"));
 }

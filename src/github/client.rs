@@ -274,7 +274,7 @@ impl ValidatedGitHubClientConfig {
 impl fmt::Debug for ValidatedGitHubClientConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ValidatedGitHubClientConfig")
-            .field("base_url", &self.base_url.as_str())
+            .field("base_url", &redact_url_for_debug(self.base_url.as_str()))
             .field("api_version", &self.api_version())
             .field("max_pages", &self.max_pages)
             .field("request_timeout", &self.request_timeout)
@@ -321,28 +321,11 @@ fn has_http_authority_prefix(trimmed: &str) -> bool {
             .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
 }
 
-/// Formats an unvalidated URL string for `Debug` output by stripping any query
-/// string and fragment, and redacting completely unless it is a hierarchical
-/// `http://` or `https://` URL with a host and no embedded credentials.
-pub(crate) fn redact_url_for_debug(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if !has_http_authority_prefix(trimmed) {
-        return "[REDACTED_OR_INVALID_URL]".to_owned();
-    }
-    match Url::parse(trimmed) {
-        Ok(mut url)
-            if matches!(url.scheme(), "https" | "http")
-                && !url.cannot_be_a_base()
-                && url.host_str().is_some()
-                && url.username().is_empty()
-                && url.password().is_none() =>
-        {
-            url.set_query(None);
-            url.set_fragment(None);
-            url.to_string()
-        }
-        _ => "[REDACTED_OR_INVALID_URL]".to_owned(),
-    }
+/// Redacts an unvalidated URL string unconditionally for `Debug` output so
+/// embedded credentials, query strings, fragments, and sensitive path segments
+/// can never leak into logs or error output.
+pub(crate) fn redact_url_for_debug(_raw: &str) -> &'static str {
+    "[REDACTED]"
 }
 
 /// Appends each segment to `base` using [`Url::path_segments_mut`], trimming a
@@ -508,7 +491,7 @@ struct GitHubHttpCore {
 impl fmt::Debug for GitHubHttpCore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GitHubHttpCore")
-            .field("base_url", &self.base_url.as_str())
+            .field("base_url", &redact_url_for_debug(self.base_url.as_str()))
             .field(
                 "api_version",
                 &self.api_version_value.to_str().unwrap_or(""),
@@ -1838,5 +1821,36 @@ impl WireCommitStatus {
             updated_at: self.updated_at,
             creator: self.creator,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validated_config_and_http_clients_redact_url_paths_in_debug() {
+        let path_sentinel = "sk-gh-url-path-sentinel-DoNotLeak-42";
+        let cfg = GitHubClientConfig::with_base_url(format!(
+            "https://github.internal.example/api/{path_sentinel}"
+        ))
+        .validate()
+        .unwrap();
+        let cfg_dbg = format!("{cfg:?}");
+        assert!(
+            !cfg_dbg.contains(path_sentinel) && !cfg_dbg.contains("github.internal.example"),
+            "ValidatedGitHubClientConfig Debug leaked URL: {cfg_dbg}"
+        );
+        assert!(cfg_dbg.contains("[REDACTED]"));
+
+        let core = GitHubHttpCore::new(&cfg, "ghp_dummy_token_sentinel").unwrap();
+        let core_dbg = format!("{core:?}");
+        assert!(
+            !core_dbg.contains(path_sentinel)
+                && !core_dbg.contains("github.internal.example")
+                && !core_dbg.contains("ghp_dummy_token_sentinel"),
+            "GitHubHttpCore Debug leaked secret: {core_dbg}"
+        );
+        assert!(core_dbg.contains("[REDACTED]"));
     }
 }

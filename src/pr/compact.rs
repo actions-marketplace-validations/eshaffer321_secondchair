@@ -132,6 +132,31 @@ pub fn compact_pr_state(
     mode: CompactionMode,
     now: DateTime<Utc>,
 ) -> Result<CompactionReport, StateError> {
+    compact_pr_state_preserving(
+        state,
+        configured_providers,
+        config,
+        mode,
+        now,
+        &BTreeSet::new(),
+    )
+}
+
+/// Variant of [`compact_pr_state`] that additionally protects `protected_keys`
+/// (for example, `attempt_ledger` entries whose `cleared_before_attempt`
+/// watermarks were just established by `reset --clear-pending`) from TTL,
+/// `max_ledger_entries`, and byte-budget eviction.
+///
+/// If preserving those entries pushes compact JSON above `limit`, returns
+/// [`StateError::BudgetExceeded`] without mutating `state`.
+pub(crate) fn compact_pr_state_preserving(
+    state: &mut PrState,
+    configured_providers: &BTreeMap<ProviderName, QuotaLimits>,
+    config: &CompactionConfig,
+    mode: CompactionMode,
+    now: DateTime<Utc>,
+    protected_keys: &BTreeSet<(PrNumber, CommitSha)>,
+) -> Result<CompactionReport, StateError> {
     let now_sec = truncate_seconds(now);
     let limit = config.effective_limit(mode);
     let mut candidate = state.clone();
@@ -159,7 +184,15 @@ pub fn compact_pr_state(
     }
 
     // Step 3: Ledger TTL & size cap (and byte budget if still > limit).
-    step3_prune_ledger(&mut candidate, config, now_sec, limit, &mut report)?;
+    step3_prune_ledger(
+        &mut candidate,
+        configured_providers,
+        config,
+        now_sec,
+        limit,
+        protected_keys,
+        &mut report,
+    )?;
 
     // Step 4: Hard fail if still > limit.
     let current_bytes = encoded_len(&candidate)?;
@@ -274,13 +307,18 @@ fn drop_idle_orphan_providers(
             || !provider.author_cooldowns.is_empty();
         let has_pending = pending_providers.contains(name);
         let has_timestamps = !provider.dispatch_timestamps.is_empty();
+        let has_watermarks = !provider.cleared_before_attempt.is_empty();
         let has_unexpired_monthly = provider.monthly_count > 0
             && match (provider.monthly_window_start, monthly_cutoff) {
                 (Some(ws), Some(cutoff)) => truncate_seconds(ws) > cutoff,
                 (Some(_), None) => true,
                 (None, _) => false,
             };
-        has_active_breaker || has_pending || has_timestamps || has_unexpired_monthly
+        has_active_breaker
+            || has_pending
+            || has_timestamps
+            || has_watermarks
+            || has_unexpired_monthly
     });
     report.dropped_orphan_providers += providers_before - state.providers.len();
 }
@@ -407,23 +445,27 @@ fn step2_trim_timestamps_over_1h(
 
 fn step3_prune_ledger(
     state: &mut PrState,
+    configured_providers: &BTreeMap<ProviderName, QuotaLimits>,
     config: &CompactionConfig,
     now_sec: DateTime<Utc>,
     limit: usize,
+    protected_keys: &BTreeSet<(PrNumber, CommitSha)>,
     report: &mut CompactionReport,
 ) -> Result<(), StateError> {
-    let referenced: BTreeSet<(PrNumber, CommitSha)> = state
+    let mut referenced_for_ttl: BTreeSet<(PrNumber, CommitSha)> = state
         .pending_dispatches
         .values()
         .map(|receipt| (receipt.pr_number, receipt.sha.clone()))
         .collect();
+    referenced_for_ttl.extend(protected_keys.iter().cloned());
 
-    // 3a: TTL expiry (never dropping entries referenced by active pending_dispatches).
+    // 3a: TTL expiry (never dropping entries referenced by active pending_dispatches
+    // or explicitly protected reset keys).
     let ttl_days = i64::from(config.ledger_ttl_days);
     if let Some(cutoff) = now_sec.checked_sub_signed(TimeDelta::days(ttl_days)) {
         let mut dropped_keys: Vec<String> = Vec::new();
         state.attempt_ledger.retain(|entry| {
-            let is_ref = referenced.contains(&(entry.pr_number, entry.sha.clone()));
+            let is_ref = referenced_for_ttl.contains(&(entry.pr_number, entry.sha.clone()));
             let keep = is_ref || truncate_seconds(entry.updated_at) >= cutoff;
             if !keep {
                 dropped_keys.push(ledger_key(entry.pr_number, &entry.sha));
@@ -431,10 +473,32 @@ fn step3_prune_ledger(
             keep
         });
         report.dropped_ledger_ttl += dropped_keys.len();
+        let watermarks_before = report.pruned_cleared_watermarks;
         prune_watermarks_for_keys(state, &dropped_keys, report);
+        // Re-check orphan providers immediately if TTL dropped a provider's final
+        // watermark, preserving single-pass idempotence and freeing its bytes before 3b/4.
+        if report.pruned_cleared_watermarks > watermarks_before {
+            drop_idle_orphan_providers(state, configured_providers, now_sec, report);
+        }
     }
 
-    // 3b: Size cap & byte budget. Evict oldest unreferenced entries globally
+    // 3b: Size cap & byte budget. Keep non-expired entries that back any provider's
+    // `cleared_before_attempt` watermark protected across subsequent saves as well,
+    // so tight `max_ledger_entries` or budget pressure cannot silently drop an active
+    // recovery watermark (expiring cleanly only once TTL elapses in 3a).
+    let watermark_keys: BTreeSet<String> = state
+        .providers
+        .values()
+        .flat_map(|provider| provider.cleared_before_attempt.keys().cloned())
+        .collect();
+    let mut referenced = referenced_for_ttl;
+    for entry in &state.attempt_ledger {
+        if watermark_keys.contains(&ledger_key(entry.pr_number, &entry.sha)) {
+            referenced.insert((entry.pr_number, entry.sha.clone()));
+        }
+    }
+
+    // Evict oldest unreferenced entries globally
     // (`updated_at` ascending), breaking same-timestamp ties by dropping
     // non-newest-completed entries before a PR's newest completed entry so
     // older SHAs for a PR are dropped before its sticky completed entry (03 §4).

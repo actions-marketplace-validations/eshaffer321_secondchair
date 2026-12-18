@@ -1,12 +1,11 @@
-//! Command-line definitions, compatibility guards, and local M1A execution.
+//! Command-line definitions, compatibility guards, and local/remote execution.
 //!
-//! Exposes the local-only commands (`run`, `status`, `reset`) and the shared
-//! global flags defined in `docs/design/04-adapters-cli-and-actions.md` (§4),
-//! plus hidden guard-only definitions for `dispatch`, `reconcile`, and
-//! `reset --repo` so the exclusive-CI-writer guard (`03 §1`) is enforced before
-//! full PR CLI execution (`status --repo`, `init`, remote dispatch/reconcile/reset)
-//! lands in Slice 1B.5 and `sync` lands in Milestone 3.
+//! Exposes local commands (`run`, `status`, `reset`), remote PR routing
+//! commands (`status --repo`, `dispatch`, `reconcile`, `reset --repo`), and
+//! `init` per `docs/design/04-adapters-cli-and-actions.md` (§4), enforcing the
+//! command/backend/CI matrix (`03 §1`). `sync` lands in Milestone 3.
 
+pub mod init;
 pub mod output;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,37 +21,62 @@ use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use thiserror::Error;
 use tracing::debug;
 
+use crate::cli::init::{InitArgs, run_init_with_config};
 use crate::cli::output::{
-    BucketStatusEntry, JsonEnvelope, JsonError, ResetReport, StatusReport, run_report_error,
-    write_human_error, write_human_reset, write_human_run, write_human_status, write_json_envelope,
+    BucketStatusEntry, InitReport, JsonEnvelope, JsonError, RemoteProviderStatusEntry,
+    RemoteResetReport, RemoteStatusReport, ResetReport, StatusReport, dispatch_report_error,
+    reconcile_batch_error, run_report_error, write_human_dispatch, write_human_error,
+    write_human_init, write_human_reconcile, write_human_reconcile_batch, write_human_remote_reset,
+    write_human_remote_status, write_human_reset, write_human_run, write_human_status,
+    write_json_envelope,
 };
 use crate::clock::Clock;
+use crate::config::detect::{detect_native_auto_review_for_config, warning_messages};
 use crate::config::{
-    REPO_CONFIG_FILENAME, RepoConfig, UserConfig, default_user_config_path,
+    REPO_CONFIG_FILENAME, RepoConfig, RepoProviderConfig, UserConfig, default_user_config_path,
     is_valid_state_file_name, resolve_local_profiles,
 };
 use crate::env::EnvLookup;
-use crate::error::{ConfigError, RemoteWriteTarget, StateError, ValidationError, exit_code};
+use crate::error::{
+    ConfigError, EngineError, GitHubError, RemoteWriteTarget, StateError, ValidationError,
+    exit_code,
+};
+use crate::github::client::{
+    GitHubClientConfig, GitHubReadHttpClient, GitHubWriteHttpClient, ValidatedGitHubClientConfig,
+    build_default_http_client,
+};
 use crate::local::state::{
     FileLocalStore, LOCAL_STATE_SCHEMA_VERSION, LocalState, ResetOptions, default_local_state_path,
 };
 use crate::local::subprocess::{GIT_QUERY_TIMEOUT, run_git_query};
 use crate::local::{LocalRunOptions, LocalRunReport, LocalRuntime, run_local};
-use crate::pr::github_var::{is_github_actions, require_ci_for_remote_write};
+use crate::pr::compact::{CompactionConfig, DEFAULT_MAX_BYTES};
+use crate::pr::dispatch::{DispatchOptions, dispatch_pr};
+use crate::pr::github_var::{
+    DEFAULT_STATE_VARIABLE_NAME, GithubActionsVarStore, is_github_actions,
+    require_ci_for_remote_write,
+};
+use crate::pr::reconcile::{ReconcileOptions, reconcile_all_pending, reconcile_pr, reconcile_sha};
+use crate::pr::state::{AuthorCooldown, PR_STATE_SCHEMA_VERSION, PrState};
+use crate::pr::transitions::{PrResetOptions, RoutingPolicy, TransitionContext, reset_providers};
+use crate::pr::{DispatchReport, PrRuntime, ReconcileBatchReport, ReconcileOutcome};
 use crate::quota::{
-    ONE_HOUR, SEVEN_DAYS, count_in_rolling_window, effective_monthly_count,
+    ONE_HOUR, QuotaLimits, SEVEN_DAYS, count_in_rolling_window, effective_monthly_count,
     is_valid_monthly_window_start, monthly_window_bounds, truncate_seconds,
 };
 use crate::types::{BucketId, CommitSha, PrNumber, ProviderName, RepoSlug, ResetDay};
 
 const FILE_BACKEND_NAME: &str = "file";
+const GITHUB_VAR_BACKEND_NAME: &str = "github_actions_var";
+const GITHUB_READ_TOKEN_ENV: &str = "GITHUB_TOKEN";
+const GITHUB_WRITE_TOKEN_ENV: &str = "SECONDCHAIR_GITHUB_TOKEN";
 
-/// Stateful, quota-aware failover router for local AI code reviewers.
+/// Stateful, quota-aware failover router for local and GitHub AI code reviewers.
 #[derive(Debug, Parser)]
 #[command(
     name = "secondchair",
     version,
-    about = "Stateful, quota-aware failover router for local AI code reviewers",
+    about = "Stateful, quota-aware failover router for local and GitHub AI code reviewers",
     arg_required_else_help = true
 )]
 pub struct Cli {
@@ -137,25 +161,21 @@ impl StateBackendArg {
     }
 }
 
-/// Top-level CLI subcommands.
-///
-/// Remote PR write commands (`dispatch`, `reconcile`, and `reset --repo`) are
-/// hidden from `--help` until full execution lands in Slice 1B.5, but are wired
-/// here so the exclusive-CI-writer guard (`03 §1`) is enforced end-to-end.
+/// Top-level CLI subcommands (`04 §4`).
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     /// Run a local review cascade across configured user profiles.
     Run(RunArgs),
-    /// Inspect local quota buckets, cooldowns, and active reservations.
-    Status,
-    /// Clear local cooldowns (and optionally active reservations).
+    /// Inspect local quota buckets or remote PR routing state (`--repo`).
+    Status(StatusArgs),
+    /// Clear local cooldowns or remote PR breakers (`--repo`, CI-only).
     Reset(ResetArgs),
-    /// Dispatch a remote PR review (CI-only unless `--dry-run`; execution lands in Slice 1B.5).
-    #[command(hide = true)]
+    /// Dispatch a remote PR review (CI-only unless `--dry-run`).
     Dispatch(DispatchArgs),
-    /// Reconcile pending remote PR reviews (CI-only unless `--dry-run`; execution lands in Slice 1B.5).
-    #[command(hide = true)]
+    /// Reconcile pending remote PR reviews (CI-only unless `--dry-run`).
     Reconcile(ReconcileArgs),
+    /// Write starter `.secondchair.toml` and `.github/workflows/secondchair.yml`.
+    Init(InitArgs),
 }
 
 impl Commands {
@@ -164,12 +184,21 @@ impl Commands {
     pub const fn name(&self) -> &'static str {
         match self {
             Self::Run(_) => "run",
-            Self::Status => "status",
+            Self::Status(_) => "status",
             Self::Reset(_) => "reset",
             Self::Dispatch(_) => "dispatch",
             Self::Reconcile(_) => "reconcile",
+            Self::Init(_) => "init",
         }
     }
+}
+
+/// Arguments for `secondchair status`.
+#[derive(Debug, Default, Args)]
+pub struct StatusArgs {
+    /// Target GitHub repository (`owner/repo`) for read-only remote PR state.
+    #[arg(long, value_name = "OWNER/REPO")]
+    pub repo: Option<RepoSlug>,
 }
 
 /// Arguments for `secondchair run`.
@@ -196,19 +225,19 @@ pub struct ResetArgs {
     pub clear_reservations: bool,
 
     /// Target GitHub repository (`owner/repo`) for remote PR state reset (CI-only).
-    #[arg(long, value_name = "OWNER/REPO", hide = true)]
+    #[arg(long, value_name = "OWNER/REPO")]
     pub repo: Option<RepoSlug>,
 
     /// Restrict remote reset to a single PR provider name.
-    #[arg(long, value_name = "NAME", requires = "repo", hide = true)]
+    #[arg(long, value_name = "NAME", requires = "repo")]
     pub provider: Option<ProviderName>,
 
     /// Also clear matching active remote pending receipts and advance `cleared_before_attempt`.
-    #[arg(long, requires = "repo", hide = true)]
+    #[arg(long, requires = "repo")]
     pub clear_pending: bool,
 }
 
-/// Arguments for `secondchair dispatch` (guard-only in Slice 1B.2; execution in Slice 1B.5).
+/// Arguments for `secondchair dispatch`.
 #[derive(Debug, Args)]
 pub struct DispatchArgs {
     /// Target GitHub repository (`owner/repo`).
@@ -232,7 +261,7 @@ pub struct DispatchArgs {
     pub fail_on_exhausted: bool,
 }
 
-/// Arguments for `secondchair reconcile` (guard-only in Slice 1B.2; execution in Slice 1B.5).
+/// Arguments for `secondchair reconcile`.
 #[derive(Debug, Args)]
 #[command(group(
     ArgGroup::new("reconcile_target")
@@ -273,8 +302,51 @@ pub enum CliError {
     #[error(transparent)]
     State(#[from] StateError),
 
-    #[error("remote `{command}` execution is not yet implemented (planned for Slice 1B.5)")]
-    NotImplemented { command: &'static str },
+    #[error(transparent)]
+    Engine(#[from] EngineError),
+
+    #[error("missing or empty required GitHub token environment variable `{env_var}`")]
+    MissingAuthToken { env_var: &'static str },
+
+    #[error("refusing to overwrite existing path (pass `--force` to replace): {}", path.display())]
+    OverwriteRefused { path: PathBuf },
+
+    #[error("refusing to traverse or overwrite symlink path: {}", path.display())]
+    SymlinkRefused { path: PathBuf },
+
+    #[error("failed to write initialized file {}: {source}", path.display())]
+    InitIo {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error(
+        "failed to persist workflow ({workflow_error}) AND failed to restore {} ({rollback_error}); {}",
+        path.display(),
+        backup_path
+            .as_ref()
+            .map_or_else(
+                || "backup file could not be retained".to_owned(),
+                |p| format!("original backup retained at {}", p.display())
+            )
+    )]
+    InitRollbackFailed {
+        path: PathBuf,
+        workflow_error: String,
+        #[source]
+        rollback_error: io::Error,
+        backup_path: Option<PathBuf>,
+    },
+
+    #[error(
+        "failed to persist workflow ({workflow_error}) after creating {}; inspect or remove it manually before retrying `secondchair init`",
+        created_path.display()
+    )]
+    InitPartialFailure {
+        created_path: PathBuf,
+        workflow_error: String,
+    },
 }
 
 impl CliError {
@@ -285,7 +357,14 @@ impl CliError {
             Self::Validation(err) => err.exit_code(),
             Self::Config(err) => err.exit_code(),
             Self::State(err) => err.exit_code(),
-            Self::NotImplemented { .. } => exit_code::RUNTIME,
+            Self::Engine(err) => err.exit_code(),
+            Self::MissingAuthToken { .. } => exit_code::AUTH,
+            Self::OverwriteRefused { .. } | Self::SymlinkRefused { .. } => {
+                exit_code::OVERWRITE_OR_SYMLINK
+            }
+            Self::InitIo { .. }
+            | Self::InitRollbackFailed { .. }
+            | Self::InitPartialFailure { .. } => exit_code::RUNTIME,
         }
     }
 
@@ -299,7 +378,24 @@ impl CliError {
                 exit_code::AUTH => "auth_error",
                 _ => "state_error",
             },
-            Self::NotImplemented { .. } => "not_implemented",
+            Self::Engine(err) => match err {
+                EngineError::Config(ConfigError::Validation(_)) => "validation_error",
+                EngineError::Config(_) => "config_error",
+                EngineError::State(s) if s.exit_code() == exit_code::AUTH => "auth_error",
+                EngineError::State(_) => "state_error",
+                EngineError::GitHub(g) if g.is_auth() => "auth_error",
+                EngineError::GitHub(_) => "github_error",
+                EngineError::AllExhausted => "all_exhausted",
+                EngineError::AllProvidersFailed => "all_providers_failed",
+                EngineError::AuthFailed => "auth_error",
+                EngineError::AttemptLimitExceeded { .. } => "runtime_error",
+            },
+            Self::MissingAuthToken { .. } => "auth_error",
+            Self::OverwriteRefused { .. } => "overwrite_refused",
+            Self::SymlinkRefused { .. } => "symlink_refused",
+            Self::InitIo { .. }
+            | Self::InitRollbackFailed { .. }
+            | Self::InitPartialFailure { .. } => "io_error",
         }
     }
 
@@ -319,7 +415,16 @@ impl CliError {
 pub enum CommandReport {
     Run(Box<LocalRunReport>),
     Status(StatusReport),
+    RemoteStatus(Box<RemoteStatusReport>),
     Reset(ResetReport),
+    RemoteReset(Box<RemoteResetReport>),
+    Dispatch {
+        report: Box<DispatchReport>,
+        fail_on_exhausted: bool,
+    },
+    Reconcile(Box<ReconcileOutcome>),
+    ReconcileBatch(ReconcileBatchReport),
+    Init(Box<InitReport>),
 }
 
 /// Output bundle returned by [`execute`] before rendering to `stdout`/`stderr`.
@@ -336,7 +441,20 @@ impl CommandExecution {
     pub fn exit_code(&self) -> u8 {
         match &self.report {
             CommandReport::Run(report) => report.exit_code(),
-            CommandReport::Status(_) | CommandReport::Reset(_) => exit_code::SUCCESS,
+            CommandReport::Dispatch {
+                report,
+                fail_on_exhausted,
+            } => dispatch_report_error(report, *fail_on_exhausted)
+                .map_or(exit_code::SUCCESS, |err| err.exit_code),
+            CommandReport::ReconcileBatch(report) => {
+                reconcile_batch_error(report).map_or(exit_code::SUCCESS, |err| err.exit_code)
+            }
+            CommandReport::Status(_)
+            | CommandReport::RemoteStatus(_)
+            | CommandReport::Reset(_)
+            | CommandReport::RemoteReset(_)
+            | CommandReport::Reconcile(_)
+            | CommandReport::Init(_) => exit_code::SUCCESS,
         }
     }
 }
@@ -376,11 +494,76 @@ pub fn render_outcome<WO: Write, WE: Write>(
                         );
                         write_json_envelope(out, &envelope)?;
                     }
+                    CommandReport::RemoteStatus(report) => {
+                        let envelope = JsonEnvelope::with_data(
+                            exec.command,
+                            timestamp,
+                            *report,
+                            exec.warnings,
+                            None,
+                        );
+                        write_json_envelope(out, &envelope)?;
+                    }
                     CommandReport::Reset(report) => {
                         let envelope = JsonEnvelope::with_data(
                             exec.command,
                             timestamp,
                             report,
+                            exec.warnings,
+                            None,
+                        );
+                        write_json_envelope(out, &envelope)?;
+                    }
+                    CommandReport::RemoteReset(report) => {
+                        let envelope = JsonEnvelope::with_data(
+                            exec.command,
+                            timestamp,
+                            *report,
+                            exec.warnings,
+                            None,
+                        );
+                        write_json_envelope(out, &envelope)?;
+                    }
+                    CommandReport::Dispatch {
+                        report,
+                        fail_on_exhausted,
+                    } => {
+                        let json_err = dispatch_report_error(&report, fail_on_exhausted);
+                        let envelope = JsonEnvelope::with_data(
+                            exec.command,
+                            timestamp,
+                            *report,
+                            exec.warnings,
+                            json_err,
+                        );
+                        write_json_envelope(out, &envelope)?;
+                    }
+                    CommandReport::Reconcile(outcome) => {
+                        let envelope = JsonEnvelope::with_data(
+                            exec.command,
+                            timestamp,
+                            *outcome,
+                            exec.warnings,
+                            None,
+                        );
+                        write_json_envelope(out, &envelope)?;
+                    }
+                    CommandReport::ReconcileBatch(report) => {
+                        let json_err = reconcile_batch_error(&report);
+                        let envelope = JsonEnvelope::with_data(
+                            exec.command,
+                            timestamp,
+                            report,
+                            exec.warnings,
+                            json_err,
+                        );
+                        write_json_envelope(out, &envelope)?;
+                    }
+                    CommandReport::Init(report) => {
+                        let envelope = JsonEnvelope::with_data(
+                            exec.command,
+                            timestamp,
+                            *report,
                             exec.warnings,
                             None,
                         );
@@ -393,20 +576,39 @@ pub fn render_outcome<WO: Write, WE: Write>(
                         write_human_run(out, err, &report, &exec.warnings, cli.quiet)?;
                     }
                     CommandReport::Status(report) => {
-                        if !cli.quiet {
-                            for warning in &exec.warnings {
-                                writeln!(err, "warning: {warning}")?;
-                            }
-                        }
+                        emit_human_warnings(err, &exec.warnings, cli.quiet)?;
                         write_human_status(out, &report)?;
                     }
+                    CommandReport::RemoteStatus(report) => {
+                        emit_human_warnings(err, &exec.warnings, cli.quiet)?;
+                        write_human_remote_status(out, &report)?;
+                    }
                     CommandReport::Reset(report) => {
-                        if !cli.quiet {
-                            for warning in &exec.warnings {
-                                writeln!(err, "warning: {warning}")?;
-                            }
-                        }
+                        emit_human_warnings(err, &exec.warnings, cli.quiet)?;
                         write_human_reset(out, &report)?;
+                    }
+                    CommandReport::RemoteReset(report) => {
+                        emit_human_warnings(err, &exec.warnings, cli.quiet)?;
+                        write_human_remote_reset(out, &report)?;
+                    }
+                    CommandReport::Dispatch {
+                        report,
+                        fail_on_exhausted,
+                    } => {
+                        emit_human_warnings(err, &exec.warnings, cli.quiet)?;
+                        write_human_dispatch(out, err, &report, fail_on_exhausted)?;
+                    }
+                    CommandReport::Reconcile(outcome) => {
+                        emit_human_warnings(err, &exec.warnings, cli.quiet)?;
+                        write_human_reconcile(out, &outcome)?;
+                    }
+                    CommandReport::ReconcileBatch(report) => {
+                        emit_human_warnings(err, &exec.warnings, cli.quiet)?;
+                        write_human_reconcile_batch(out, err, &report)?;
+                    }
+                    CommandReport::Init(report) => {
+                        emit_human_warnings(err, &exec.warnings, cli.quiet)?;
+                        write_human_init(out, &report)?;
                     }
                 }
             }
@@ -428,6 +630,18 @@ pub fn render_outcome<WO: Write, WE: Write>(
             Ok(code)
         }
     }
+}
+
+fn emit_human_warnings<W: Write>(err: &mut W, warnings: &[String], quiet: bool) -> io::Result<()> {
+    if !quiet {
+        for warning in warnings {
+            writeln!(err, "warning: {warning}")?;
+        }
+        if !warnings.is_empty() {
+            err.flush()?;
+        }
+    }
+    Ok(())
 }
 
 /// Scans raw process arguments before `--` to detect `--json` and an inferred
@@ -467,6 +681,7 @@ where
             bytes,
             b"--config" | b"--user-config" | b"--state-file" | b"--state-backend"
         ) || (bytes == b"--base" && command == Some("run"))
+            || (bytes == b"--repo" && command == Some("status"))
             || (matches!(bytes, b"--bucket" | b"--repo" | b"--provider")
                 && command == Some("reset"))
             || (matches!(bytes, b"--repo" | b"--pr" | b"--event-action")
@@ -484,6 +699,7 @@ where
                 b"reset" => Some("reset"),
                 b"dispatch" => Some("dispatch"),
                 b"reconcile" => Some("reconcile"),
+                b"init" => Some("init"),
                 _ => None,
             };
         }
@@ -513,15 +729,25 @@ pub fn check_backend_and_ci(
                 });
             }
         }
-        Commands::Status => {
+        Commands::Status(args) if args.repo.is_none() => {
             if backend == StateBackendArg::GithubActionsVar {
                 return Err(ValidationError::UnsupportedBackendForCommand {
                     command: "status",
                     backend: backend.as_str(),
-                    detail: "local `status` requires file state (`auto` or `file`); remote PR status (`--repo`) is planned for Slice 1B.5",
+                    detail: "local `status` requires file state (`auto` or `file`); pass `--repo <owner/repo>` for remote PR state",
                 });
             }
         }
+        Commands::Status(_) => {
+            if backend == StateBackendArg::File {
+                return Err(ValidationError::UnsupportedBackendForCommand {
+                    command: "status",
+                    backend: backend.as_str(),
+                    detail: "remote `status --repo` requires GitHub Actions variable state (`auto` or `github_actions_var`)",
+                });
+            }
+        }
+        Commands::Init(_) => {}
         Commands::Reset(args) if args.repo.is_none() => {
             if backend == StateBackendArg::GithubActionsVar {
                 return Err(ValidationError::UnsupportedBackendForCommand {
@@ -596,6 +822,14 @@ struct ResolvedPathFlags {
     state_file: Option<PathBuf>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[derive(Debug, Default, Clone)]
+pub struct TestEndpointOverrides {
+    pub github_api_base_url: Option<String>,
+    pub greptile_api_base_url: Option<String>,
+}
+
 /// Executes a parsed [`Cli`] command using injected working directory,
 /// environment lookup, and UTC clock.
 pub async fn execute(
@@ -607,6 +841,29 @@ pub async fn execute(
     execute_cancellable(cli, cwd, env, clock, Arc::new(AtomicBool::new(false))).await
 }
 
+/// Test-only entrypoint redirecting GitHub and Greptile HTTP requests to local
+/// `http://` loopback `wiremock` servers while keeping production `https://`
+/// enforcement intact.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub async fn execute_with_test_urls(
+    cli: &Cli,
+    cwd: &Path,
+    env: Arc<dyn EnvLookup>,
+    clock: Arc<dyn Clock>,
+    overrides: TestEndpointOverrides,
+) -> Result<CommandExecution, CliError> {
+    execute_inner(
+        cli,
+        cwd,
+        env,
+        clock,
+        Arc::new(AtomicBool::new(false)),
+        Some(&overrides),
+    )
+    .await
+}
+
 /// Executes a parsed [`Cli`] command while observing `cancelled` across
 /// blocking `FileLocalStore` lock acquisitions so an interrupted caller cannot
 /// mutate state after waking from lock contention.
@@ -616,6 +873,26 @@ pub async fn execute_cancellable(
     env: Arc<dyn EnvLookup>,
     clock: Arc<dyn Clock>,
     cancelled: Arc<AtomicBool>,
+) -> Result<CommandExecution, CliError> {
+    execute_inner(
+        cli,
+        cwd,
+        env,
+        clock,
+        cancelled,
+        #[cfg(any(test, feature = "test-support"))]
+        None,
+    )
+    .await
+}
+
+async fn execute_inner(
+    cli: &Cli,
+    cwd: &Path,
+    env: Arc<dyn EnvLookup>,
+    clock: Arc<dyn Clock>,
+    cancelled: Arc<AtomicBool>,
+    #[cfg(any(test, feature = "test-support"))] overrides: Option<&TestEndpointOverrides>,
 ) -> Result<CommandExecution, CliError> {
     if cli.verbose > 0 && cli.quiet {
         return Err(ValidationError::ConflictingVerbosityFlags.into());
@@ -654,15 +931,62 @@ pub async fn execute_cancellable(
 
     match &cli.command {
         Commands::Run(args) => execute_run(&paths, args, cwd, env, clock, cancelled).await,
-        Commands::Status => execute_status(&paths, env.as_ref(), clock, cancelled).await,
-        Commands::Reset(args) if args.repo.is_none() => {
-            execute_reset(&paths, args, env.as_ref(), clock, cancelled).await
+        Commands::Status(args) => match &args.repo {
+            None => execute_status(&paths, env.as_ref(), clock, cancelled).await,
+            Some(repo) => {
+                execute_remote_status(
+                    &paths,
+                    repo,
+                    cwd,
+                    env.as_ref(),
+                    clock,
+                    #[cfg(any(test, feature = "test-support"))]
+                    overrides,
+                )
+                .await
+            }
+        },
+        Commands::Reset(args) => match &args.repo {
+            None => execute_reset(&paths, args, env.as_ref(), clock, cancelled).await,
+            Some(repo) => {
+                execute_remote_reset(
+                    &paths,
+                    repo,
+                    args,
+                    cwd,
+                    env.as_ref(),
+                    clock,
+                    #[cfg(any(test, feature = "test-support"))]
+                    overrides,
+                )
+                .await
+            }
+        },
+        Commands::Dispatch(args) => {
+            execute_dispatch(
+                &paths,
+                args,
+                cwd,
+                env,
+                clock,
+                #[cfg(any(test, feature = "test-support"))]
+                overrides,
+            )
+            .await
         }
-        Commands::Reset(_) | Commands::Dispatch(_) | Commands::Reconcile(_) => {
-            Err(CliError::NotImplemented {
-                command: cli.command.name(),
-            })
+        Commands::Reconcile(args) => {
+            execute_reconcile(
+                &paths,
+                args,
+                cwd,
+                env,
+                clock,
+                #[cfg(any(test, feature = "test-support"))]
+                overrides,
+            )
+            .await
         }
+        Commands::Init(args) => execute_init(&paths, args, cwd, env.as_ref()).await,
     }
 }
 
@@ -834,6 +1158,638 @@ async fn execute_reset(
         report: CommandReport::Reset(report),
         warnings,
     })
+}
+
+async fn execute_init(
+    paths: &ResolvedPathFlags,
+    args: &InitArgs,
+    cwd: &Path,
+    env: &dyn EnvLookup,
+) -> Result<CommandExecution, CliError> {
+    let repo_root = resolve_worktree_root(cwd, env).await;
+    let (report, warnings) = run_init_with_config(&repo_root, paths.config.as_deref(), args)?;
+    Ok(CommandExecution {
+        command: "init",
+        report: CommandReport::Init(Box::new(report)),
+        warnings,
+    })
+}
+
+async fn execute_remote_status(
+    paths: &ResolvedPathFlags,
+    repo: &RepoSlug,
+    cwd: &Path,
+    env: &dyn EnvLookup,
+    clock: Arc<dyn Clock>,
+    #[cfg(any(test, feature = "test-support"))] overrides: Option<&TestEndpointOverrides>,
+) -> Result<CommandExecution, CliError> {
+    let mut warnings = remote_local_flag_warnings(paths, "status");
+    let worktree_root = resolve_worktree_root(cwd, env).await;
+    let repo_cfg = load_optional_repo_config(paths.config.as_deref(), &worktree_root)?;
+    validate_remote_trust_if_configured(repo_cfg.as_ref(), paths.user_config.as_deref(), env)?;
+    let variable_name = repo_cfg.as_ref().map_or(DEFAULT_STATE_VARIABLE_NAME, |c| {
+        c.state.variable_name.as_str()
+    });
+    let max_bytes = repo_cfg
+        .as_ref()
+        .map_or(DEFAULT_MAX_BYTES, |c| c.state.max_bytes);
+    let gh_cfg = build_remote_github_config(
+        repo_cfg.as_ref(),
+        Arc::clone(&clock),
+        #[cfg(any(test, feature = "test-support"))]
+        overrides,
+    )?;
+
+    let write_token = read_github_token(env, GITHUB_WRITE_TOKEN_ENV)?;
+    let github_write =
+        Arc::new(GitHubWriteHttpClient::new(&gh_cfg, &write_token).map_err(EngineError::from)?);
+    let store = GithubActionsVarStore::with_clock(
+        github_write,
+        repo.clone(),
+        variable_name,
+        Arc::clone(&clock),
+    )?;
+    let state = store.load().await.map_err(EngineError::from)?;
+    let state_exists = store.exists();
+    let now = truncate_seconds(clock.now());
+
+    let findings = detect_native_auto_review_for_config(&worktree_root, repo_cfg.as_ref());
+    warnings.extend(warning_messages(&findings));
+
+    let report = build_remote_status_report(
+        repo,
+        variable_name,
+        max_bytes,
+        state_exists,
+        &state,
+        repo_cfg.as_ref(),
+        findings,
+        now,
+    );
+    Ok(CommandExecution {
+        command: "status",
+        report: CommandReport::RemoteStatus(Box::new(report)),
+        warnings,
+    })
+}
+
+async fn execute_dispatch(
+    paths: &ResolvedPathFlags,
+    args: &DispatchArgs,
+    cwd: &Path,
+    env: Arc<dyn EnvLookup>,
+    clock: Arc<dyn Clock>,
+    #[cfg(any(test, feature = "test-support"))] overrides: Option<&TestEndpointOverrides>,
+) -> Result<CommandExecution, CliError> {
+    let warnings = remote_local_flag_warnings(paths, "dispatch");
+    let worktree_root = resolve_worktree_root(cwd, env.as_ref()).await;
+    let repo_cfg = load_required_repo_config(paths.config.as_deref(), &worktree_root)?;
+    validate_remote_trust_if_configured(
+        Some(&repo_cfg),
+        paths.user_config.as_deref(),
+        env.as_ref(),
+    )?;
+    if repo_cfg.providers.is_empty() {
+        return Err(ValidationError::NoProvidersConfigured.into());
+    }
+
+    let gh_cfg = build_remote_github_config(
+        Some(&repo_cfg),
+        Arc::clone(&clock),
+        #[cfg(any(test, feature = "test-support"))]
+        overrides,
+    )?;
+    let engine_cfg = build_remote_engine_config(
+        &repo_cfg,
+        Arc::clone(&clock),
+        #[cfg(any(test, feature = "test-support"))]
+        overrides,
+    )?;
+    let (store, rt) = build_remote_runtime_and_store(
+        &args.repo,
+        &repo_cfg.state.variable_name,
+        &gh_cfg,
+        env,
+        Arc::clone(&clock),
+    )?;
+
+    let report = dispatch_pr(
+        &args.repo,
+        args.pr,
+        &engine_cfg,
+        &store,
+        &rt,
+        clock.as_ref(),
+        DispatchOptions {
+            event_action: args.event_action.as_deref(),
+            dry_run: args.dry_run,
+        },
+    )
+    .await?;
+
+    Ok(CommandExecution {
+        command: "dispatch",
+        report: CommandReport::Dispatch {
+            report: Box::new(report),
+            fail_on_exhausted: args.fail_on_exhausted,
+        },
+        warnings,
+    })
+}
+
+async fn execute_reconcile(
+    paths: &ResolvedPathFlags,
+    args: &ReconcileArgs,
+    cwd: &Path,
+    env: Arc<dyn EnvLookup>,
+    clock: Arc<dyn Clock>,
+    #[cfg(any(test, feature = "test-support"))] overrides: Option<&TestEndpointOverrides>,
+) -> Result<CommandExecution, CliError> {
+    let warnings = remote_local_flag_warnings(paths, "reconcile");
+    let worktree_root = resolve_worktree_root(cwd, env.as_ref()).await;
+    let repo_cfg = load_required_repo_config(paths.config.as_deref(), &worktree_root)?;
+    validate_remote_trust_if_configured(
+        Some(&repo_cfg),
+        paths.user_config.as_deref(),
+        env.as_ref(),
+    )?;
+
+    let gh_cfg = build_remote_github_config(
+        Some(&repo_cfg),
+        Arc::clone(&clock),
+        #[cfg(any(test, feature = "test-support"))]
+        overrides,
+    )?;
+    let engine_cfg = build_remote_engine_config(
+        &repo_cfg,
+        Arc::clone(&clock),
+        #[cfg(any(test, feature = "test-support"))]
+        overrides,
+    )?;
+    let (store, rt) = build_remote_runtime_and_store(
+        &args.repo,
+        &repo_cfg.state.variable_name,
+        &gh_cfg,
+        env,
+        Arc::clone(&clock),
+    )?;
+    let options = ReconcileOptions {
+        dry_run: args.dry_run,
+    };
+
+    let report = if let Some(pr_number) = args.pr {
+        let outcome = reconcile_pr(
+            &args.repo,
+            pr_number,
+            &engine_cfg,
+            &store,
+            &rt,
+            clock.as_ref(),
+            options,
+        )
+        .await?;
+        CommandReport::Reconcile(Box::new(outcome))
+    } else if let Some(ref sha) = args.sha {
+        let batch = reconcile_sha(
+            &args.repo,
+            sha,
+            &engine_cfg,
+            &store,
+            &rt,
+            clock.as_ref(),
+            options,
+        )
+        .await?;
+        CommandReport::ReconcileBatch(batch)
+    } else {
+        let batch = reconcile_all_pending(
+            &args.repo,
+            &engine_cfg,
+            &store,
+            &rt,
+            clock.as_ref(),
+            options,
+        )
+        .await?;
+        CommandReport::ReconcileBatch(batch)
+    };
+
+    Ok(CommandExecution {
+        command: "reconcile",
+        report,
+        warnings,
+    })
+}
+
+async fn execute_remote_reset(
+    paths: &ResolvedPathFlags,
+    repo: &RepoSlug,
+    args: &ResetArgs,
+    cwd: &Path,
+    env: &dyn EnvLookup,
+    clock: Arc<dyn Clock>,
+    #[cfg(any(test, feature = "test-support"))] overrides: Option<&TestEndpointOverrides>,
+) -> Result<CommandExecution, CliError> {
+    let warnings = remote_local_flag_warnings(paths, "reset");
+    let worktree_root = resolve_worktree_root(cwd, env).await;
+    let repo_cfg = load_optional_repo_config(paths.config.as_deref(), &worktree_root)?;
+    validate_remote_trust_if_configured(repo_cfg.as_ref(), paths.user_config.as_deref(), env)?;
+    let variable_name = repo_cfg.as_ref().map_or(DEFAULT_STATE_VARIABLE_NAME, |c| {
+        c.state.variable_name.as_str()
+    });
+    let gh_cfg = build_remote_github_config(
+        repo_cfg.as_ref(),
+        Arc::clone(&clock),
+        #[cfg(any(test, feature = "test-support"))]
+        overrides,
+    )?;
+
+    let write_token = read_github_token(env, GITHUB_WRITE_TOKEN_ENV)?;
+    let github_write =
+        Arc::new(GitHubWriteHttpClient::new(&gh_cfg, &write_token).map_err(EngineError::from)?);
+    let store = GithubActionsVarStore::with_clock(
+        github_write,
+        repo.clone(),
+        variable_name,
+        Arc::clone(&clock),
+    )?;
+    let state = store.load().await.map_err(EngineError::from)?;
+
+    let configured_providers: BTreeMap<ProviderName, QuotaLimits> = repo_cfg
+        .as_ref()
+        .map(RepoConfig::quota_limits_map)
+        .unwrap_or_default();
+    let routing = repo_cfg
+        .as_ref()
+        .map_or_else(RoutingPolicy::default, |c| c.routing.to_routing_policy());
+    let compaction = repo_cfg
+        .as_ref()
+        .map_or_else(CompactionConfig::default, |c| {
+            c.state.to_compaction_config()
+        });
+    let tctx = TransitionContext {
+        configured_providers: &configured_providers,
+        routing: &routing,
+        compaction: &compaction,
+        now: clock.now(),
+        dry_run: false,
+    };
+    let update = reset_providers(
+        &state,
+        &PrResetOptions {
+            provider: args.provider.clone(),
+            clear_pending: args.clear_pending,
+        },
+        &tctx,
+    )
+    .map_err(EngineError::from)?;
+
+    if let Some(ref next) = update.next_state {
+        store.save(next).await.map_err(EngineError::from)?;
+    }
+
+    let report = RemoteResetReport {
+        backend: GITHUB_VAR_BACKEND_NAME,
+        repo: repo.clone(),
+        variable_name: variable_name.to_owned(),
+        provider: args.provider.clone(),
+        clear_pending: args.clear_pending,
+        changed: update.outcome.changed(),
+        cleared_breakers: update.outcome.cleared_breakers,
+        cleared_pending: update.outcome.cleared_pending,
+    };
+    Ok(CommandExecution {
+        command: "reset",
+        report: CommandReport::RemoteReset(Box::new(report)),
+        warnings,
+    })
+}
+
+fn remote_local_flag_warnings(paths: &ResolvedPathFlags, command: &'static str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if paths.state_file.is_some() {
+        warnings.push(format!(
+            "`--state-file` does not apply to remote `{command}`; remote state is stored in a GitHub Actions variable"
+        ));
+    }
+    warnings
+}
+
+fn validate_remote_trust_if_configured(
+    repo_cfg: Option<&RepoConfig>,
+    explicit_user_config: Option<&Path>,
+    env: &dyn EnvLookup,
+) -> Result<(), CliError> {
+    let needs_approval = repo_cfg.is_some_and(RepoConfig::requires_remote_trust_approval);
+    if !needs_approval && explicit_user_config.is_none() {
+        return Ok(());
+    }
+    let user_cfg = load_optional_user_config(explicit_user_config, env)?;
+    if let Some(cfg) = repo_cfg {
+        cfg.validate_remote_trust(user_cfg.as_ref())?;
+    }
+    Ok(())
+}
+
+fn load_required_repo_config(
+    explicit: Option<&Path>,
+    worktree_root: &Path,
+) -> Result<RepoConfig, ConfigError> {
+    match explicit {
+        Some(path) => {
+            debug!(path = %path.display(), "loading explicit repository config");
+            RepoConfig::load(path)
+        }
+        None => {
+            let default_path = worktree_root.join(REPO_CONFIG_FILENAME);
+            debug!(path = %default_path.display(), "loading repository config");
+            RepoConfig::load(&default_path)
+        }
+    }
+}
+
+fn load_optional_repo_config(
+    explicit: Option<&Path>,
+    worktree_root: &Path,
+) -> Result<Option<RepoConfig>, ConfigError> {
+    match explicit {
+        Some(path) => {
+            debug!(path = %path.display(), "loading explicit repository config");
+            RepoConfig::load(path).map(Some)
+        }
+        None => {
+            let default_path = worktree_root.join(REPO_CONFIG_FILENAME);
+            match RepoConfig::load(&default_path) {
+                Ok(cfg) => {
+                    debug!(path = %default_path.display(), "loaded repository config");
+                    Ok(Some(cfg))
+                }
+                Err(ConfigError::NotFound { .. }) => {
+                    debug!(path = %default_path.display(), "no repository config found; using defaults");
+                    Ok(None)
+                }
+                Err(err) => Err(err),
+            }
+        }
+    }
+}
+
+fn build_remote_github_config(
+    repo_cfg: Option<&RepoConfig>,
+    clock: Arc<dyn Clock>,
+    #[cfg(any(test, feature = "test-support"))] overrides: Option<&TestEndpointOverrides>,
+) -> Result<ValidatedGitHubClientConfig, ValidationError> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(ov) = overrides
+        && ov.github_api_base_url.is_some()
+    {
+        return match repo_cfg {
+            Some(cfg) => cfg.build_github_client_config_with_loopback_for_tests(
+                ov.github_api_base_url.as_deref(),
+                clock,
+            ),
+            None => GitHubClientConfig::with_insecure_loopback_url_for_tests(
+                ov.github_api_base_url.as_deref().unwrap_or_default(),
+            )
+            .clock(clock)
+            .validate(),
+        };
+    }
+
+    match repo_cfg {
+        Some(cfg) => cfg.build_github_client_config(clock),
+        None => GitHubClientConfig::default().clock(clock).validate(),
+    }
+}
+
+fn build_remote_engine_config(
+    repo_cfg: &RepoConfig,
+    clock: Arc<dyn Clock>,
+    #[cfg(any(test, feature = "test-support"))] overrides: Option<&TestEndpointOverrides>,
+) -> Result<crate::pr::PrEngineConfig, ValidationError> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(ov) = overrides
+        && ov.greptile_api_base_url.is_some()
+    {
+        return repo_cfg.build_pr_engine_config_with_loopback_for_tests(
+            ov.greptile_api_base_url.as_deref(),
+            clock,
+        );
+    }
+
+    repo_cfg.build_pr_engine_config(clock)
+}
+
+fn build_remote_runtime_and_store(
+    repo: &RepoSlug,
+    variable_name: &str,
+    gh_cfg: &ValidatedGitHubClientConfig,
+    env: Arc<dyn EnvLookup>,
+    clock: Arc<dyn Clock>,
+) -> Result<(GithubActionsVarStore, PrRuntime), CliError> {
+    let read_token = read_github_token(env.as_ref(), GITHUB_READ_TOKEN_ENV)?;
+    let write_token = read_github_token(env.as_ref(), GITHUB_WRITE_TOKEN_ENV)?;
+    let github_read =
+        Arc::new(GitHubReadHttpClient::new(gh_cfg, &read_token).map_err(EngineError::from)?);
+    let github_write =
+        Arc::new(GitHubWriteHttpClient::new(gh_cfg, &write_token).map_err(EngineError::from)?);
+    let http = build_default_http_client().map_err(EngineError::from)?;
+    let store = GithubActionsVarStore::with_clock(
+        Arc::clone(&github_write) as Arc<dyn crate::github::GitHubWriteClient>,
+        repo.clone(),
+        variable_name,
+        clock,
+    )?;
+    let rt = PrRuntime {
+        github_read,
+        github_write,
+        http,
+        env,
+    };
+    Ok((store, rt))
+}
+
+fn read_github_token(env: &dyn EnvLookup, var_name: &'static str) -> Result<String, CliError> {
+    let Some(value) = env.get(var_name) else {
+        return Err(CliError::MissingAuthToken { env_var: var_name });
+    };
+    if value.trim().is_empty() {
+        return Err(CliError::MissingAuthToken { env_var: var_name });
+    }
+    if value.bytes().any(|b| (b < 0x20 && b != b'\t') || b >= 0x7F) {
+        return Err(CliError::Engine(EngineError::GitHub(
+            GitHubError::Unauthorized,
+        )));
+    }
+    Ok(value)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_remote_status_report(
+    repo: &RepoSlug,
+    variable_name: &str,
+    max_bytes: usize,
+    state_exists: bool,
+    state: &PrState,
+    repo_cfg: Option<&RepoConfig>,
+    findings: Vec<crate::config::detect::AutoReviewFinding>,
+    now: DateTime<Utc>,
+) -> RemoteStatusReport {
+    let mut configured: BTreeMap<ProviderName, &RepoProviderConfig> = BTreeMap::new();
+    let mut all_providers: BTreeSet<ProviderName> = state.providers.keys().cloned().collect();
+    let mut ordered_providers: Vec<ProviderName> = Vec::new();
+
+    if let Some(cfg) = repo_cfg {
+        for p in &cfg.providers {
+            let name = p.name().clone();
+            if all_providers.insert(name.clone()) || !configured.contains_key(&name) {
+                ordered_providers.push(name.clone());
+            }
+            configured.insert(name, p);
+        }
+    }
+    for name in all_providers {
+        if !configured.contains_key(&name) {
+            ordered_providers.push(name);
+        }
+    }
+
+    let mut providers = Vec::with_capacity(ordered_providers.len());
+    for name in ordered_providers {
+        let cfg_entry = configured.remove(&name);
+        let state_entry = state.providers.get(&name);
+        let limits = cfg_entry.map(RepoProviderConfig::quota_limits);
+        let reset_day = limits.map_or_else(ResetDay::default, |l| l.reset_day);
+
+        let (
+            hourly_count,
+            rolling_7d_count,
+            monthly_count,
+            monthly_window_start,
+            consecutive_timeouts,
+            cooldown_until,
+            cooldown_kind,
+            cooldown_reason,
+            exhausted_until,
+            exhausted_reason,
+            author_cooldowns,
+            last_dispatched_at,
+            last_succeeded_at,
+        ) = match state_entry {
+            Some(p) => {
+                let h = count_in_rolling_window(&p.dispatch_timestamps, now, ONE_HOUR);
+                let d7 = count_in_rolling_window(&p.dispatch_timestamps, now, SEVEN_DAYS);
+                let (m_count, m_start) = effective_monthly_display(
+                    p.monthly_window_start,
+                    p.monthly_count,
+                    now,
+                    reset_day,
+                );
+                let (cd_until, cd_kind, cd_reason) = p
+                    .cooldown_until
+                    .filter(|&u| truncate_seconds(u) > now)
+                    .map_or((None, None, None), |u| {
+                        (
+                            Some(truncate_seconds(u)),
+                            p.cooldown_kind,
+                            p.cooldown_reason.clone(),
+                        )
+                    });
+                let (ex_until, ex_reason) = p
+                    .exhausted_until
+                    .filter(|&u| truncate_seconds(u) > now)
+                    .map_or((None, None), |u| {
+                        (Some(truncate_seconds(u)), p.exhausted_reason.clone())
+                    });
+                let active_authors: BTreeMap<String, AuthorCooldown> = p
+                    .author_cooldowns
+                    .iter()
+                    .filter(|(_, ac)| truncate_seconds(ac.cooldown_until) > now)
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                (
+                    h,
+                    d7,
+                    m_count,
+                    m_start,
+                    p.consecutive_timeouts,
+                    cd_until,
+                    cd_kind,
+                    cd_reason,
+                    ex_until,
+                    ex_reason,
+                    active_authors,
+                    p.last_dispatched_at,
+                    p.last_succeeded_at,
+                )
+            }
+            None => (
+                0,
+                0,
+                0,
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                BTreeMap::new(),
+                None,
+                None,
+            ),
+        };
+
+        providers.push(RemoteProviderStatusEntry {
+            provider: name,
+            kind: cfg_entry.map(RepoProviderConfig::kind),
+            enabled: cfg_entry.map(RepoProviderConfig::enabled),
+            configured: cfg_entry.is_some(),
+            hourly_count,
+            hourly_cap: limits.and_then(|l| l.hourly_cap).map(NonZeroU32::get),
+            rolling_7d_count,
+            rolling_7d_cap: limits.and_then(|l| l.rolling_7d_cap).map(NonZeroU32::get),
+            monthly_count,
+            monthly_cap: limits.and_then(|l| l.monthly_cap).map(NonZeroU32::get),
+            monthly_window_start,
+            reset_day: limits.and_then(|l| l.monthly_cap.map(|_| l.reset_day)),
+            consecutive_timeouts,
+            cooldown_until,
+            cooldown_kind,
+            cooldown_reason,
+            exhausted_until,
+            exhausted_reason,
+            author_cooldowns,
+            last_dispatched_at,
+            last_succeeded_at,
+        });
+    }
+
+    let state_bytes = if state_exists {
+        state.to_json_bytes().map_or(0, |b| b.len())
+    } else {
+        0
+    };
+
+    RemoteStatusReport {
+        backend: GITHUB_VAR_BACKEND_NAME,
+        repo: repo.clone(),
+        variable_name: variable_name.to_owned(),
+        state_exists,
+        schema_version: if state_exists {
+            state.schema_version
+        } else {
+            PR_STATE_SCHEMA_VERSION
+        },
+        repository_id: state_exists.then_some(state.repository_id),
+        revision: if state_exists { state.revision } else { 0 },
+        updated_at: state_exists.then_some(truncate_seconds(state.updated_at)),
+        state_bytes,
+        max_bytes,
+        providers,
+        pending_dispatches: state.pending_dispatches.values().cloned().collect(),
+        findings,
+    }
 }
 
 /// Validates an explicitly supplied `--config` on local `status`/`reset` so
@@ -1204,7 +2160,8 @@ mod tests {
         assert!(Cli::try_parse_from_checked(["secondchair", "run", "-v", "-q"]).is_err());
         assert!(Cli::try_parse_from_checked(["secondchair"]).is_err());
         assert!(Cli::try_parse_from_checked(["secondchair", "dispatch"]).is_err());
-        assert!(Cli::try_parse_from_checked(["secondchair", "status", "--repo", "a/b"]).is_err());
+        assert!(Cli::try_parse_from_checked(["secondchair", "status", "--repo", "a/b"]).is_ok());
+        assert!(Cli::try_parse_from_checked(["secondchair", "init", "--force"]).is_ok());
         assert!(Cli::try_parse_from_checked(["secondchair", "reset", "--bucket", "none"]).is_err());
     }
 
@@ -1258,6 +2215,14 @@ mod tests {
             infer_json_and_command(to_os(&["secondchair", "--json", "reconcile", "--bogus"])),
             (true, "reconcile")
         );
+        assert_eq!(
+            infer_json_and_command(to_os(&["secondchair", "status", "--repo", "a/b", "--json"])),
+            (true, "status")
+        );
+        assert_eq!(
+            infer_json_and_command(to_os(&["secondchair", "init", "--json", "--bogus"])),
+            (true, "init")
+        );
         // Unrecognized first positional latches the subcommand slot.
         assert_eq!(
             infer_json_and_command(to_os(&["secondchair", "sync", "run", "--json"])),
@@ -1291,7 +2256,15 @@ mod tests {
             base: None,
             dry_run: false,
         });
-        let status_cmd = Commands::Status;
+        let status_cmd = Commands::Status(StatusArgs { repo: None });
+        let repo: RepoSlug = "acme/secondchair".parse().unwrap();
+        let remote_status_cmd = Commands::Status(StatusArgs {
+            repo: Some(repo.clone()),
+        });
+        let init_cmd = Commands::Init(InitArgs {
+            force: false,
+            no_workflow: false,
+        });
         let reset_cmd = Commands::Reset(ResetArgs {
             bucket: None,
             clear_reservations: false,
@@ -1299,7 +2272,6 @@ mod tests {
             provider: None,
             clear_pending: false,
         });
-        let repo: RepoSlug = "acme/secondchair".parse().unwrap();
         let pr = PrNumber::try_from(42).unwrap();
         let remote_reset = Commands::Reset(ResetArgs {
             bucket: None,
@@ -1370,6 +2342,29 @@ mod tests {
                 ..
             })
         ));
+        // Remote status is read-only both locally and in CI, and rejects file backend.
+        assert!(
+            check_backend_and_ci(&remote_status_cmd, StateBackendArg::Auto, &local_env).is_ok()
+        );
+        assert!(
+            check_backend_and_ci(
+                &remote_status_cmd,
+                StateBackendArg::GithubActionsVar,
+                &local_env
+            )
+            .is_ok()
+        );
+        assert!(check_backend_and_ci(&remote_status_cmd, StateBackendArg::Auto, &ci_env).is_ok());
+        assert!(matches!(
+            check_backend_and_ci(&remote_status_cmd, StateBackendArg::File, &local_env),
+            Err(ValidationError::UnsupportedBackendForCommand {
+                command: "status",
+                backend: "file",
+                ..
+            })
+        ));
+        assert!(check_backend_and_ci(&init_cmd, StateBackendArg::Auto, &local_env).is_ok());
+        assert!(check_backend_and_ci(&init_cmd, StateBackendArg::Auto, &ci_env).is_ok());
 
         // Remote writes outside CI fail with RemoteWriteRequiresCi (exit 2).
         for (cmd, expected) in [

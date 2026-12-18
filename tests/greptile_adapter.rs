@@ -1924,10 +1924,13 @@ async fn test_10_sentinel_redaction_across_outputs_state_and_tracing_logs() {
     let buf = SharedLogBuffer::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(buf.clone())
-        .with_max_level(tracing::Level::DEBUG)
+        .with_env_filter(tracing_subscriber::EnvFilter::new("secondchair=debug"))
         .with_ansi(false)
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    // Install process-wide so parallel tests in this binary cannot race
+    // thread-local callsite interest caching (matching `tests/github_client.rs`).
+    tracing::subscriber::set_global_default(subscriber)
+        .expect("no other test in greptile_adapter installs a global tracing subscriber");
 
     // Unvalidated config holding sentinel in URL and api_key_env.
     let mut bad_cfg = GreptileConfig::with_api_base_url(format!(
@@ -2172,7 +2175,10 @@ async fn test_10_sentinel_redaction_across_outputs_state_and_tracing_logs() {
         GreptileConfig::with_api_base_url(format!("user:{sentinel}@api.greptile.com"));
 
     let logs = buf.contents();
-    assert!(!logs.is_empty(), "expected tracing logs to be captured");
+    assert!(
+        logs.contains("secondchair::"),
+        "expected secondchair tracing diagnostics to be captured; got:\n{logs}"
+    );
     let combined = format!(
         "bad_cfg={bad_cfg:?}\nopaque_bad_cfg={opaque_bad_cfg:?}\n\
          cfg_ok={cfg_ok:?}\nadapter={adapter:?}\n\

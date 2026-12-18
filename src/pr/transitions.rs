@@ -19,7 +19,9 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
 
 use crate::error::StateError;
-use crate::pr::compact::{CompactionConfig, CompactionMode, compact_pr_state};
+use crate::pr::compact::{
+    CompactionConfig, CompactionMode, compact_pr_state, compact_pr_state_preserving,
+};
 use crate::pr::state::{
     AttemptLedgerEntry, AuthorCooldown, BaselineIds, LedgerTerminalState, PendingReceipt,
     PrProviderState, PrState, ReceiptTarget, classify_billing_inactive_reason,
@@ -1547,6 +1549,7 @@ pub fn reset_providers(
         }
     }
 
+    let mut protected_keys: BTreeSet<(PrNumber, CommitSha)> = BTreeSet::new();
     if options.clear_pending {
         let matching_prs: Vec<PrNumber> = next
             .pending_dispatches
@@ -1562,7 +1565,9 @@ pub fn reset_providers(
 
         for pr in matching_prs {
             if let Some(receipt) = next.pending_dispatches.remove(&pr) {
-                // Ensure the ledger entry exists so compaction retains the reset watermark.
+                // Ensure the ledger entry exists and stays protected during this
+                // save's compaction so the newly established watermark is never
+                // immediately pruned under tight `max_ledger_entries`.
                 upsert_ledger_attempt(
                     &mut next,
                     receipt.pr_number,
@@ -1571,6 +1576,7 @@ pub fn reset_providers(
                     receipt.attempt,
                     now_sec,
                 );
+                protected_keys.insert((receipt.pr_number, receipt.sha.clone()));
                 let key = ledger_key(receipt.pr_number, &receipt.sha);
                 let provider = next.providers.entry(receipt.provider.clone()).or_default();
                 let entry = provider.cleared_before_attempt.entry(key).or_insert(0);
@@ -1589,13 +1595,19 @@ pub fn reset_providers(
         });
     }
 
-    finalize_update(next, summary, CompactionMode::Standard, ctx)
+    finalize_update_preserving(
+        next,
+        summary,
+        CompactionMode::Standard,
+        &protected_keys,
+        ctx,
+    )
 }
 
 // --- Internal helpers ---
 
 fn finalize_update<T>(
-    mut next: PrState,
+    next: PrState,
     outcome: T,
     mode: CompactionMode,
     ctx: &TransitionContext<'_>,
@@ -1606,6 +1618,7 @@ fn finalize_update<T>(
             outcome,
         });
     }
+    let mut next = next;
     next.revision = next.revision.saturating_add(1);
     next.updated_at = truncate_seconds(ctx.now);
     compact_pr_state(
@@ -1614,6 +1627,35 @@ fn finalize_update<T>(
         ctx.compaction,
         mode,
         ctx.now,
+    )?;
+    Ok(StateUpdate {
+        next_state: Some(next),
+        outcome,
+    })
+}
+
+fn finalize_update_preserving<T>(
+    mut next: PrState,
+    outcome: T,
+    mode: CompactionMode,
+    protected_keys: &BTreeSet<(PrNumber, CommitSha)>,
+    ctx: &TransitionContext<'_>,
+) -> Result<StateUpdate<T>, StateError> {
+    if ctx.dry_run {
+        return Ok(StateUpdate {
+            next_state: None,
+            outcome,
+        });
+    }
+    next.revision = next.revision.saturating_add(1);
+    next.updated_at = truncate_seconds(ctx.now);
+    compact_pr_state_preserving(
+        &mut next,
+        ctx.configured_providers,
+        ctx.compaction,
+        mode,
+        ctx.now,
+        protected_keys,
     )?;
     Ok(StateUpdate {
         next_state: Some(next),
