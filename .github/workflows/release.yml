@@ -1,0 +1,207 @@
+name: Release
+
+# Builds static Linux musl tarballs, generates SHA256SUMS, attests build provenance,
+# and publishes an immutable GitHub Release (requires "Enable immutable releases"
+# to be turned on in repository Settings -> General -> Releases).
+# Does NOT publish to crates.io (`Cargo.toml` keeps `publish = false`).
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v6 # Node 24; pin to full commit SHA before release
+        with:
+          persist-credentials: false
+
+      - name: Verify tag matches Cargo.toml version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          tag_re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ ! "$RELEASE_TAG" =~ $tag_re ]]; then
+            echo "::error::release tag must match vX.Y.Z (with optional SemVer prerelease suffix)" >&2
+            exit 1
+          fi
+          in_package=0
+          crate_version=""
+          section_re='^[[:space:]]*\[([^]]+)\][[:space:]]*(#.*)?$'
+          version_re='^[[:space:]]*version[[:space:]]*=[[:space:]]*"([^"]+)"[[:space:]]*(#.*)?$'
+          while IFS= read -r line || [[ -n "$line" ]]; do
+            line="${line%$'\r'}"
+            if [[ "$line" =~ $section_re ]]; then
+              if [[ "${BASH_REMATCH[1]}" == "package" ]]; then
+                in_package=1
+              else
+                in_package=0
+              fi
+              continue
+            fi
+            if [[ "$in_package" -eq 1 && "$line" =~ $version_re ]]; then
+              crate_version="${BASH_REMATCH[1]}"
+              break
+            fi
+          done < Cargo.toml
+          if [[ -z "$crate_version" ]]; then
+            echo "::error::could not determine [package].version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [[ "v${crate_version}" != "$RELEASE_TAG" ]]; then
+            printf '::error::tag %s does not match Cargo.toml version v%s\n' "$RELEASE_TAG" "$crate_version" >&2
+            exit 1
+          fi
+
+      - name: Install musl toolchain
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools musl-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build static musl binary
+        env:
+          TARGET: ${{ matrix.target }}
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "$TARGET"
+
+      - name: Verify binary is statically linked
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bin="target/${TARGET}/release/secondchair"
+          test -x "$bin"
+          set +e
+          ldd_output="$(ldd "$bin" 2>&1)"
+          ldd_status=$?
+          set -e
+          printf '%s\n' "$ldd_output"
+          if ! printf '%s\n' "$ldd_output" | grep -Eiq 'not a dynamic executable|statically linked'; then
+            printf '::error::expected static binary for %s (ldd exited %s)\n' "$TARGET" "$ldd_status" >&2
+            exit 1
+          fi
+
+      - name: Package release tarball
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          stage="$(mktemp -d)"
+          trap 'rm -rf "$stage"' EXIT
+          mkdir -p dist
+          install -m 0755 "target/${TARGET}/release/secondchair" "${stage}/secondchair"
+          archive="dist/secondchair-${RELEASE_TAG}-${TARGET}.tar.gz"
+          tar --sort=name --owner=0 --group=0 --numeric-owner -czf "$archive" -C "$stage" secondchair
+          tar -tvzf "$archive"
+
+      - name: Upload release tarball
+        uses: actions/upload-artifact@v7 # Node 24; pin to full commit SHA before release
+        with:
+          name: secondchair-${{ matrix.target }}
+          path: dist/secondchair-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Attest and Publish Release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download release tarballs
+        uses: actions/download-artifact@v8 # Node 24; pin to full commit SHA before release
+        with:
+          pattern: secondchair-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate SHA256SUMS
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          cd dist
+          sha256sum \
+            "secondchair-${RELEASE_TAG}-x86_64-unknown-linux-musl.tar.gz" \
+            "secondchair-${RELEASE_TAG}-aarch64-unknown-linux-musl.tar.gz" \
+            > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4 # Node 24; pin to full commit SHA before release
+        with:
+          subject-path: dist/*
+
+      - name: Create draft release and upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          prerelease_args=()
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            prerelease_args+=(--prerelease)
+          fi
+          gh release create "$RELEASE_TAG" \
+            --repo "$REPO" \
+            --draft \
+            --verify-tag \
+            --title "$RELEASE_TAG" \
+            --generate-notes \
+            ${prerelease_args[@]+"${prerelease_args[@]}"} \
+            "dist/secondchair-${RELEASE_TAG}-x86_64-unknown-linux-musl.tar.gz" \
+            "dist/secondchair-${RELEASE_TAG}-aarch64-unknown-linux-musl.tar.gz" \
+            dist/SHA256SUMS
+
+      - name: Publish immutable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release edit "$RELEASE_TAG" \
+            --repo "$REPO" \
+            --draft=false

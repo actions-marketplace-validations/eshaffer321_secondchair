@@ -1,0 +1,36 @@
+# Minimal cargo-deny configuration aligned with `Cargo.toml` / `Cargo.lock` (`06 §4`).
+# Note: `secondchair` currently sets `publish = false` with no crate `license` field
+# (`AGENTS.md` §10), so private workspace license checks are skipped while every
+# third-party dependency is strictly checked against `licenses.allow`.
+
+[advisories]
+yanked = "deny"
+unmaintained = "workspace"
+ignore = []
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+  "Apache-2.0",
+  "BSD-3-Clause",
+  "CDLA-Permissive-2.0", # webpki-root-certs
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+]
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Required for the path-only self dev-dependency (`secondchair = { path = ".", features = ["test-support"] }`);
+# registry/git wildcards stay denied (`unknown-git = "deny"`, `allow-git = []`, `publish = false`).
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

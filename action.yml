@@ -1,0 +1,658 @@
+name: secondchair
+description: Stateful, quota-aware failover router for GitHub AI PR code reviewers
+
+inputs:
+  github-read-token:
+    description: GitHub token used for read-only REST API calls (including the Checks API) and attestation lookup.
+    required: false
+    default: ${{ github.token }}
+  github-write-token:
+    description: GitHub token with Variables (read/write) and Issues (read/write) permissions for state persistence and trigger comments.
+    required: true
+  event-name:
+    description: GitHub event name (typically github.event_name).
+    required: true
+  event-action:
+    description: GitHub event action (typically github.event.action). Required for pull_request and pull_request_target.
+    required: false
+    default: ""
+  pr-number:
+    description: Target pull request number (positive integer).
+    required: false
+    default: ""
+  commit-sha:
+    description: Target commit SHA (40- or 64-char lowercase hex) for check_run events without an attached PR number.
+    required: false
+    default: ""
+  dispatch-mode:
+    description: Mode for workflow_dispatch events (reconcile-all, dispatch, status, or reset).
+    required: false
+    default: ""
+  reset-provider:
+    description: Optional provider identifier for workflow_dispatch reset mode.
+    required: false
+    default: ""
+  reset-clear-pending:
+    description: When "true" in workflow_dispatch reset mode, also clear pending receipts and advance cleared_before_attempt.
+    required: false
+    default: "false"
+  allow-unattested-checksum:
+    description: When "true" and the gh CLI is absent, verify the downloaded tarball against a pinned non-symlink SHA256SUMS file in github.action_path (from a separate two-stage wrapper commit SHA) instead of failing closed. Never downloads SHA256SUMS from the release endpoint and never bypasses a failed gh attestation verification.
+    required: false
+    default: "false"
+  build-from-source:
+    description: When "true", compile secondchair from source inside github.action_path instead of downloading a prebuilt release binary.
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - id: resolve-binary
+      name: Download and verify prebuilt secondchair binary
+      if: inputs.build-from-source != 'true'
+      shell: bash
+      env:
+        BUILD_FROM_SOURCE: ${{ inputs.build-from-source }}
+        ALLOW_UNATTESTED_CHECKSUM: ${{ inputs.allow-unattested-checksum }}
+        ACTION_REPOSITORY: ${{ github.action_repository }}
+        ACTION_REF: ${{ github.action_ref }}
+        ACTION_PATH: ${{ github.action_path }}
+        SERVER_URL: ${{ github.server_url }}
+        GH_TOKEN: ${{ inputs.github-read-token }}
+        RUNNER_OS: ${{ runner.os }}
+        RUNNER_ARCH: ${{ runner.arch }}
+      run: |
+        set -euo pipefail
+        export LC_ALL=C
+
+        die() {
+          printf '::error::%s\n' "$1" >&2
+          exit 1
+        }
+
+        has_newline_or_cr() {
+          [[ "$1" == *$'\n'* || "$1" == *$'\r'* ]]
+        }
+
+        validate_repo_slug() {
+          local value="$1"
+          local label="$2"
+          local slug_re='^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'
+          if has_newline_or_cr "$value" || [[ ! "$value" =~ $slug_re ]]; then
+            die "invalid ${label}: expected owner/repo"
+          fi
+          local owner="${value%%/*}"
+          local name="${value#*/}"
+          if [[ "$owner" == "." || "$owner" == ".." || "$name" == "." || "$name" == ".." ]]; then
+            die "invalid ${label}: dot segments are not allowed"
+          fi
+        }
+
+        read_cargo_version() {
+          local manifest="${ACTION_PATH}/Cargo.toml"
+          if [[ -L "$manifest" || ! -f "$manifest" ]]; then
+            die "action Cargo.toml is missing or is a symlink"
+          fi
+          local in_package=0
+          local line=""
+          local version=""
+          local section_re='^[[:space:]]*\[([^]]+)\][[:space:]]*(#.*)?$'
+          local version_re='^[[:space:]]*version[[:space:]]*=[[:space:]]*"([^"]+)"[[:space:]]*(#.*)?$'
+          while IFS= read -r line || [[ -n "$line" ]]; do
+            line="${line%$'\r'}"
+            if [[ "$line" =~ $section_re ]]; then
+              if [[ "${BASH_REMATCH[1]}" == "package" ]]; then
+                in_package=1
+              else
+                in_package=0
+              fi
+              continue
+            fi
+            if [[ "$in_package" -eq 1 && "$line" =~ $version_re ]]; then
+              version="${BASH_REMATCH[1]}"
+              break
+            fi
+          done < "$manifest"
+
+          local semver_re='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ -z "$version" || ! "$version" =~ $semver_re ]]; then
+            die "failed to read valid [package].version from action Cargo.toml"
+          fi
+          printf '%s' "$version"
+        }
+
+        compute_sha256() {
+          local file="$1"
+          local digest=""
+          if command -v sha256sum >/dev/null 2>&1; then
+            digest="$(sha256sum "$file" | awk '{print $1}')"
+          elif command -v shasum >/dev/null 2>&1; then
+            digest="$(shasum -a 256 "$file" | awk '{print $1}')"
+          else
+            die "neither sha256sum nor shasum is installed; cannot verify SHA256SUMS"
+          fi
+          local hex_re='^[0-9a-f]{64}$'
+          if [[ ! "$digest" =~ $hex_re ]]; then
+            die "failed to compute valid SHA-256 digest"
+          fi
+          printf '%s' "$digest"
+        }
+
+        verify_sha256sums() {
+          local archive="$1"
+          local archive_name="$2"
+          local sums_file="$3"
+          local line=""
+          local expected=""
+          local matches=0
+          local line_re='^([0-9a-f]{64}) [ *](.+)$'
+
+          while IFS= read -r line || [[ -n "$line" ]]; do
+            line="${line%$'\r'}"
+            if [[ -z "$line" ]]; then
+              continue
+            fi
+            if [[ ! "$line" =~ $line_re ]]; then
+              die "malformed line in SHA256SUMS"
+            fi
+            local digest="${BASH_REMATCH[1]}"
+            local entry="${BASH_REMATCH[2]}"
+            if [[ "$entry" == "$archive_name" ]]; then
+              expected="$digest"
+              matches=$((matches + 1))
+            fi
+          done < "$sums_file"
+
+          if [[ "$matches" -ne 1 ]]; then
+            die "SHA256SUMS must contain exactly one entry for the requested archive"
+          fi
+
+          local actual
+          actual="$(compute_sha256 "$archive")"
+          if [[ "$actual" != "$expected" ]]; then
+            die "SHA-256 checksum mismatch for downloaded archive"
+          fi
+        }
+
+        inspect_archive_safety() {
+          local archive="$1"
+          local scratch="$2"
+          local expected_names="${scratch}/expected-names"
+          local actual_names="${scratch}/actual-names"
+          local verbose_listing="${scratch}/verbose-listing"
+
+          printf 'secondchair\n' > "$expected_names"
+          gzip -t "$archive" || die "downloaded archive failed gzip integrity check"
+          tar -tzf "$archive" > "$actual_names" || die "failed to list downloaded archive"
+
+          if ! cmp -s "$actual_names" "$expected_names"; then
+            die "release archive must contain strictly the single entry 'secondchair'"
+          fi
+
+          tar -tvzf "$archive" > "$verbose_listing" || die "failed to inspect downloaded archive metadata"
+
+          local line=""
+          local line_count=0
+          local verbose_line=""
+          while IFS= read -r line || [[ -n "$line" ]]; do
+            line_count=$((line_count + 1))
+            verbose_line="$line"
+          done < "$verbose_listing"
+
+          if [[ "$line_count" -ne 1 ]]; then
+            die "release archive metadata must describe exactly one entry"
+          fi
+
+          # Require a plain regular file without setuid/setgid/sticky bits, ACL markers, or link targets.
+          local mode_re='^-[rwx-]{9}[[:space:]]+.*[[:space:]]secondchair$'
+          if [[ ! "$verbose_line" =~ $mode_re ]]; then
+            die "release archive entry is not a safe plain regular file"
+          fi
+        }
+
+        download_https() {
+          local url="$1"
+          local dest="$2"
+          if ! command -v curl >/dev/null 2>&1; then
+            die "curl is required to download prebuilt release artifacts"
+          fi
+          curl \
+            --proto '=https' \
+            --proto-redir '=https' \
+            --tlsv1.2 \
+            --fail \
+            --silent \
+            --show-error \
+            --location \
+            --max-redirs 5 \
+            --connect-timeout 15 \
+            --max-time 120 \
+            --retry 3 \
+            --output "$dest" \
+            "$url"
+        }
+
+        if [[ "$BUILD_FROM_SOURCE" != "false" ]]; then
+          die "invalid build-from-source input: expected 'true' or 'false'"
+        fi
+        if [[ "$ALLOW_UNATTESTED_CHECKSUM" != "true" && "$ALLOW_UNATTESTED_CHECKSUM" != "false" ]]; then
+          die "invalid allow-unattested-checksum input: expected 'true' or 'false'"
+        fi
+
+        if [[ -z "${RUNNER_TEMP:-}" || ! -d "$RUNNER_TEMP" || -z "${RUNNER_TEMP%/}" ]] || has_newline_or_cr "$RUNNER_TEMP"; then
+          die "RUNNER_TEMP must be set to a valid directory without control characters"
+        fi
+        if [[ -z "${GITHUB_OUTPUT:-}" || -L "$GITHUB_OUTPUT" ]] || has_newline_or_cr "$GITHUB_OUTPUT"; then
+          die "GITHUB_OUTPUT must be set to a non-symlink file path"
+        fi
+        if [[ -z "${ACTION_PATH:-}" || ! -d "$ACTION_PATH" ]]; then
+          die "github.action_path must point to an existing directory"
+        fi
+
+        case "${RUNNER_OS}:${RUNNER_ARCH}" in
+          Linux:X64)
+            target="x86_64-unknown-linux-musl"
+            ;;
+          Linux:ARM64)
+            target="aarch64-unknown-linux-musl"
+            ;;
+          *)
+            die "unsupported runner platform for prebuilt binary; only Linux X64 and ARM64 are shipped in v0.1 (set build-from-source: 'true' to compile locally)"
+            ;;
+        esac
+
+        if [[ -z "${ACTION_REPOSITORY:-}" || -z "${ACTION_REF:-}" ]]; then
+          die "prebuilt binary download requires a remote pinned action repository and ref (set build-from-source: 'true' for local actions)"
+        fi
+        validate_repo_slug "$ACTION_REPOSITORY" "github.action_repository"
+
+        server_url="${SERVER_URL:-https://github.com}"
+        server_url="${server_url%/}"
+        server_re='^https://([A-Za-z0-9.-]+)(:[0-9]{1,5})?$'
+        if has_newline_or_cr "$server_url" || [[ ! "$server_url" =~ $server_re ]]; then
+          die "invalid github.server_url: expected an https:// host origin"
+        fi
+        server_host="${BASH_REMATCH[1]}"
+        if [[ "$server_host" == *".."* || "$server_host" == .* || "$server_host" == *. ]]; then
+          die "invalid github.server_url: malformed host"
+        fi
+
+        sha_re='^([0-9a-f]{40}|[0-9a-f]{64})$'
+        tag_re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+        ref_is_sha=0
+        release_tag=""
+        pinned_digest=""
+        if has_newline_or_cr "$ACTION_REF"; then
+          die "invalid github.action_ref"
+        elif [[ "$ACTION_REF" =~ $sha_re ]]; then
+          ref_is_sha=1
+          pinned_digest="$ACTION_REF"
+          crate_version="$(read_cargo_version)"
+          release_tag="v${crate_version}"
+        elif [[ "$ACTION_REF" =~ $tag_re ]]; then
+          release_tag="$ACTION_REF"
+        else
+          die "github.action_ref must be a full lowercase commit SHA or release tag vX.Y.Z (set build-from-source: 'true' for branch refs)"
+        fi
+
+        has_gh=0
+        if command -v gh >/dev/null 2>&1; then
+          has_gh=1
+        fi
+        local_sums="${ACTION_PATH}/SHA256SUMS"
+        if [[ "$has_gh" -eq 0 ]]; then
+          if [[ "$ALLOW_UNATTESTED_CHECKSUM" != "true" ]]; then
+            die "gh CLI is not installed; refusing to extract unverified release tarball (install gh, set allow-unattested-checksum: 'true' with a pinned SHA256SUMS in github.action_path, or set build-from-source: 'true')"
+          fi
+          if [[ -L "$local_sums" || ! -f "$local_sums" ]]; then
+            die "allow-unattested-checksum requires a pinned regular non-symlink SHA256SUMS file in github.action_path (from a separate two-stage wrapper commit SHA); refusing to trust an unattested checksum from the release endpoint"
+          fi
+        else
+          if [[ "$server_url" != "https://github.com" ]]; then
+            die "gh attestation verification only supports https://github.com in v0.1 (use allow-unattested-checksum: 'true' with a pinned SHA256SUMS commit SHA or build-from-source: 'true' on other hosts)"
+          fi
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            die "github-read-token is required for gh attestation verification"
+          fi
+        fi
+
+        runner_temp="${RUNNER_TEMP%/}"
+        stage_dir="$(mktemp -d "${runner_temp}/secondchair-stage.XXXXXX")"
+        trap 'rm -rf "$stage_dir"' EXIT
+
+        archive_name="secondchair-${release_tag}-${target}.tar.gz"
+        release_base_url="${server_url}/${ACTION_REPOSITORY}/releases/download/${release_tag}"
+        archive_path="${stage_dir}/${archive_name}"
+
+        download_https "${release_base_url}/${archive_name}" "$archive_path"
+
+        if [[ "$has_gh" -eq 1 ]]; then
+          unset GH_HOST GH_ENTERPRISE_TOKEN
+          signer_workflow="${ACTION_REPOSITORY}/.github/workflows/release.yml"
+          source_digest="$pinned_digest"
+          verify_extra_args=()
+          if [[ "$ref_is_sha" -eq 0 ]]; then
+            source_digest="$(gh api --hostname github.com "repos/${ACTION_REPOSITORY}/commits/${release_tag}" --jq '.sha')"
+            if has_newline_or_cr "$source_digest" || [[ ! "$source_digest" =~ $sha_re ]]; then
+              die "failed to resolve valid commit SHA for release tag"
+            fi
+            verify_extra_args+=(--source-ref "refs/tags/${release_tag}")
+          fi
+
+          gh attestation verify "$archive_path" \
+            --hostname github.com \
+            --repo "$ACTION_REPOSITORY" \
+            --signer-workflow "$signer_workflow" \
+            --source-digest "$source_digest" \
+            ${verify_extra_args[@]+"${verify_extra_args[@]}"}
+        else
+          if [[ -L "$local_sums" || ! -f "$local_sums" ]]; then
+            die "SHA256SUMS in action path must be a regular non-symlink file"
+          fi
+          printf '::warning::gh CLI is missing; verifying %s against pinned action SHA256SUMS without attestation (allow-unattested-checksum=true).\n' "$archive_name" >&2
+          verify_sha256sums "$archive_path" "$archive_name" "$local_sums"
+        fi
+
+        inspect_archive_safety "$archive_path" "$stage_dir"
+
+        extract_dir="${stage_dir}/extract"
+        mkdir -p "$extract_dir"
+        tar --no-same-owner --no-same-permissions -xzf "$archive_path" -C "$extract_dir" secondchair
+
+        extracted_bin="${extract_dir}/secondchair"
+        if [[ -L "$extracted_bin" || ! -f "$extracted_bin" ]]; then
+          die "extracted secondchair artifact is missing or is not a regular file"
+        fi
+        extracted_count="$(find "$extract_dir" -mindepth 1 | wc -l | tr -d '[:space:]')"
+        if [[ "$extracted_count" -ne 1 ]]; then
+          die "unexpected extra files found after extracting release archive"
+        fi
+
+        bin_dir="${runner_temp}/secondchair-bin"
+        if [[ -L "$bin_dir" ]]; then
+          die "destination binary directory is a symlink"
+        fi
+        mkdir -p "$bin_dir"
+        bin_path="${bin_dir}/secondchair"
+        if [[ -L "$bin_path" || -d "$bin_path" ]]; then
+          die "destination binary path is a symlink or directory"
+        fi
+        chmod 0755 "$extracted_bin"
+        mv -f "$extracted_bin" "$bin_path"
+
+        printf 'binary=%s\n' "$bin_path" >> "$GITHUB_OUTPUT"
+
+    - id: build-binary
+      name: Build secondchair from source
+      if: inputs.build-from-source == 'true'
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        export LC_ALL=C
+
+        die() {
+          printf '::error::%s\n' "$1" >&2
+          exit 1
+        }
+
+        canon_dir() {
+          (cd -P -- "$1" && pwd -P)
+        }
+
+        is_same_or_under() {
+          local child="$1"
+          local parent="$2"
+          [[ "$parent" == "/" || "$child" == "$parent" || "$child" == "${parent}/"* ]]
+        }
+
+        if [[ -z "${RUNNER_TEMP:-}" || ! -d "$RUNNER_TEMP" || -z "${RUNNER_TEMP%/}" || "$RUNNER_TEMP" == *$'\n'* || "$RUNNER_TEMP" == *$'\r'* ]]; then
+          die "RUNNER_TEMP must be set to a valid directory without control characters"
+        fi
+        if [[ -z "${GITHUB_OUTPUT:-}" || -L "$GITHUB_OUTPUT" || "$GITHUB_OUTPUT" == *$'\n'* || "$GITHUB_OUTPUT" == *$'\r'* ]]; then
+          die "GITHUB_OUTPUT must be set to a non-symlink file path"
+        fi
+        if ! command -v cargo >/dev/null 2>&1; then
+          die "build-from-source requires cargo (Rust 1.89+) on PATH"
+        fi
+
+        # If this action is invoked from a checkout inside GITHUB_WORKSPACE (e.g.
+        # `uses: ./` or `uses: ./.github/actions/secondchair`), Cargo's ancestor
+        # config search would still read `$GITHUB_WORKSPACE/.cargo/config.toml`.
+        # Stage only the crate manifest, lockfile, and `src/` under RUNNER_TEMP.
+        if [[ -n "${GITHUB_WORKSPACE:-}" && -d "$GITHUB_WORKSPACE" ]]; then
+          action_dir_canon="$(canon_dir ".")"
+          workspace_canon="$(canon_dir "$GITHUB_WORKSPACE")"
+          runner_temp_canon="$(canon_dir "$RUNNER_TEMP")"
+          if is_same_or_under "$action_dir_canon" "$workspace_canon"; then
+            if is_same_or_under "$runner_temp_canon" "$workspace_canon"; then
+              die "RUNNER_TEMP must not reside inside GITHUB_WORKSPACE when building a local action from source"
+            fi
+            src_stage="$(mktemp -d "${RUNNER_TEMP%/}/secondchair-src.XXXXXX")"
+            trap 'rm -rf "$src_stage"' EXIT
+            for item in Cargo.toml Cargo.lock; do
+              if [[ -L "$item" || ! -f "$item" ]]; then
+                die "action ${item} is missing or is a symlink"
+              fi
+              cp -P "$item" "${src_stage}/${item}"
+            done
+            if [[ -L "src" || ! -d "src" ]]; then
+              die "action src directory is missing or is a symlink"
+            fi
+            cp -RP "src" "${src_stage}/src"
+            if [[ -n "$(find "$src_stage" -type l)" ]]; then
+              die "action source tree must not contain symlinks when staged from workspace"
+            fi
+            cd "$src_stage"
+          fi
+
+          # Also redirect CARGO_HOME if it is relative or resolves inside GITHUB_WORKSPACE
+          # (e.g. `CARGO_HOME=$GITHUB_WORKSPACE/.cargo`), while keeping valid
+          # runner-level Cargo caches outside the workspace intact.
+          effective_cargo_home="${CARGO_HOME:-${HOME:+${HOME%/}/.cargo}}"
+          redirect_cargo_home=0
+          if [[ -n "$effective_cargo_home" && "$effective_cargo_home" != /* ]]; then
+            redirect_cargo_home=1
+          elif [[ -n "$effective_cargo_home" && ( -e "$effective_cargo_home" || -L "$effective_cargo_home" ) ]]; then
+            cargo_home_canon="$(canon_dir "$effective_cargo_home" 2>/dev/null || true)"
+            if [[ -z "$cargo_home_canon" ]] || is_same_or_under "$cargo_home_canon" "$workspace_canon"; then
+              redirect_cargo_home=1
+            fi
+          fi
+          if [[ "$redirect_cargo_home" -eq 1 ]]; then
+            if is_same_or_under "$runner_temp_canon" "$workspace_canon"; then
+              die "RUNNER_TEMP must not reside inside GITHUB_WORKSPACE when isolating CARGO_HOME"
+            fi
+            export CARGO_HOME="${RUNNER_TEMP%/}/secondchair-cargo-home"
+          fi
+        fi
+
+        # Clear caller Cargo/rustc overrides so `CARGO_BUILD_TARGET` cannot redirect the
+        # output path (or cross-compile an unrunnable binary) and wrapper/flag overrides
+        # cannot alter compilation of the action binary.
+        unset CARGO_BUILD_TARGET CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER \
+          CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_BUILD_DIR \
+          CARGO_ENCODED_RUSTFLAGS RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTFLAGS
+
+        cargo build --release --locked --target-dir "$RUNNER_TEMP/secondchair-target"
+
+        bin_path="${RUNNER_TEMP%/}/secondchair-target/release/secondchair"
+        if [[ -L "$bin_path" || ! -f "$bin_path" || ! -x "$bin_path" ]]; then
+          die "compiled secondchair binary is missing or not executable"
+        fi
+
+        printf 'binary=%s\n' "$bin_path" >> "$GITHUB_OUTPUT"
+
+    - id: run-secondchair
+      name: Run secondchair
+      shell: bash
+      env:
+        SECONDCHAIR_BIN: ${{ steps.resolve-binary.outputs.binary || steps.build-binary.outputs.binary }}
+        GITHUB_TOKEN: ${{ inputs.github-read-token }}
+        SECONDCHAIR_GITHUB_TOKEN: ${{ inputs.github-write-token }}
+        SC_REPO: ${{ github.repository }}
+        SC_EVENT_NAME: ${{ inputs.event-name }}
+        SC_EVENT_ACTION: ${{ inputs.event-action }}
+        SC_PR_NUMBER: ${{ inputs.pr-number }}
+        SC_COMMIT_SHA: ${{ inputs.commit-sha }}
+        SC_DISPATCH_MODE: ${{ inputs.dispatch-mode }}
+        SC_RESET_PROVIDER: ${{ inputs.reset-provider }}
+        SC_RESET_CLEAR_PENDING: ${{ inputs.reset-clear-pending }}
+      run: |
+        set -euo pipefail
+        export LC_ALL=C
+
+        die() {
+          printf '::error::%s\n' "$1" >&2
+          exit 1
+        }
+
+        has_newline_or_cr() {
+          [[ "$1" == *$'\n'* || "$1" == *$'\r'* ]]
+        }
+
+        require_repo() {
+          local value="$1"
+          local slug_re='^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'
+          if has_newline_or_cr "$value" || [[ ! "$value" =~ $slug_re ]]; then
+            die "invalid github.repository: expected owner/repo"
+          fi
+          local owner="${value%%/*}"
+          local name="${value#*/}"
+          if [[ "$owner" == "." || "$owner" == ".." || "$name" == "." || "$name" == ".." ]]; then
+            die "invalid github.repository: dot segments are not allowed"
+          fi
+        }
+
+        require_pr_number() {
+          local value="$1"
+          local pr_re='^[1-9][0-9]*$'
+          if [[ -z "$value" ]] || has_newline_or_cr "$value" || [[ ! "$value" =~ $pr_re ]]; then
+            die "invalid or missing pr-number: expected positive integer"
+          fi
+        }
+
+        require_commit_sha() {
+          local value="$1"
+          local sha_re='^([0-9a-f]{40}|[0-9a-f]{64})$'
+          if [[ -z "$value" ]] || has_newline_or_cr "$value" || [[ ! "$value" =~ $sha_re ]]; then
+            die "invalid or missing commit-sha: expected 40- or 64-character lowercase hex SHA"
+          fi
+        }
+
+        require_event_action() {
+          local value="$1"
+          local action_re='^[a-z][a-z0-9_]{0,63}$'
+          if [[ -z "$value" ]] || has_newline_or_cr "$value" || [[ ! "$value" =~ $action_re ]]; then
+            die "invalid or missing event-action"
+          fi
+        }
+
+        require_provider_name() {
+          local value="$1"
+          local provider_re='^[a-z0-9][a-z0-9_-]{0,62}$'
+          if [[ -z "$value" || "$value" == "none" ]] || has_newline_or_cr "$value" || [[ ! "$value" =~ $provider_re ]]; then
+            die "invalid reset-provider: expected lowercase provider identifier (excluding 'none')"
+          fi
+        }
+
+        require_read_token() {
+          if [[ -z "${GITHUB_TOKEN:-}" ]]; then
+            die "missing required github-read-token"
+          fi
+        }
+
+        require_write_token() {
+          if [[ -z "${SECONDCHAIR_GITHUB_TOKEN:-}" ]]; then
+            die "missing required github-write-token"
+          fi
+        }
+
+        if [[ -z "${SECONDCHAIR_BIN:-}" || -L "$SECONDCHAIR_BIN" || ! -f "$SECONDCHAIR_BIN" || ! -x "$SECONDCHAIR_BIN" ]]; then
+          die "secondchair binary path is missing, a symlink, or not executable"
+        fi
+
+        require_repo "${SC_REPO:-}"
+        require_write_token
+
+        if has_newline_or_cr "${SC_EVENT_NAME:-}"; then
+          die "invalid event-name"
+        fi
+
+        args=()
+        case "${SC_EVENT_NAME:-}" in
+          pull_request|pull_request_target)
+            require_read_token
+            require_pr_number "${SC_PR_NUMBER:-}"
+            require_event_action "${SC_EVENT_ACTION:-}"
+            args=(dispatch --repo "$SC_REPO" --pr "$SC_PR_NUMBER" --event-action "$SC_EVENT_ACTION")
+            ;;
+          issue_comment|pull_request_review)
+            require_read_token
+            require_pr_number "${SC_PR_NUMBER:-}"
+            args=(reconcile --repo "$SC_REPO" --pr "$SC_PR_NUMBER")
+            ;;
+          check_run)
+            require_read_token
+            if [[ -n "${SC_PR_NUMBER:-}" ]]; then
+              require_pr_number "$SC_PR_NUMBER"
+              args=(reconcile --repo "$SC_REPO" --pr "$SC_PR_NUMBER")
+            elif [[ -n "${SC_COMMIT_SHA:-}" ]]; then
+              require_commit_sha "$SC_COMMIT_SHA"
+              args=(reconcile --repo "$SC_REPO" --sha "$SC_COMMIT_SHA")
+            else
+              die "check_run event requires pr-number or commit-sha"
+            fi
+            ;;
+          schedule)
+            require_read_token
+            args=(reconcile --repo "$SC_REPO" --all-pending)
+            ;;
+          workflow_dispatch)
+            if has_newline_or_cr "${SC_DISPATCH_MODE:-}"; then
+              die "invalid dispatch-mode"
+            fi
+            case "${SC_DISPATCH_MODE:-}" in
+              reconcile-all)
+                require_read_token
+                args=(reconcile --repo "$SC_REPO" --all-pending)
+                ;;
+              dispatch)
+                require_read_token
+                require_pr_number "${SC_PR_NUMBER:-}"
+                # Omit --event-action so workflow_dispatch performs a manual dispatch.
+                args=(dispatch --repo "$SC_REPO" --pr "$SC_PR_NUMBER")
+                ;;
+              status)
+                args=(status --repo "$SC_REPO")
+                ;;
+              reset)
+                args=(reset --repo "$SC_REPO")
+                if [[ -n "${SC_RESET_PROVIDER:-}" ]]; then
+                  require_provider_name "$SC_RESET_PROVIDER"
+                  args+=(--provider "$SC_RESET_PROVIDER")
+                fi
+                clear_pending="${SC_RESET_CLEAR_PENDING:-false}"
+                case "$clear_pending" in
+                  ""|false)
+                    ;;
+                  true)
+                    args+=(--clear-pending)
+                    ;;
+                  *)
+                    die "invalid reset-clear-pending: expected 'true' or 'false'"
+                    ;;
+                esac
+                ;;
+              *)
+                die "unsupported dispatch-mode: expected one of reconcile-all, dispatch, status, reset"
+                ;;
+            esac
+            ;;
+          *)
+            die "unsupported event-name"
+            ;;
+        esac
+
+        exec "$SECONDCHAIR_BIN" "${args[@]}"

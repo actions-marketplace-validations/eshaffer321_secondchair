@@ -6,13 +6,19 @@ Repository guidance for coding agents and contributors working on `secondchair`.
 
 The architecture is locked in `docs/design/` (see [`docs/design/00-overview.md`](docs/design/00-overview.md) through [`docs/design/06-roadmap-and-verification.md`](docs/design/06-roadmap-and-verification.md)). Implement work in the behavior-sized slices defined in `docs/design/06-roadmap-and-verification.md` without pulling later-milestone scope forward.
 
-### Current Status (Slice 1B.5 — Milestone 1A Complete, M1B In Progress)
+### Current Status (Slice 1B.6 Offline Complete — Milestone 1A Complete, M1B Live Canary Pending)
 
-Milestone 1A (Slices 1A.1–1A.4), **Slice 1B.1** (pure PR state, deterministic 4-step compaction, and pure PR state-machine transitions), **Slice 1B.2** (dual-token GitHub REST client, `GithubActionsVarStore`, exclusive-CI-writer guard, markers, `probe_helpers`, and `duration` parser), **Slice 1B.3** (`EngineError`, struct-driven PR engine config/skip-rule/marker-trust helpers, `dispatch`, `reconcile`, and the `coderabbit` comment-only adapter), **Slice 1B.4** (the struct-driven `greptile` REST API v1 adapter in `src/pr/greptile.rs`), and **Slice 1B.5** (full `.secondchair.toml` PR schema parsing/validation, read-only native auto-review detector in `src/config/detect.rs`, `secondchair init` workflow generator in `src/cli/init.rs`, and full remote PR CLI commands `status --repo`, `dispatch`, `reconcile`, `reset --repo`, `init`) are implemented:
+Milestone 1A (Slices 1A.1–1A.4), **Slice 1B.1** (pure PR state, deterministic 4-step compaction, and pure PR state-machine transitions), **Slice 1B.2** (dual-token GitHub REST client, `GithubActionsVarStore`, exclusive-CI-writer guard, markers, `probe_helpers`, and `duration` parser), **Slice 1B.3** (`EngineError`, struct-driven PR engine config/skip-rule/marker-trust helpers, `dispatch`, `reconcile`, and the `coderabbit` comment-only adapter), **Slice 1B.4** (the struct-driven `greptile` REST API v1 adapter in `src/pr/greptile.rs`), **Slice 1B.5** (full `.secondchair.toml` PR schema parsing/validation, read-only native auto-review detector in `src/config/detect.rs`, `secondchair init` workflow generator in `src/cli/init.rs`, and full remote PR CLI commands `status --repo`, `dispatch`, `reconcile`, `reset --repo`, `init`), and the **Slice 1B.6 offline deliverables** (`action.yml` composite action, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `deny.toml`, `CHANGELOG.md`, and offline verification tests in `tests/action_and_workflows.rs`) are implemented:
 
 ```text
 Cargo.toml                  # edition = "2024", rust-version = "1.89", [lints]; reqwest 0.13 (rustls, query, no default features); dev-only proptest + wiremock
 clippy.toml                 # disallows std::collections::{HashMap,HashSet}
+deny.toml                   # (1B.6) Minimal cargo-deny policy (advisories, SPDX license allowlist, private.ignore = true, wildcards/sources)
+action.yml                  # (1B.6) Composite GitHub Action (`shell: bash`, zero `${{` in `run:`, musl download + `gh attestation verify`, archive safety, `github.action_path` source fallback, event routing)
+CHANGELOG.md                # (1B.6) Release changelog (draft `[Unreleased]` / `v0.1.0` marking live canary & M0.1–M0.3 pending; `v0.1.0-alpha.1`)
+.github/workflows/
+  ci.yml                    # (1B.6) CI gates (push main, all PRs, workflow_dispatch): fmt, clippy, test, MSRV 1.89 check, cargo deny --locked check
+  release.yml               # (1B.6) `v*` tag workflow: static x86_64/aarch64 musl builds, `ldd` check, SHA256SUMS, `actions/attest-build-provenance@v4`, draft-then-publish immutable GitHub Release
 src/
   lib.rs                    # #![forbid(unsafe_code)]; internal-only library target
   main.rs                   # Thin entrypoint: clap parse, stderr tracing init, SIGINT/SIGTERM teardown, exit codes
@@ -61,9 +67,10 @@ tests/
   github_client.rs          # (1B.2) wiremock GitHub REST client, `GithubActionsVarStore`, redirect/Link origin, retry, redaction, marker, `probe_helpers`, & `duration` tests
   pr_engine.rs              # (1B.3) wiremock PR dispatch/reconcile/CodeRabbit integration tests (provisional/synthetic payloads, M0.1–M0.3 still UNVERIFIED)
   greptile_adapter.rs       # (1B.4) wiremock Greptile adapter & end-to-end dispatch/reconcile/cascade integration tests (provisional/synthetic payloads, M0.3 still UNVERIFIED)
+  action_and_workflows.rs   # (1B.6) Offline action.yml, workflow, deny.toml, init-contract, archive-safety, source-fallback isolation, and event-routing tests
 ```
 
-Because local subprocesses run in their own Unix process group (`process_group(0)`), `src/main.rs` registers `SIGINT`/`SIGTERM` handlers (via `tokio::signal`, or Ctrl-C elsewhere) before execution and drops the in-flight future on termination so `ProcessGroupGuard` kills the active process group before exiting (`130`/`143`). Remaining M1B deliverables (`action.yml`, release workflows, live canary, and `M0.1–M0.3` verification) belong to Slice 1B.6; `cubic`/`sourcery` belong to Milestone 2; and the config compiler (`src/compiler/`, `sync`) belongs to Milestone 3.
+Because local subprocesses run in their own Unix process group (`process_group(0)`), `src/main.rs` registers `SIGINT`/`SIGTERM` handlers (via `tokio::signal`, or Ctrl-C elsewhere) before execution and drops the in-flight future on termination so `ProcessGroupGuard` kills the active process group before exiting (`130`/`143`). Remaining M1B deliverables before tagging `v0.1.0` are live-only (the ~1-week sandbox canary, `M0.1–M0.3` / `M0.5–M0.7` verification and ledger update in `docs/design/05-adrs-and-open-questions.md`, pinning third-party workflow actions to full SHAs, and enabling GitHub immutable releases); `cubic`/`sourcery` belong to Milestone 2; and the config compiler (`src/compiler/`, `sync`) belongs to Milestone 3.
 
 ## Non-Negotiable Invariants
 
