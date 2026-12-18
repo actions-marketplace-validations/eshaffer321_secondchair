@@ -1,0 +1,1920 @@
+//! REST API v1 Greptile remote PR adapter (`04 §3.2`, `02 §3–§4`).
+//!
+//! Triggers reviews via `POST /v1/code-reviews` (optionally resolving
+//! `repositoryId` first via `GET /v1/repositories?remoteUrl=github.com/<repo>`),
+//! polls solely via `GET /v1/code-reviews/{id}` (zero GitHub list endpoints),
+//! and probes strictly against `evidence.remote_poll` without duplicating
+//! state-machine transition logic.
+//!
+//! # Provisional shapes & templates (M0.3)
+//!
+//! Live Milestone 0 empirical items (`M0.1`–`M0.3` in
+//! `docs/design/05-adrs-and-open-questions.md` §3) remain `UNVERIFIED`. The
+//! `GET /v1/repositories` wrapper shapes, structured HTTP `403` error
+//! codes/fields, and anchored `FAILED` `failureReason` prefixes below are
+//! provisional and should be calibrated against captured M0.3 sandbox fixtures
+//! once collected.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::marker::PhantomData;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, RETRY_AFTER, USER_AGENT};
+use reqwest::{Response, StatusCode, Url};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use tracing::debug;
+
+use crate::clock::{Clock, SystemClock};
+use crate::config::validate::is_valid_env_var_name;
+use crate::env::EnvLookup;
+use crate::error::ValidationError;
+#[cfg(any(test, feature = "test-support"))]
+use crate::github::client::parse_base_url_with_loopback;
+use crate::github::client::{
+    GITHUB_USER_AGENT, RedactedAuthHeader, append_url_segments, decode_json_bounded,
+    parse_base_url, redact_url_for_debug, same_origin,
+};
+use crate::github::retry::parse_retry_after;
+use crate::pr::duration::parse_human_duration;
+use crate::pr::probe_helpers::{first_non_empty_line, matches_anchored_prefix};
+use crate::pr::state::{PendingReceipt, classify_quota_reason, is_valid_remote_review_id};
+use crate::pr::{
+    AttemptDisposition, EvidenceRequirements, PrAdapter, PrDispatchContext, PrEvidence, PrRuntime,
+    ProbeVerdict, RemotePollPayload, RemotePollState, TriggerResult, validate_single_line_field,
+};
+use crate::types::{LimitScope, ProviderKind, ProviderName, TriggerMode};
+
+/// Default Greptile REST API v1 base URL (`02 §3`, `04 §3.2`).
+pub const DEFAULT_GREPTILE_API_BASE_URL: &str = "https://api.greptile.com";
+
+/// Default environment variable name holding the Greptile API key (`02 §3`, `04 §3.2`).
+pub const DEFAULT_GREPTILE_API_KEY_ENV: &str = "GREPTILE_API_KEY";
+
+/// Default Greptile GitHub bot login (`02 §4`).
+pub const DEFAULT_GREPTILE_BOT_LOGIN: &str = "greptile-apps[bot]";
+
+/// Default Greptile GitHub App slug (`02 §4`).
+pub const DEFAULT_GREPTILE_APP_SLUG: &str = "greptile-apps";
+
+const ACCEPT_JSON: &str = "application/json";
+const MAX_ERROR_CODE_LEN: usize = 128;
+
+/// Provisional anchored first-non-empty-line prefixes for Greptile `FAILED`
+/// `failureReason` values indicating billing-cycle quota exhaustion
+/// (M0.3 calibration pending; `05 §3`).
+///
+/// Checked before [`PROVISIONAL_RATE_LIMIT_FAILURE_PREFIXES`] so specific
+/// billing-cycle strings map to [`LimitScope::BillingCycle`].
+const PROVISIONAL_BILLING_QUOTA_FAILURE_PREFIXES: &[&str] = &[
+    "CREDITS_EXHAUSTED",
+    "FREE_PLAN_LIMIT_REACHED",
+    "OPEN_SOURCE_LIMIT_REACHED",
+    "SPEND_LIMIT_REACHED",
+    "BILLING_CYCLE_EXHAUSTED",
+    "Monthly quota exceeded",
+    "Monthly limit reached",
+    "Credits exhausted",
+    "Insufficient credits",
+    "Free plan limit reached",
+    "Open source limit reached",
+    "Spend limit reached",
+];
+
+/// Provisional anchored first-non-empty-line prefixes for Greptile `FAILED`
+/// `failureReason` values indicating rolling rate-limit throttling
+/// (M0.3 calibration pending; `05 §3`).
+const PROVISIONAL_RATE_LIMIT_FAILURE_PREFIXES: &[&str] = &[
+    "RATE_LIMITED",
+    "RATE_LIMIT_EXCEEDED",
+    "TOO_MANY_REQUESTS",
+    "Rate limit exceeded",
+    "Rate limit reached",
+    "Rate limited",
+    "Too many requests",
+    "Quota exceeded",
+];
+
+/// Optional Greptile review tier sent on `POST /v1/code-reviews` (`02 §3–§4`, `04 §3.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GreptileTier {
+    Base,
+    Plus,
+    Apex,
+}
+
+impl GreptileTier {
+    /// Returns the canonical lowercase wire value (`"base"`, `"plus"`, or `"apex"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Base => "base",
+            Self::Plus => "plus",
+            Self::Apex => "apex",
+        }
+    }
+}
+
+impl fmt::Display for GreptileTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Struct-driven configuration for [`GreptileAdapter`] (`02 §3–§4`, `04 §3.2`).
+///
+/// [`fmt::Debug`] strips query strings and fragments from `api_base_url`
+/// (redacting completely on embedded credentials or unparseable URLs) and
+/// redacts `api_key_env` so accidentally pasted secrets are never formatted.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GreptileConfig {
+    pub api_base_url: String,
+    pub api_key_env: String,
+    pub repository_id: Option<String>,
+    pub post_comments: bool,
+    pub tier: Option<GreptileTier>,
+    pub bot_login: String,
+    pub app_slug: String,
+    #[cfg(any(test, feature = "test-support"))]
+    allow_insecure_loopback: bool,
+}
+
+impl Default for GreptileConfig {
+    fn default() -> Self {
+        Self {
+            api_base_url: DEFAULT_GREPTILE_API_BASE_URL.to_owned(),
+            api_key_env: DEFAULT_GREPTILE_API_KEY_ENV.to_owned(),
+            repository_id: None,
+            post_comments: true,
+            tier: None,
+            bot_login: DEFAULT_GREPTILE_BOT_LOGIN.to_owned(),
+            app_slug: DEFAULT_GREPTILE_APP_SLUG.to_owned(),
+            #[cfg(any(test, feature = "test-support"))]
+            allow_insecure_loopback: false,
+        }
+    }
+}
+
+impl fmt::Debug for GreptileConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GreptileConfig")
+            .field("api_base_url", &redact_url_for_debug(&self.api_base_url))
+            .field("api_key_env", &"[REDACTED]")
+            .field("repository_id", &self.repository_id)
+            .field("post_comments", &self.post_comments)
+            .field("tier", &self.tier)
+            .field("bot_login", &self.bot_login)
+            .field("app_slug", &self.app_slug)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GreptileConfig {
+    /// Creates a configuration targeting `api_base_url` (must be `https://`)
+    /// with canonical `04 §3.2` defaults.
+    #[must_use]
+    pub fn with_api_base_url(api_base_url: impl Into<String>) -> Self {
+        Self {
+            api_base_url: api_base_url.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Test-only constructor allowing plaintext `http://` strictly on loopback
+    /// hosts (`localhost`, `127.0.0.0/8`, `::1`) so local `wiremock` servers can
+    /// be targeted without enabling plaintext HTTP in production builds.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_insecure_loopback_url_for_tests(api_base_url: impl Into<String>) -> Self {
+        Self {
+            api_base_url: api_base_url.into(),
+            allow_insecure_loopback: true,
+            ..Self::default()
+        }
+    }
+
+    /// Validates `api_base_url`, `api_key_env`, optional `repository_id`,
+    /// `bot_login`, and `app_slug` without echoing raw sensitive values.
+    pub fn validate(&self, provider: &ProviderName) -> Result<(), ValidationError> {
+        let _ = self.validate_and_parse_base_url(provider)?;
+        Ok(())
+    }
+
+    fn validate_and_parse_base_url(&self, provider: &ProviderName) -> Result<Url, ValidationError> {
+        #[cfg(any(test, feature = "test-support"))]
+        let parsed = if self.allow_insecure_loopback {
+            parse_base_url_with_loopback(&self.api_base_url)
+        } else {
+            parse_base_url(&self.api_base_url)
+        };
+        #[cfg(not(any(test, feature = "test-support")))]
+        let parsed = parse_base_url(&self.api_base_url);
+
+        let base_url = parsed.map_err(|err| match err {
+            ValidationError::InvalidGithubApiBaseUrl { reason } => {
+                ValidationError::InvalidProviderField {
+                    provider: provider.clone(),
+                    field: "api_base_url",
+                    reason,
+                }
+            }
+            other => other,
+        })?;
+
+        if !is_valid_env_var_name(&self.api_key_env) {
+            return Err(ValidationError::InvalidEnvVarName {
+                field: format!("providers.{provider}.api_key_env"),
+            });
+        }
+        if let Some(ref repository_id) = self.repository_id {
+            validate_single_line_field(provider, "repository_id", repository_id)?;
+        }
+        validate_single_line_field(provider, "bot_login", &self.bot_login)?;
+        validate_single_line_field(provider, "app_slug", &self.app_slug)?;
+
+        Ok(base_url)
+    }
+
+    fn normalized(self) -> Self {
+        Self {
+            api_base_url: self.api_base_url.trim().to_owned(),
+            api_key_env: self.api_key_env,
+            repository_id: self.repository_id.map(|id| id.trim().to_owned()),
+            post_comments: self.post_comments,
+            tier: self.tier,
+            bot_login: self.bot_login.trim().to_owned(),
+            app_slug: self.app_slug.trim().to_owned(),
+            #[cfg(any(test, feature = "test-support"))]
+            allow_insecure_loopback: self.allow_insecure_loopback,
+        }
+    }
+}
+
+/// REST API v1 Greptile remote PR adapter (`ProviderKind::Greptile`,
+/// `TriggerMode::Api`).
+#[derive(Clone)]
+pub struct GreptileAdapter {
+    name: ProviderName,
+    config: GreptileConfig,
+    base_url: Url,
+    clock: Arc<dyn Clock>,
+}
+
+impl fmt::Debug for GreptileAdapter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GreptileAdapter")
+            .field("name", &self.name)
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GreptileAdapter {
+    /// Creates a validated [`GreptileAdapter`] using [`SystemClock`].
+    pub fn new(name: ProviderName, config: GreptileConfig) -> Result<Self, ValidationError> {
+        Self::with_clock(name, config, Arc::new(SystemClock))
+    }
+
+    /// Creates a validated [`GreptileAdapter`] with an injected UTC [`Clock`]
+    /// (used for deterministic `Retry-After` HTTP-date parsing).
+    pub fn with_clock(
+        name: ProviderName,
+        config: GreptileConfig,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, ValidationError> {
+        let base_url = config.validate_and_parse_base_url(&name)?;
+        Ok(Self {
+            name,
+            config: config.normalized(),
+            base_url,
+            clock,
+        })
+    }
+
+    /// Creates a [`GreptileAdapter`] using the canonical `04 §3.2` defaults.
+    #[must_use]
+    pub fn with_defaults(name: ProviderName) -> Self {
+        let config = GreptileConfig::default();
+        let base_url = parse_base_url(&config.api_base_url)
+            .expect("DEFAULT_GREPTILE_API_BASE_URL is a valid https:// URL");
+        Self {
+            name,
+            config,
+            base_url,
+            clock: Arc::new(SystemClock),
+        }
+    }
+
+    /// Returns the adapter's normalized configuration.
+    #[must_use]
+    pub const fn config(&self) -> &GreptileConfig {
+        &self.config
+    }
+
+    fn load_bearer_auth(&self, env: &dyn EnvLookup) -> Option<RedactedAuthHeader> {
+        let raw = env.get(&self.config.api_key_env)?;
+        RedactedAuthHeader::from_bearer_token(&raw).ok()
+    }
+
+    fn endpoint_url(&self, segments: &[&str]) -> Option<Url> {
+        let url = append_url_segments(&self.base_url, segments)?;
+        same_origin(&self.base_url, &url).then_some(url)
+    }
+
+    async fn lookup_repository_id(
+        &self,
+        ctx: &PrDispatchContext,
+        rt: &PrRuntime,
+        auth: &RedactedAuthHeader,
+    ) -> Result<String, TriggerResult> {
+        const ENDPOINT: &str = "list_repositories";
+        let Some(url) = self.endpoint_url(&["v1", "repositories"]) else {
+            return Err(rejected_config("config_error", false));
+        };
+        let remote_url = format!("github.com/{}", ctx.repo);
+
+        let req = match rt
+            .http
+            .get(url)
+            .query(&[("remoteUrl", remote_url.as_str())])
+            .header(ACCEPT, HeaderValue::from_static(ACCEPT_JSON))
+            .header(USER_AGENT, HeaderValue::from_static(GITHUB_USER_AGENT))
+            .header(AUTHORIZATION, auth.as_header_value())
+            .build()
+        {
+            Ok(req) => req,
+            Err(err) => return Err(rejected_transport(&self.name, ENDPOINT, &err)),
+        };
+        let req_url = req.url().clone();
+        let resp = match rt.http.execute(req).await {
+            Ok(resp) => resp,
+            Err(err) => return Err(rejected_transport(&self.name, ENDPOINT, &err)),
+        };
+
+        let status = resp.status();
+        debug!(
+            provider = self.name.as_str(),
+            endpoint = ENDPOINT,
+            status = status.as_u16(),
+            "Greptile API response"
+        );
+
+        if status.is_redirection()
+            || resp.url() != &req_url
+            || !same_origin(&self.base_url, resp.url())
+        {
+            return Err(rejected_config("config_error", false));
+        }
+
+        match status {
+            StatusCode::OK => {
+                let Ok(list) = decode_json_bounded::<WireRepositoryList>(resp).await else {
+                    return Err(TriggerResult::Rejected(
+                        AttemptDisposition::TransientFailure {
+                            reason: "transient_failure".to_owned(),
+                        },
+                    ));
+                };
+                resolve_single_repository_id(list.into_vec(), &remote_url)
+                    .ok_or_else(|| rejected_config("config_error", false))
+            }
+            StatusCode::TOO_MANY_REQUESTS => {
+                let retry_after = extract_retry_after(resp.headers(), self.clock.now());
+                Err(TriggerResult::Rejected(AttemptDisposition::QuotaDenied {
+                    retry_after,
+                    scope: LimitScope::RollingWindow,
+                    reason: "rate_limited".to_owned(),
+                }))
+            }
+            StatusCode::UNAUTHORIZED => Err(rejected_config("auth_rejected", false)),
+            StatusCode::FORBIDDEN => Err(TriggerResult::Rejected(
+                classify_forbidden_response(resp).await,
+            )),
+            s if s.is_server_error() => {
+                // POST /v1/code-reviews has not been sent yet, so GET 5xx is definitely rejected.
+                Err(TriggerResult::Rejected(
+                    AttemptDisposition::TransientFailure {
+                        reason: "transient_failure".to_owned(),
+                    },
+                ))
+            }
+            _ => Err(rejected_config("config_error", false)),
+        }
+    }
+}
+
+#[async_trait]
+impl PrAdapter for GreptileAdapter {
+    fn name(&self) -> &ProviderName {
+        &self.name
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Greptile
+    }
+
+    fn trigger_mode(&self) -> TriggerMode {
+        TriggerMode::Api
+    }
+
+    fn evidence_requirements(&self, _receipt: &PendingReceipt) -> EvidenceRequirements {
+        EvidenceRequirements {
+            issue_comments: false,
+            pull_reviews: false,
+            check_runs: false,
+            check_name_filter: None,
+            commit_statuses: false,
+            remote_poll: true,
+        }
+    }
+
+    async fn trigger(&self, ctx: &PrDispatchContext, rt: &PrRuntime) -> TriggerResult {
+        const ENDPOINT: &str = "create_code_review";
+        let Some(auth) = self.load_bearer_auth(rt.env.as_ref()) else {
+            debug!(
+                provider = self.name.as_str(),
+                endpoint = ENDPOINT,
+                "Greptile API key env var is missing or invalid"
+            );
+            return rejected_config("missing_secret_env", false);
+        };
+
+        let repository_id = match self.config.repository_id.as_deref() {
+            Some(id) => id.to_owned(),
+            None => match self.lookup_repository_id(ctx, rt, &auth).await {
+                Ok(id) => id,
+                Err(result) => return result,
+            },
+        };
+
+        let Some(url) = self.endpoint_url(&["v1", "code-reviews"]) else {
+            return rejected_config("config_error", false);
+        };
+        let body = CreateCodeReviewBody {
+            repository_id: &repository_id,
+            change_type: "MERGE_REQUEST",
+            merge_request_key: ctx.pr_number.to_string(),
+            post: self.config.post_comments,
+            tier: self.config.tier,
+        };
+
+        // Never auto-retry POST /v1/code-reviews on 5xx or timeout (`01 §5`, `04 §3.2`).
+        let req = match rt
+            .http
+            .post(url)
+            .header(ACCEPT, HeaderValue::from_static(ACCEPT_JSON))
+            .header(USER_AGENT, HeaderValue::from_static(GITHUB_USER_AGENT))
+            .header(AUTHORIZATION, auth.as_header_value())
+            .json(&body)
+            .build()
+        {
+            Ok(req) => req,
+            Err(err) => return post_transport_result(&self.name, ENDPOINT, &err),
+        };
+        let req_url = req.url().clone();
+        let resp = match rt.http.execute(req).await {
+            Ok(resp) => resp,
+            Err(err) => return post_transport_result(&self.name, ENDPOINT, &err),
+        };
+
+        let status = resp.status();
+        debug!(
+            provider = self.name.as_str(),
+            endpoint = ENDPOINT,
+            status = status.as_u16(),
+            "Greptile API response"
+        );
+
+        if status.is_redirection() {
+            return rejected_config("config_error", false);
+        }
+        if resp.url() != &req_url || !same_origin(&self.base_url, resp.url()) {
+            // Only reachable if the caller passed a redirect-following client
+            // instead of `build_default_http_client()`. Because the redirected
+            // POST may already have reached another endpoint, fail closed as
+            // `Ambiguous` rather than cascading or accepting it.
+            return TriggerResult::Ambiguous {
+                reason: "transient_failure".to_owned(),
+            };
+        }
+
+        if status.is_success() {
+            return match decode_json_bounded::<JsonObject<WireCreateCodeReviewResponse>>(resp).await
+            {
+                Ok(JsonObject(WireCreateCodeReviewResponse { id: Some(id) }))
+                    if is_usable_remote_review_id(&id) && !auth.exposes_token(&id) =>
+                {
+                    TriggerResult::Accepted {
+                        trigger_comment_id: None,
+                        dispatched_at_override: None,
+                        remote_review_id: Some(id),
+                    }
+                }
+                _ => {
+                    // Do not cascade after a 2xx review whose ID could not be captured
+                    // or unexpectedly echoed the bearer token.
+                    TriggerResult::Ambiguous {
+                        reason: "transient_failure".to_owned(),
+                    }
+                }
+            };
+        }
+
+        match status {
+            StatusCode::TOO_MANY_REQUESTS => {
+                let retry_after = extract_retry_after(resp.headers(), self.clock.now());
+                TriggerResult::Rejected(AttemptDisposition::QuotaDenied {
+                    retry_after,
+                    scope: LimitScope::RollingWindow,
+                    reason: "rate_limited".to_owned(),
+                })
+            }
+            StatusCode::UNAUTHORIZED => rejected_config("auth_rejected", false),
+            StatusCode::FORBIDDEN => {
+                TriggerResult::Rejected(classify_forbidden_response(resp).await)
+            }
+            s if s.is_server_error() => TriggerResult::Ambiguous {
+                reason: "transient_failure".to_owned(),
+            },
+            // Other 4xx (including 402 — do not assume HTTP 402 is a billing signal
+            // until proven in a fixture) and any other non-2xx/5xx status.
+            _ => rejected_config("config_error", false),
+        }
+    }
+
+    async fn poll_remote(&self, remote_review_id: &str, rt: &PrRuntime) -> RemotePollState {
+        const ENDPOINT: &str = "get_code_review";
+        if !is_usable_remote_review_id(remote_review_id) {
+            return failed_poll();
+        }
+        let Some(auth) = self.load_bearer_auth(rt.env.as_ref()) else {
+            debug!(
+                provider = self.name.as_str(),
+                endpoint = ENDPOINT,
+                "Greptile API key env var is missing or invalid"
+            );
+            return failed_poll();
+        };
+        if auth.exposes_token(remote_review_id) {
+            return failed_poll();
+        }
+        let Some(url) = self.endpoint_url(&["v1", "code-reviews", remote_review_id]) else {
+            return failed_poll();
+        };
+
+        let req = match rt
+            .http
+            .get(url)
+            .header(ACCEPT, HeaderValue::from_static(ACCEPT_JSON))
+            .header(USER_AGENT, HeaderValue::from_static(GITHUB_USER_AGENT))
+            .header(AUTHORIZATION, auth.as_header_value())
+            .build()
+        {
+            Ok(req) => req,
+            Err(err) => {
+                log_transport_error(&self.name, ENDPOINT, &err);
+                return failed_poll();
+            }
+        };
+        let req_url = req.url().clone();
+        let resp = match rt.http.execute(req).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                log_transport_error(&self.name, ENDPOINT, &err);
+                return failed_poll();
+            }
+        };
+
+        let status = resp.status();
+        debug!(
+            provider = self.name.as_str(),
+            endpoint = ENDPOINT,
+            status = status.as_u16(),
+            "Greptile API response"
+        );
+
+        if status.is_redirection()
+            || resp.url() != &req_url
+            || !same_origin(&self.base_url, resp.url())
+        {
+            return failed_poll();
+        }
+
+        match status {
+            StatusCode::OK => {
+                match decode_json_bounded::<JsonObject<WireGreptileReview>>(resp).await {
+                    Ok(JsonObject(wire)) => RemotePollState::Ok(wire.into_payload()),
+                    Err(_) => failed_poll(),
+                }
+            }
+            StatusCode::NOT_FOUND => RemotePollState::NotFound,
+            _ => failed_poll(),
+        }
+    }
+
+    fn probe(&self, receipt: &PendingReceipt, evidence: &PrEvidence) -> ProbeVerdict {
+        match &evidence.remote_poll {
+            RemotePollState::Ok(payload) => probe_payload(receipt, payload),
+            RemotePollState::NotFound => {
+                ProbeVerdict::Resolved(AttemptDisposition::TransientFailure {
+                    reason: "remote_review_not_found".to_owned(),
+                })
+            }
+            RemotePollState::FailedTransient(_) | RemotePollState::NotRequested => {
+                ProbeVerdict::Waiting
+            }
+        }
+    }
+}
+
+// --- Pure helpers & probe classification ---
+
+fn rejected_config(reason: &'static str, billing_inactive: bool) -> TriggerResult {
+    TriggerResult::Rejected(AttemptDisposition::ConfigError {
+        reason: reason.to_owned(),
+        billing_inactive,
+    })
+}
+
+fn log_transport_error(provider: &ProviderName, endpoint: &'static str, err: &reqwest::Error) {
+    debug!(
+        provider = provider.as_str(),
+        endpoint,
+        is_connect = err.is_connect() || err.is_builder(),
+        is_timeout = err.is_timeout(),
+        "Greptile API transport error"
+    );
+}
+
+fn rejected_transport(
+    provider: &ProviderName,
+    endpoint: &'static str,
+    err: &reqwest::Error,
+) -> TriggerResult {
+    log_transport_error(provider, endpoint, err);
+    // POST /v1/code-reviews has not been sent yet, so GET failure is definitely rejected.
+    let reason = if err.is_connect() || err.is_builder() {
+        "connect_error"
+    } else {
+        "transient_failure"
+    };
+    TriggerResult::Rejected(AttemptDisposition::TransientFailure {
+        reason: reason.to_owned(),
+    })
+}
+
+fn post_transport_result(
+    provider: &ProviderName,
+    endpoint: &'static str,
+    err: &reqwest::Error,
+) -> TriggerResult {
+    log_transport_error(provider, endpoint, err);
+    if err.is_connect() || err.is_builder() {
+        TriggerResult::Rejected(AttemptDisposition::TransientFailure {
+            reason: "connect_error".to_owned(),
+        })
+    } else {
+        TriggerResult::Ambiguous {
+            reason: "transient_failure".to_owned(),
+        }
+    }
+}
+
+fn failed_poll() -> RemotePollState {
+    RemotePollState::FailedTransient("transient_failure".to_owned())
+}
+
+fn is_usable_remote_review_id(id: &str) -> bool {
+    is_valid_remote_review_id(id) && id != "." && id != ".."
+}
+
+fn extract_retry_after(headers: &HeaderMap, now: DateTime<Utc>) -> Option<Duration> {
+    headers
+        .get(RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| parse_retry_after(raw, now))
+        .map(|parsed| parsed.delay)
+}
+
+fn probe_payload(receipt: &PendingReceipt, payload: &RemotePollPayload) -> ProbeVerdict {
+    if let Some(ref key) = payload.head_commit_key
+        && !key.trim().eq_ignore_ascii_case(receipt.sha.as_str())
+    {
+        return ProbeVerdict::Resolved(AttemptDisposition::Uncertain {
+            reason: "head_commit_mismatch".to_owned(),
+        });
+    }
+
+    match payload.status.trim() {
+        "PENDING" => ProbeVerdict::InProgress {
+            evidence: "PENDING".to_owned(),
+        },
+        "REVIEWING_FILES" => ProbeVerdict::InProgress {
+            evidence: "REVIEWING_FILES".to_owned(),
+        },
+        "GENERATING_SUMMARY" => ProbeVerdict::InProgress {
+            evidence: "GENERATING_SUMMARY".to_owned(),
+        },
+        "COMPLETED" => ProbeVerdict::Resolved(AttemptDisposition::Succeeded {
+            evidence: "remote_review_completed".to_owned(),
+            billable_credits: payload.billable_credits,
+        }),
+        "SKIPPED" => ProbeVerdict::Resolved(classify_skip_reason(
+            payload.skip_reason.as_deref().map(str::trim),
+        )),
+        "FAILED" => {
+            ProbeVerdict::Resolved(classify_failure_reason(payload.failure_reason.as_deref()))
+        }
+        _ => ProbeVerdict::Resolved(AttemptDisposition::Uncertain {
+            reason: "uncertain".to_owned(),
+        }),
+    }
+}
+
+fn classify_skip_reason(skip_reason: Option<&str>) -> AttemptDisposition {
+    match skip_reason {
+        Some("NO_REVIEWABLE_FILES") => AttemptDisposition::NoOp {
+            reason: "NO_REVIEWABLE_FILES".to_owned(),
+        },
+        Some("NO_REVIEW_NEEDED") => AttemptDisposition::NoOp {
+            reason: "NO_REVIEW_NEEDED".to_owned(),
+        },
+        Some("AUTHOR_NOT_COVERED") => AttemptDisposition::Ineligible {
+            reason: "AUTHOR_NOT_COVERED".to_owned(),
+        },
+        Some("BILLING_CHECK_UNAVAILABLE") => AttemptDisposition::TransientFailure {
+            reason: "BILLING_CHECK_UNAVAILABLE".to_owned(),
+        },
+        Some("CANCELLED") => AttemptDisposition::TransientFailure {
+            reason: "CANCELLED".to_owned(),
+        },
+        Some("SUBSCRIPTION_INACTIVE") => AttemptDisposition::ConfigError {
+            reason: "SUBSCRIPTION_INACTIVE".to_owned(),
+            billing_inactive: true,
+        },
+        Some("SUBSCRIPTION_UNPAID") => AttemptDisposition::ConfigError {
+            reason: "SUBSCRIPTION_UNPAID".to_owned(),
+            billing_inactive: true,
+        },
+        Some("CREDITS_EXHAUSTED") => AttemptDisposition::QuotaDenied {
+            retry_after: None,
+            scope: LimitScope::BillingCycle,
+            reason: "CREDITS_EXHAUSTED".to_owned(),
+        },
+        Some("FREE_PLAN_LIMIT_REACHED") => AttemptDisposition::QuotaDenied {
+            retry_after: None,
+            scope: LimitScope::BillingCycle,
+            reason: "FREE_PLAN_LIMIT_REACHED".to_owned(),
+        },
+        Some("OPEN_SOURCE_LIMIT_REACHED") => AttemptDisposition::QuotaDenied {
+            retry_after: None,
+            scope: LimitScope::BillingCycle,
+            reason: "OPEN_SOURCE_LIMIT_REACHED".to_owned(),
+        },
+        Some("SPEND_LIMIT_REACHED") => AttemptDisposition::QuotaDenied {
+            retry_after: None,
+            scope: LimitScope::BillingCycle,
+            reason: "SPEND_LIMIT_REACHED".to_owned(),
+        },
+        _ => AttemptDisposition::Uncertain {
+            reason: "unknown_skip_reason".to_owned(),
+        },
+    }
+}
+
+fn matches_failure_template(line: &str, prefixes: &[&str]) -> bool {
+    let trimmed = line.trim();
+    prefixes.iter().any(|&prefix| {
+        matches_anchored_prefix(trimmed, prefix)
+            && (!prefix
+                .as_bytes()
+                .last()
+                .is_some_and(u8::is_ascii_alphanumeric)
+                || trimmed.as_bytes().get(prefix.trim().len()) != Some(&b'_'))
+    })
+}
+
+fn classify_failure_reason(failure_reason: Option<&str>) -> AttemptDisposition {
+    if let Some(line) = failure_reason.and_then(first_non_empty_line) {
+        if matches_failure_template(line, PROVISIONAL_BILLING_QUOTA_FAILURE_PREFIXES) {
+            return AttemptDisposition::QuotaDenied {
+                retry_after: parse_human_duration(line),
+                scope: LimitScope::BillingCycle,
+                reason: classify_quota_reason(LimitScope::BillingCycle, line).to_owned(),
+            };
+        }
+        if matches_failure_template(line, PROVISIONAL_RATE_LIMIT_FAILURE_PREFIXES) {
+            return AttemptDisposition::QuotaDenied {
+                retry_after: parse_human_duration(line),
+                scope: LimitScope::RollingWindow,
+                reason: "rate_limited".to_owned(),
+            };
+        }
+    }
+    AttemptDisposition::TransientFailure {
+        reason: "FAILED".to_owned(),
+    }
+}
+
+fn resolve_single_repository_id(
+    entries: Vec<WireRepository>,
+    expected_remote_url: &str,
+) -> Option<String> {
+    let mut matches: BTreeSet<String> = BTreeSet::new();
+    for entry in entries {
+        let Some(raw_id) = entry.id.as_deref().or(entry.repository_id.as_deref()) else {
+            continue;
+        };
+        let trimmed = raw_id.trim();
+        if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
+            continue;
+        }
+        if let Some(ref remote) = entry.remote_url
+            && !normalize_remote_url(remote).eq_ignore_ascii_case(expected_remote_url)
+        {
+            continue;
+        }
+        matches.insert(trimmed.to_owned());
+        if matches.len() > 1 {
+            return None;
+        }
+    }
+    matches.into_iter().next()
+}
+
+fn normalize_remote_url(raw: &str) -> &str {
+    let s = raw.trim();
+    let s = strip_prefix_ignore_ascii_case(s, "https://")
+        .or_else(|| strip_prefix_ignore_ascii_case(s, "http://"))
+        .unwrap_or(s);
+    let s = s.trim_end_matches('/');
+    strip_suffix_ignore_ascii_case(s, ".git").unwrap_or(s)
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then_some(&s[prefix.len()..])
+}
+
+fn strip_suffix_ignore_ascii_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let start = s.len().checked_sub(suffix.len())?;
+    let tail = s.get(start..)?;
+    tail.eq_ignore_ascii_case(suffix).then_some(&s[..start])
+}
+
+async fn classify_forbidden_response(resp: Response) -> AttemptDisposition {
+    let parsed = decode_json_bounded::<JsonObject<WireGreptileErrorBody>>(resp)
+        .await
+        .ok();
+    let (reason, billing_inactive) = parsed
+        .as_ref()
+        .and_then(|JsonObject(body)| body.classify())
+        .unwrap_or(("config_error", false));
+    AttemptDisposition::ConfigError {
+        reason: reason.to_owned(),
+        billing_inactive,
+    }
+}
+
+/// Normalizes a strictly machine-readable vendor error code (`snake_case`,
+/// `kebab-case`, `SCREAMING_SNAKE_CASE`, or `camelCase`) into
+/// `UPPER_SNAKE_CASE`. Rejects internal whitespace, punctuation, and leading,
+/// trailing, or repeated separators so free-form prose never classifies as a
+/// structured error code.
+fn normalize_error_code(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_ERROR_CODE_LEN {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if !bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        || !bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+    {
+        return None;
+    }
+    let mut out = String::with_capacity(trimmed.len() + 8);
+    let mut prev_sep = false;
+    let mut prev_lower_or_digit = false;
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() {
+            if b.is_ascii_uppercase() && prev_lower_or_digit && !prev_sep {
+                out.push('_');
+            }
+            out.push(b.to_ascii_uppercase() as char);
+            prev_sep = false;
+            prev_lower_or_digit = b.is_ascii_lowercase() || b.is_ascii_digit();
+        } else if matches!(b, b'_' | b'-') && !prev_sep {
+            out.push('_');
+            prev_sep = true;
+            prev_lower_or_digit = false;
+        } else {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Provisional mapping from normalized Greptile HTTP `403` error codes to
+/// allowlisted `(reason, billing_inactive)` tuples (M0.3 calibration pending;
+/// `05 §3`). Speculative billing aliases (e.g. `ACCOUNT_INACTIVE`,
+/// `PAYMENT_REQUIRED`) and generic `"FORBIDDEN"` are intentionally excluded and
+/// fall through to non-billing `"config_error"` pending live M0.3 fixtures.
+fn classify_normalized_forbidden_code(code: &str) -> Option<(&'static str, bool)> {
+    match code {
+        "SUBSCRIPTION_INACTIVE" | "BILLING_INACTIVE" | "INACTIVE_SUBSCRIPTION" => {
+            Some(("SUBSCRIPTION_INACTIVE", true))
+        }
+        "SUBSCRIPTION_UNPAID" | "BILLING_UNPAID" | "UNPAID_SUBSCRIPTION" => {
+            Some(("SUBSCRIPTION_UNPAID", true))
+        }
+        "TIER_UNAVAILABLE" | "UNAVAILABLE_TIER" | "TIER_NOT_AVAILABLE" | "TIER_NOT_ALLOWED" => {
+            Some(("tier_unavailable", false))
+        }
+        "REVIEWS_DISABLED"
+        | "CODE_REVIEWS_DISABLED"
+        | "REVIEW_DISABLED"
+        | "REPOSITORY_REVIEWS_DISABLED" => Some(("reviews_disabled", false)),
+        "POSTING_RESTRICTED"
+        | "COMMENT_POSTING_RESTRICTED"
+        | "POST_COMMENTS_RESTRICTED"
+        | "POST_RESTRICTED" => Some(("posting_restricted", false)),
+        "AUTH_REJECTED"
+        | "UNAUTHORIZED"
+        | "INVALID_API_KEY"
+        | "INVALID_TOKEN"
+        | "API_KEY_INVALID"
+        | "API_KEY_REVOKED"
+        | "INSUFFICIENT_PERMISSIONS"
+        | "INSUFFICIENT_SCOPE"
+        | "PERMISSION_DENIED"
+        | "ACCESS_DENIED"
+        | "AUTH_FAILED" => Some(("auth_rejected", false)),
+        _ => None,
+    }
+}
+
+// --- Private wire DTOs (provisional shapes where marked pending M0.3) ---
+
+/// Map-only Serde wrapper so `serde_json` cannot deserialize positional JSON
+/// arrays (e.g. `["rev-1"]`, `["COMPLETED"]`, `["SUBSCRIPTION_INACTIVE"]`) into
+/// named response structs.
+struct JsonObject<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for JsonObject<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = T;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map))
+            }
+        }
+
+        deserializer
+            .deserialize_map(ObjectVisitor(PhantomData))
+            .map(JsonObject)
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateCodeReviewBody<'a> {
+    repository_id: &'a str,
+    change_type: &'static str,
+    merge_request_key: String,
+    post: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tier: Option<GreptileTier>,
+}
+
+#[derive(Deserialize)]
+struct WireCreateCodeReviewResponse {
+    #[serde(default)]
+    id: Option<String>,
+}
+
+/// Provisional `GET /v1/repositories` response envelope (M0.3 calibration
+/// pending; `05 §3`). Accepts a bare JSON array or a wrapper object, requiring
+/// each repository entry and wrapper to be a JSON object.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WireRepositoryList {
+    Array(Vec<JsonObject<WireRepository>>),
+    WrappedRepositories(JsonObject<WireRepositoriesWrapper>),
+    WrappedData(JsonObject<WireDataWrapper>),
+}
+
+#[derive(Deserialize)]
+struct WireRepositoriesWrapper {
+    repositories: Vec<JsonObject<WireRepository>>,
+}
+
+#[derive(Deserialize)]
+struct WireDataWrapper {
+    data: Vec<JsonObject<WireRepository>>,
+}
+
+impl WireRepositoryList {
+    fn into_vec(self) -> Vec<WireRepository> {
+        let wrapped = match self {
+            Self::Array(items) => items,
+            Self::WrappedRepositories(JsonObject(w)) => w.repositories,
+            Self::WrappedData(JsonObject(w)) => w.data,
+        };
+        wrapped.into_iter().map(|JsonObject(item)| item).collect()
+    }
+}
+
+/// Provisional repository entry in `GET /v1/repositories` (M0.3 calibration
+/// pending; `05 §3`).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireRepository {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    repository_id: Option<String>,
+    #[serde(default)]
+    remote_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireGreptileReview {
+    status: String,
+    #[serde(default)]
+    skip_reason: Option<String>,
+    #[serde(default)]
+    failure_reason: Option<String>,
+    #[serde(default)]
+    billable_credits: Option<u32>,
+    #[serde(default)]
+    head_commit_key: Option<String>,
+    #[serde(default)]
+    tier: Option<String>,
+    #[serde(default)]
+    attributed_author_key: Option<String>,
+}
+
+impl WireGreptileReview {
+    fn into_payload(self) -> RemotePollPayload {
+        RemotePollPayload {
+            status: self.status,
+            skip_reason: self.skip_reason,
+            failure_reason: self.failure_reason,
+            billable_credits: self.billable_credits,
+            head_commit_key: self.head_commit_key,
+            tier: self.tier,
+            attributed_author_key: self.attributed_author_key,
+        }
+    }
+}
+
+/// Provisional Greptile HTTP `403` structured error envelope (M0.3 calibration
+/// pending; `05 §3`). Only structured machine-readable code fields are inspected;
+/// free-form `message` text is intentionally ignored and never retained.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireGreptileErrorBody {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    error_code: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    error: Option<WireGreptileErrorField>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WireGreptileErrorField {
+    Code(String),
+    Object(JsonObject<WireGreptileErrorObject>),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireGreptileErrorObject {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    error_code: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+}
+
+impl WireGreptileErrorBody {
+    fn classify(&self) -> Option<(&'static str, bool)> {
+        let mut candidates: [Option<&str>; 7] = [
+            self.code.as_deref(),
+            self.error_code.as_deref(),
+            self.reason.as_deref(),
+            None,
+            None,
+            None,
+            None,
+        ];
+        match &self.error {
+            Some(WireGreptileErrorField::Code(code)) => {
+                candidates[3] = Some(code.as_str());
+            }
+            Some(WireGreptileErrorField::Object(JsonObject(obj))) => {
+                candidates[3] = obj.code.as_deref();
+                candidates[4] = obj.error_code.as_deref();
+                candidates[5] = obj.reason.as_deref();
+                candidates[6] = obj.kind.as_deref();
+            }
+            None => {}
+        }
+        candidates
+            .into_iter()
+            .flatten()
+            .filter_map(normalize_error_code)
+            .find_map(|norm| classify_normalized_forbidden_code(&norm))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone as _;
+
+    use super::*;
+    use crate::env::test_support::MapEnv;
+    use crate::pr::PagedResult;
+    use crate::pr::duration::MAX_HUMAN_DURATION_SECONDS;
+    use crate::pr::state::format_attempt_id;
+    use crate::types::{AttemptStatus, CommitSha, PrNumber};
+
+    fn utc(h: u32, m: u32, s: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 18, h, m, s).unwrap()
+    }
+
+    fn sha(ch: char) -> CommitSha {
+        std::iter::repeat_n(ch, 40)
+            .collect::<String>()
+            .parse()
+            .unwrap()
+    }
+
+    fn pname(s: &str) -> ProviderName {
+        s.parse().unwrap()
+    }
+
+    fn sample_receipt() -> PendingReceipt {
+        let pr_number = PrNumber::try_from(42).unwrap();
+        let head = sha('a');
+        PendingReceipt {
+            attempt_id: format_attempt_id(pr_number, &head, 1),
+            pr_number,
+            sha: head,
+            provider: pname("greptile"),
+            provider_kind: ProviderKind::Greptile,
+            trigger_mode: TriggerMode::Api,
+            attempt: 1,
+            status: AttemptStatus::Pending,
+            pr_author: "octocat".to_owned(),
+            dispatched_at: utc(12, 0, 0),
+            first_in_progress_at: None,
+            trigger_comment_id: None,
+            baseline_check_run_id: None,
+            baseline_status_id: None,
+            baseline_review_id: None,
+            remote_review_id: Some("rev-1".to_owned()),
+            charged_window_start: None,
+            charged_credits: 0,
+            reservation_settled: false,
+        }
+    }
+
+    fn evidence_with(poll: RemotePollState) -> PrEvidence {
+        PrEvidence {
+            repo: "acme/secondchair".parse().unwrap(),
+            pr_number: PrNumber::try_from(42).unwrap(),
+            head_sha: sha('a'),
+            captured_at: utc(12, 1, 0),
+            // Deliberately populate truncated GitHub pages to verify Greptile
+            // ignores undeclared sources in both `incomplete_reason` and `probe`.
+            issue_comments: Some(PagedResult {
+                items: Vec::new(),
+                truncated: true,
+            }),
+            reviews: Some(PagedResult {
+                items: Vec::new(),
+                truncated: true,
+            }),
+            check_runs: Some(PagedResult {
+                items: Vec::new(),
+                truncated: true,
+            }),
+            commit_statuses: Some(PagedResult {
+                items: Vec::new(),
+                truncated: true,
+            }),
+            remote_poll: poll,
+        }
+    }
+
+    #[test]
+    fn tier_wire_strings_and_serde_round_trip() {
+        for (tier, wire) in [
+            (GreptileTier::Base, "base"),
+            (GreptileTier::Plus, "plus"),
+            (GreptileTier::Apex, "apex"),
+        ] {
+            assert_eq!(tier.as_str(), wire);
+            assert_eq!(tier.to_string(), wire);
+            assert_eq!(serde_json::to_string(&tier).unwrap(), format!("\"{wire}\""));
+            assert_eq!(
+                serde_json::from_str::<GreptileTier>(&format!("\"{wire}\"")).unwrap(),
+                tier
+            );
+        }
+        assert!(serde_json::from_str::<GreptileTier>("\"Base\"").is_err());
+        assert!(serde_json::from_str::<GreptileTier>("\"enterprise\"").is_err());
+    }
+
+    #[test]
+    fn config_defaults_validation_and_debug_redaction() {
+        let name = pname("greptile");
+        let adapter = GreptileAdapter::with_defaults(name.clone());
+        assert_eq!(adapter.name(), &name);
+        assert_eq!(adapter.kind(), ProviderKind::Greptile);
+        assert_eq!(adapter.trigger_mode(), TriggerMode::Api);
+        assert_eq!(adapter.config().api_base_url, DEFAULT_GREPTILE_API_BASE_URL);
+        assert_eq!(adapter.config().api_key_env, DEFAULT_GREPTILE_API_KEY_ENV);
+        assert_eq!(adapter.config().repository_id, None);
+        assert!(adapter.config().post_comments);
+        assert_eq!(adapter.config().tier, None);
+        assert_eq!(adapter.config().bot_login, DEFAULT_GREPTILE_BOT_LOGIN);
+        assert_eq!(adapter.config().app_slug, DEFAULT_GREPTILE_APP_SLUG);
+
+        // `new` with defaults matches `with_defaults`.
+        let via_new = GreptileAdapter::new(name.clone(), GreptileConfig::default()).unwrap();
+        assert_eq!(via_new.config(), adapter.config());
+
+        // `evidence_requirements` sets only `remote_poll: true`.
+        let receipt = sample_receipt();
+        let req = adapter.evidence_requirements(&receipt);
+        assert_eq!(
+            req,
+            EvidenceRequirements {
+                issue_comments: false,
+                pull_reviews: false,
+                check_runs: false,
+                check_name_filter: None,
+                commit_statuses: false,
+                remote_poll: true,
+            }
+        );
+
+        // Truncated undeclared GitHub pages do not mark Greptile evidence incomplete.
+        let ok_ev = evidence_with(RemotePollState::Ok(RemotePollPayload {
+            status: "COMPLETED".to_owned(),
+            ..RemotePollPayload::default()
+        }));
+        assert_eq!(ok_ev.incomplete_reason(&req), None);
+        assert_eq!(
+            evidence_with(RemotePollState::FailedTransient(
+                "transient_failure".to_owned()
+            ))
+            .incomplete_reason(&req),
+            Some("remote_poll_failed_transient")
+        );
+        assert_eq!(
+            evidence_with(RemotePollState::NotRequested).incomplete_reason(&req),
+            Some("remote_poll_missing")
+        );
+
+        // Normalization trims single-line fields and URL whitespace.
+        let trimmed = GreptileAdapter::new(
+            name.clone(),
+            GreptileConfig {
+                api_base_url: "  https://api.greptile.com/custom/  ".to_owned(),
+                repository_id: Some("  repo-123  ".to_owned()),
+                bot_login: " greptile-apps[bot] ".to_owned(),
+                app_slug: " greptile-apps ".to_owned(),
+                ..GreptileConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            trimmed.config().api_base_url,
+            "https://api.greptile.com/custom/"
+        );
+        assert_eq!(trimmed.config().repository_id.as_deref(), Some("repo-123"));
+        assert_eq!(
+            trimmed
+                .endpoint_url(&["v1", "code-reviews"])
+                .unwrap()
+                .as_str(),
+            "https://api.greptile.com/custom/v1/code-reviews"
+        );
+
+        // Production URL validator rejects plaintext http:// (even loopback),
+        // embedded userinfo, query strings, fragments, and empty URLs without echoing them.
+        let sentinel = "gtp_sentinel_secret_value_1b4";
+        for bad_url in [
+            String::new(),
+            "   ".to_owned(),
+            "http://api.greptile.com".to_owned(),
+            "http://127.0.0.1:8080".to_owned(),
+            format!("https://user:{sentinel}@api.greptile.com"),
+            format!("user:{sentinel}@api.greptile.com"),
+            format!("https:{sentinel}"),
+            format!("mailto:{sentinel}@example.com"),
+            format!("https://api.greptile.com?token={sentinel}"),
+            format!("https://api.greptile.com#{sentinel}"),
+            format!("not-a-url-{sentinel}"),
+        ] {
+            let cfg = GreptileConfig::with_api_base_url(bad_url);
+            let dbg = format!("{cfg:?}");
+            assert!(
+                !dbg.contains(sentinel),
+                "GreptileConfig Debug leaked sentinel: {dbg}"
+            );
+            let err = GreptileAdapter::new(name.clone(), cfg).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ValidationError::InvalidProviderField {
+                        field: "api_base_url",
+                        ..
+                    }
+                ),
+                "unexpected error: {err:?}"
+            );
+            let rendered = format!("{err} | {err:?}");
+            assert!(!rendered.contains(sentinel), "error leaked sentinel");
+        }
+
+        // Loopback test helper still rejects non-loopback plaintext http://.
+        let non_loopback =
+            GreptileConfig::with_insecure_loopback_url_for_tests("http://api.greptile.com");
+        assert!(GreptileAdapter::new(name.clone(), non_loopback).is_err());
+
+        // Loopback test helper accepts localhost, 127.0.0.1, and [::1].
+        for ok_loopback in [
+            "http://localhost:9000",
+            "http://127.0.0.1:9000",
+            "http://[::1]:9000",
+        ] {
+            let cfg = GreptileConfig::with_insecure_loopback_url_for_tests(ok_loopback);
+            assert!(
+                GreptileAdapter::new(name.clone(), cfg).is_ok(),
+                "expected valid loopback: {ok_loopback}"
+            );
+        }
+
+        // Invalid `api_key_env` never echoes the raw value (and Debug redacts `api_key_env`).
+        let pasted_key_cfg = GreptileConfig {
+            api_key_env: format!("gtp-live-{sentinel}"),
+            ..GreptileConfig::default()
+        };
+        assert!(!format!("{pasted_key_cfg:?}").contains(sentinel));
+        let err = GreptileAdapter::new(name.clone(), pasted_key_cfg).unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::InvalidEnvVarName { ref field }
+                if field == "providers.greptile.api_key_env"
+        ));
+        assert!(!format!("{err} | {err:?}").contains(sentinel));
+
+        // Even a valid `api_key_env` name is redacted in Debug on both config and adapter.
+        let upper_sentinel = "GREPTILE_SENTINEL_ENV_1B4";
+        let valid_env_cfg = GreptileConfig {
+            api_key_env: upper_sentinel.to_owned(),
+            ..GreptileConfig::default()
+        };
+        let valid_adapter = GreptileAdapter::new(name.clone(), valid_env_cfg.clone()).unwrap();
+        assert!(!format!("{valid_env_cfg:?}").contains(upper_sentinel));
+        assert!(!format!("{valid_adapter:?}").contains(upper_sentinel));
+
+        // Invalid `repository_id`, `bot_login`, and `app_slug`.
+        for (bad_cfg, expected_field) in [
+            (
+                GreptileConfig {
+                    repository_id: Some("   ".to_owned()),
+                    ..GreptileConfig::default()
+                },
+                "repository_id",
+            ),
+            (
+                GreptileConfig {
+                    repository_id: Some("repo\nid".to_owned()),
+                    ..GreptileConfig::default()
+                },
+                "repository_id",
+            ),
+            (
+                GreptileConfig {
+                    repository_id: Some("repo\0id".to_owned()),
+                    ..GreptileConfig::default()
+                },
+                "repository_id",
+            ),
+            (
+                GreptileConfig {
+                    bot_login: String::new(),
+                    ..GreptileConfig::default()
+                },
+                "bot_login",
+            ),
+            (
+                GreptileConfig {
+                    app_slug: "bad\x7fslug".to_owned(),
+                    ..GreptileConfig::default()
+                },
+                "app_slug",
+            ),
+        ] {
+            let err = GreptileAdapter::new(name.clone(), bad_cfg).unwrap_err();
+            assert!(matches!(
+                err,
+                ValidationError::InvalidProviderField { field, .. } if field == expected_field
+            ));
+        }
+    }
+
+    #[test]
+    fn bearer_auth_loader_rejects_missing_blank_and_control_bytes() {
+        let adapter = GreptileAdapter::with_defaults(pname("greptile"));
+        assert!(adapter.load_bearer_auth(&MapEnv::default()).is_none());
+        for bad in [
+            "",
+            "   ",
+            "\t",
+            "tok\n",
+            "tok\r\n",
+            "\ntok",
+            "tok\rinj",
+            "tok\0nul",
+            "tok\x01ctrl",
+            "tok\x7fdel",
+            "tok\u{000B}",
+            "\u{000C}tok",
+            "tok\u{0085}",
+            "tok\u{00A0}",
+        ] {
+            let env = MapEnv::from_pairs([("GREPTILE_API_KEY", bad)]);
+            assert!(
+                adapter.load_bearer_auth(&env).is_none(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        let ok_env = MapEnv::from_pairs([("GREPTILE_API_KEY", "  gtp_valid_123  ")]);
+        let header = adapter.load_bearer_auth(&ok_env).unwrap();
+        assert_eq!(header.as_header_value(), "Bearer gtp_valid_123");
+        assert!(header.as_header_value().is_sensitive());
+        assert_eq!(format!("{header:?}"), "[REDACTED]");
+    }
+
+    #[test]
+    fn poll_url_encodes_single_segment_and_rejects_dot_segments() {
+        let adapter = GreptileAdapter::with_defaults(pname("greptile"));
+        let encoded = adapter
+            .endpoint_url(&["v1", "code-reviews", "rev/1?x=2#frag%2F"])
+            .unwrap();
+        assert_eq!(
+            encoded.as_str(),
+            "https://api.greptile.com/v1/code-reviews/rev%2F1%3Fx=2%23frag%252F"
+        );
+        assert_eq!(encoded.query(), None);
+        assert_eq!(encoded.fragment(), None);
+
+        assert!(!is_usable_remote_review_id("."));
+        assert!(!is_usable_remote_review_id(".."));
+        assert!(!is_usable_remote_review_id(""));
+        assert!(!is_usable_remote_review_id("has space"));
+        assert!(is_usable_remote_review_id(".hidden"));
+        assert!(is_usable_remote_review_id("rev/1?x=2#frag"));
+    }
+
+    #[test]
+    fn probe_handles_all_statuses_skip_reasons_failed_templates_and_head_mismatch() {
+        let adapter = GreptileAdapter::with_defaults(pname("greptile"));
+        let receipt = sample_receipt();
+
+        // Head commit mismatch overrides even PENDING/COMPLETED (case-insensitive SHA match passes).
+        let mismatch = RemotePollPayload {
+            status: "COMPLETED".to_owned(),
+            head_commit_key: Some(sha('b').as_str().to_owned()),
+            ..RemotePollPayload::default()
+        };
+        assert_eq!(
+            adapter.probe(&receipt, &evidence_with(RemotePollState::Ok(mismatch))),
+            ProbeVerdict::Resolved(AttemptDisposition::Uncertain {
+                reason: "head_commit_mismatch".to_owned(),
+            })
+        );
+        let empty_head = RemotePollPayload {
+            status: "COMPLETED".to_owned(),
+            head_commit_key: Some("   ".to_owned()),
+            ..RemotePollPayload::default()
+        };
+        assert_eq!(
+            adapter.probe(&receipt, &evidence_with(RemotePollState::Ok(empty_head))),
+            ProbeVerdict::Resolved(AttemptDisposition::Uncertain {
+                reason: "head_commit_mismatch".to_owned(),
+            })
+        );
+        let upper_match = RemotePollPayload {
+            status: "COMPLETED".to_owned(),
+            head_commit_key: Some(format!(" {} ", receipt.sha.as_str().to_ascii_uppercase())),
+            billable_credits: Some(3),
+            ..RemotePollPayload::default()
+        };
+        assert_eq!(
+            adapter.probe(&receipt, &evidence_with(RemotePollState::Ok(upper_match))),
+            ProbeVerdict::Resolved(AttemptDisposition::Succeeded {
+                evidence: "remote_review_completed".to_owned(),
+                billable_credits: Some(3),
+            })
+        );
+
+        // In-progress statuses.
+        for status in ["PENDING", "REVIEWING_FILES", "GENERATING_SUMMARY"] {
+            let payload = RemotePollPayload {
+                status: status.to_owned(),
+                ..RemotePollPayload::default()
+            };
+            assert_eq!(
+                adapter.probe(&receipt, &evidence_with(RemotePollState::Ok(payload))),
+                ProbeVerdict::InProgress {
+                    evidence: status.to_owned(),
+                }
+            );
+        }
+
+        // All 11 documented skipReason values.
+        let skip_cases = [
+            (
+                Some("NO_REVIEWABLE_FILES"),
+                AttemptDisposition::NoOp {
+                    reason: "NO_REVIEWABLE_FILES".to_owned(),
+                },
+            ),
+            (
+                Some("NO_REVIEW_NEEDED"),
+                AttemptDisposition::NoOp {
+                    reason: "NO_REVIEW_NEEDED".to_owned(),
+                },
+            ),
+            (
+                Some("AUTHOR_NOT_COVERED"),
+                AttemptDisposition::Ineligible {
+                    reason: "AUTHOR_NOT_COVERED".to_owned(),
+                },
+            ),
+            (
+                Some("BILLING_CHECK_UNAVAILABLE"),
+                AttemptDisposition::TransientFailure {
+                    reason: "BILLING_CHECK_UNAVAILABLE".to_owned(),
+                },
+            ),
+            (
+                Some("CANCELLED"),
+                AttemptDisposition::TransientFailure {
+                    reason: "CANCELLED".to_owned(),
+                },
+            ),
+            (
+                Some("SUBSCRIPTION_INACTIVE"),
+                AttemptDisposition::ConfigError {
+                    reason: "SUBSCRIPTION_INACTIVE".to_owned(),
+                    billing_inactive: true,
+                },
+            ),
+            (
+                Some("SUBSCRIPTION_UNPAID"),
+                AttemptDisposition::ConfigError {
+                    reason: "SUBSCRIPTION_UNPAID".to_owned(),
+                    billing_inactive: true,
+                },
+            ),
+            (
+                Some("CREDITS_EXHAUSTED"),
+                AttemptDisposition::QuotaDenied {
+                    retry_after: None,
+                    scope: LimitScope::BillingCycle,
+                    reason: "CREDITS_EXHAUSTED".to_owned(),
+                },
+            ),
+            (
+                Some("FREE_PLAN_LIMIT_REACHED"),
+                AttemptDisposition::QuotaDenied {
+                    retry_after: None,
+                    scope: LimitScope::BillingCycle,
+                    reason: "FREE_PLAN_LIMIT_REACHED".to_owned(),
+                },
+            ),
+            (
+                Some("OPEN_SOURCE_LIMIT_REACHED"),
+                AttemptDisposition::QuotaDenied {
+                    retry_after: None,
+                    scope: LimitScope::BillingCycle,
+                    reason: "OPEN_SOURCE_LIMIT_REACHED".to_owned(),
+                },
+            ),
+            (
+                Some("SPEND_LIMIT_REACHED"),
+                AttemptDisposition::QuotaDenied {
+                    retry_after: None,
+                    scope: LimitScope::BillingCycle,
+                    reason: "SPEND_LIMIT_REACHED".to_owned(),
+                },
+            ),
+            (
+                Some("SOME_FUTURE_SKIP_REASON"),
+                AttemptDisposition::Uncertain {
+                    reason: "unknown_skip_reason".to_owned(),
+                },
+            ),
+            (
+                None,
+                AttemptDisposition::Uncertain {
+                    reason: "unknown_skip_reason".to_owned(),
+                },
+            ),
+        ];
+        for (skip_reason, expected) in skip_cases {
+            let payload = RemotePollPayload {
+                status: "SKIPPED".to_owned(),
+                skip_reason: skip_reason.map(str::to_owned),
+                ..RemotePollPayload::default()
+            };
+            assert_eq!(
+                adapter.probe(&receipt, &evidence_with(RemotePollState::Ok(payload))),
+                ProbeVerdict::Resolved(expected),
+                "skip_reason={skip_reason:?}"
+            );
+        }
+
+        // FAILED: anchored rolling rate-limit & billing-cycle templates vs unanchored/later-line prose.
+        let failed_cases = [
+            (
+                Some("Rate limit exceeded: retry in 15 minutes"),
+                AttemptDisposition::QuotaDenied {
+                    retry_after: Some(Duration::from_secs(900)),
+                    scope: LimitScope::RollingWindow,
+                    reason: "rate_limited".to_owned(),
+                },
+            ),
+            (
+                Some("\n  TOO_MANY_REQUESTS: wait 72 hours\n"),
+                AttemptDisposition::QuotaDenied {
+                    retry_after: Some(Duration::from_secs(MAX_HUMAN_DURATION_SECONDS)),
+                    scope: LimitScope::RollingWindow,
+                    reason: "rate_limited".to_owned(),
+                },
+            ),
+            (
+                Some("Rate limit exceeded\nretry in 10 minutes"),
+                AttemptDisposition::QuotaDenied {
+                    retry_after: None,
+                    scope: LimitScope::RollingWindow,
+                    reason: "rate_limited".to_owned(),
+                },
+            ),
+            (
+                Some("CREDITS_EXHAUSTED"),
+                AttemptDisposition::QuotaDenied {
+                    retry_after: None,
+                    scope: LimitScope::BillingCycle,
+                    reason: "CREDITS_EXHAUSTED".to_owned(),
+                },
+            ),
+            (
+                Some("Monthly quota exceeded for workspace"),
+                AttemptDisposition::QuotaDenied {
+                    retry_after: None,
+                    scope: LimitScope::BillingCycle,
+                    reason: "billing_cycle_exhausted".to_owned(),
+                },
+            ),
+            (
+                Some("Internal parser failure while reviewing PR"),
+                AttemptDisposition::TransientFailure {
+                    reason: "FAILED".to_owned(),
+                },
+            ),
+            (
+                Some("PR diff mentions: Rate limit exceeded retry in 5 minutes"),
+                AttemptDisposition::TransientFailure {
+                    reason: "FAILED".to_owned(),
+                },
+            ),
+            (
+                Some("Internal error\nRate limit exceeded: retry in 5 minutes"),
+                AttemptDisposition::TransientFailure {
+                    reason: "FAILED".to_owned(),
+                },
+            ),
+            (
+                None,
+                AttemptDisposition::TransientFailure {
+                    reason: "FAILED".to_owned(),
+                },
+            ),
+        ];
+        for (failure_reason, expected) in failed_cases {
+            let payload = RemotePollPayload {
+                status: "FAILED".to_owned(),
+                failure_reason: failure_reason.map(str::to_owned),
+                ..RemotePollPayload::default()
+            };
+            assert_eq!(
+                adapter.probe(&receipt, &evidence_with(RemotePollState::Ok(payload))),
+                ProbeVerdict::Resolved(expected),
+                "failure_reason={failure_reason:?}"
+            );
+        }
+
+        // Unknown status (including wrong case) -> Uncertain.
+        for unknown in ["", "completed", "QUEUED", "PARTIAL"] {
+            let payload = RemotePollPayload {
+                status: unknown.to_owned(),
+                ..RemotePollPayload::default()
+            };
+            assert_eq!(
+                adapter.probe(&receipt, &evidence_with(RemotePollState::Ok(payload))),
+                ProbeVerdict::Resolved(AttemptDisposition::Uncertain {
+                    reason: "uncertain".to_owned(),
+                })
+            );
+        }
+
+        // Non-Ok RemotePollState variants.
+        assert_eq!(
+            adapter.probe(&receipt, &evidence_with(RemotePollState::NotFound)),
+            ProbeVerdict::Resolved(AttemptDisposition::TransientFailure {
+                reason: "remote_review_not_found".to_owned(),
+            })
+        );
+        assert_eq!(
+            adapter.probe(
+                &receipt,
+                &evidence_with(RemotePollState::FailedTransient(
+                    "transient_failure".to_owned()
+                ))
+            ),
+            ProbeVerdict::Waiting
+        );
+        assert_eq!(
+            adapter.probe(&receipt, &evidence_with(RemotePollState::NotRequested)),
+            ProbeVerdict::Waiting
+        );
+    }
+
+    #[test]
+    fn forbidden_error_code_normalization_and_classification() {
+        assert_eq!(
+            normalize_error_code("subscriptionInactive").as_deref(),
+            Some("SUBSCRIPTION_INACTIVE")
+        );
+        assert_eq!(
+            normalize_error_code("  tier-unavailable ").as_deref(),
+            Some("TIER_UNAVAILABLE")
+        );
+        // Reject prose, punctuation, whitespace inside codes, and repeated/edge separators.
+        for rejected in [
+            "   ",
+            "Subscription inactive.",
+            "Subscription inactive",
+            "tier--unavailable",
+            "_SUBSCRIPTION_INACTIVE",
+            "SUBSCRIPTION_INACTIVE_",
+            "SUBSCRIPTION_INACTIVE!",
+            "error.subscription_inactive",
+            &"A".repeat(MAX_ERROR_CODE_LEN + 1),
+        ] {
+            assert_eq!(
+                normalize_error_code(rejected),
+                None,
+                "expected None for {rejected:?}"
+            );
+        }
+
+        // Generic "FORBIDDEN" and speculative billing aliases must stay unmapped (config_error).
+        for unmapped in ["FORBIDDEN", "ACCOUNT_INACTIVE", "PAYMENT_REQUIRED"] {
+            assert_eq!(
+                classify_normalized_forbidden_code(unmapped),
+                None,
+                "expected None for {unmapped}"
+            );
+        }
+
+        // `code` takes precedence over generic `error`.
+        let JsonObject(body) = serde_json::from_str::<JsonObject<WireGreptileErrorBody>>(
+            r#"{"error": "Forbidden", "code": "subscription_unpaid"}"#,
+        )
+        .unwrap();
+        assert_eq!(body.classify(), Some(("SUBSCRIPTION_UNPAID", true)));
+
+        // Nested `error.errorCode` works too.
+        let JsonObject(nested) = serde_json::from_str::<JsonObject<WireGreptileErrorBody>>(
+            r#"{"error": {"errorCode": "tierUnavailable"}}"#,
+        )
+        .unwrap();
+        assert_eq!(nested.classify(), Some(("tier_unavailable", false)));
+
+        // Positional arrays are rejected for object DTOs (including nested `error`).
+        assert!(
+            serde_json::from_str::<JsonObject<WireGreptileErrorBody>>(
+                r#"["SUBSCRIPTION_INACTIVE"]"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<JsonObject<WireGreptileErrorBody>>(
+                r#"{"error": ["SUBSCRIPTION_INACTIVE"]}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<JsonObject<WireCreateCodeReviewResponse>>(r#"["rev-1"]"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<JsonObject<WireGreptileReview>>(r#"["COMPLETED"]"#).is_err()
+        );
+
+        // Prose in `error` or `message` alone is ignored.
+        let JsonObject(prose_err) = serde_json::from_str::<JsonObject<WireGreptileErrorBody>>(
+            r#"{"error": "Subscription inactive."}"#,
+        )
+        .unwrap();
+        assert_eq!(prose_err.classify(), None);
+        let JsonObject(msg_only) = serde_json::from_str::<JsonObject<WireGreptileErrorBody>>(
+            r#"{"message": "SUBSCRIPTION_INACTIVE"}"#,
+        )
+        .unwrap();
+        assert_eq!(msg_only.classify(), None);
+
+        // Underscore-suffixed quota codes do not match enum prefixes.
+        for non_quota in ["CREDITS_EXHAUSTED_NOT_APPLICABLE", "RATE_LIMITED_DISABLED"] {
+            assert_eq!(
+                classify_failure_reason(Some(non_quota)),
+                AttemptDisposition::TransientFailure {
+                    reason: "FAILED".to_owned(),
+                },
+                "expected FAILED for {non_quota}"
+            );
+        }
+    }
+
+    #[test]
+    fn repository_lookup_resolution_handles_wrappers_and_ambiguity() {
+        let parse = |raw: &str| {
+            let list: WireRepositoryList = serde_json::from_str(raw).unwrap();
+            resolve_single_repository_id(list.into_vec(), "github.com/acme/secondchair")
+        };
+        assert_eq!(parse(r#"[{"id": "repo-1"}]"#).as_deref(), Some("repo-1"));
+        assert_eq!(
+            parse(r#"{"repositories": [{"repositoryId": " repo-2 "}]}"#).as_deref(),
+            Some("repo-2")
+        );
+        assert_eq!(
+            parse(r#"{"data": [{"id": "repo-3", "remoteUrl": "https://GitHub.com/acme/secondchair.git/"}]}"#)
+                .as_deref(),
+            Some("repo-3")
+        );
+        // Filters out mismatched remoteUrl when another entry matches.
+        assert_eq!(
+            parse(r#"[{"id": "other", "remoteUrl": "github.com/acme/other"}, {"id": "exact", "remoteUrl": "github.com/acme/secondchair"}]"#)
+                .as_deref(),
+            Some("exact")
+        );
+        // Empty, control-char, or mismatched entries yield None.
+        assert_eq!(parse(r#"[]"#), None);
+        assert_eq!(parse(r#"{"repositories": []}"#), None);
+        assert_eq!(parse(r#"[{"id": "   "}]"#), None);
+        assert_eq!(parse(r#"[{"id": "bad\nid"}]"#), None);
+        assert_eq!(
+            parse(r#"[{"id": "other", "remoteUrl": "github.com/acme/other"}]"#),
+            None
+        );
+        // Ambiguous multiple distinct IDs yield None.
+        assert_eq!(parse(r#"[{"id": "r1"}, {"id": "r2"}]"#), None);
+        assert_eq!(
+            parse(r#"[{"id": "r1", "remoteUrl": "github.com/acme/secondchair"}, {"id": "r2"}]"#),
+            None
+        );
+    }
+}

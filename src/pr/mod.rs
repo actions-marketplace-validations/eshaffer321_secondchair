@@ -1,14 +1,14 @@
 //! Remote PR review routing contracts, state, compaction, pure transitions,
 //! GitHub Actions variable storage, shared probe helpers, orchestration loops
-//! (`dispatch`, `reconcile`), and the `coderabbit` comment-only adapter.
-//!
-//! The `greptile` REST API v1 adapter is added in Slice 1B.4.
+//! (`dispatch`, `reconcile`), and the `coderabbit` (comment-only) and
+//! `greptile` (REST API v1) adapters.
 
 pub mod coderabbit;
 pub mod compact;
 pub mod dispatch;
 pub mod duration;
 pub mod github_var;
+pub mod greptile;
 pub mod probe_helpers;
 pub mod reconcile;
 pub mod state;
@@ -91,7 +91,11 @@ pub struct PagedResult<T> {
 }
 
 /// Normalized vendor remote-poll payload (e.g., Greptile REST API v1).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// [`fmt::Debug`] redacts every vendor-controlled string field so raw vendor
+/// responses (such as echoed credentials in `failure_reason`) cannot leak into
+/// logs or formatted [`PrEvidence`] values.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemotePollPayload {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -106,6 +110,32 @@ pub struct RemotePollPayload {
     pub tier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attributed_author_key: Option<String>,
+}
+
+impl fmt::Debug for RemotePollPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemotePollPayload")
+            .field("status", &"[REDACTED]")
+            .field(
+                "skip_reason",
+                &self.skip_reason.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "failure_reason",
+                &self.failure_reason.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("billable_credits", &self.billable_credits)
+            .field(
+                "head_commit_key",
+                &self.head_commit_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("tier", &self.tier.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "attributed_author_key",
+                &self.attributed_author_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 /// Outcome of polling an API-triggered remote review.
@@ -444,6 +474,10 @@ impl fmt::Debug for TriggerResult {
 pub struct PrRuntime {
     pub github_read: Arc<dyn GitHubReadClient>,
     pub github_write: Arc<dyn GitHubWriteClient>,
+    /// Shared HTTP client for vendor-API adapters. Must be constructed via
+    /// [`crate::github::client::build_default_http_client`] (or
+    /// [`crate::github::client::build_http_client`]) so automatic redirects are
+    /// disabled (`redirect::Policy::none()`) and credentials are never forwarded.
     pub http: reqwest::Client,
     pub env: Arc<dyn EnvLookup>,
 }
@@ -1106,6 +1140,31 @@ impl MarkerTrustCache {
             Err(err) => Err(err.clone()),
         }
     }
+}
+
+/// Validates that a PR provider string field is non-empty after trimming and
+/// contains no ASCII control characters (including NUL, CR, LF, and DEL),
+/// without echoing the raw value.
+pub(crate) fn validate_single_line_field(
+    provider: &ProviderName,
+    field: &'static str,
+    value: &str,
+) -> Result<(), ValidationError> {
+    if value.trim().is_empty() {
+        return Err(ValidationError::InvalidProviderField {
+            provider: provider.clone(),
+            field,
+            reason: "must not be empty or whitespace-only",
+        });
+    }
+    if value.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(ValidationError::InvalidProviderField {
+            provider: provider.clone(),
+            field,
+            reason: "must not contain ASCII control characters or newlines",
+        });
+    }
+    Ok(())
 }
 
 /// Ensures `store` targets the exact repository passed to `dispatch` / `reconcile`

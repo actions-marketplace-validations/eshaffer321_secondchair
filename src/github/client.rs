@@ -139,14 +139,7 @@ impl fmt::Debug for GitHubClientConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Avoid printing raw userinfo or query strings if an unvalidated URL is
         // logged before `validate()`.
-        let safe_url = match Url::parse(self.base_url.trim()) {
-            Ok(mut url) if url.username().is_empty() && url.password().is_none() => {
-                url.set_query(None);
-                url.set_fragment(None);
-                url.to_string()
-            }
-            _ => "[REDACTED_OR_INVALID_URL]".to_owned(),
-        };
+        let safe_url = redact_url_for_debug(&self.base_url);
         f.debug_struct("GitHubClientConfig")
             .field("base_url", &safe_url)
             .field("api_version", &self.api_version)
@@ -315,8 +308,56 @@ pub fn parse_base_url(raw: &str) -> Result<Url, ValidationError> {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-fn parse_base_url_with_loopback(raw: &str) -> Result<Url, ValidationError> {
+pub(crate) fn parse_base_url_with_loopback(raw: &str) -> Result<Url, ValidationError> {
     parse_base_url_inner(raw, true)
+}
+
+fn has_http_authority_prefix(trimmed: &str) -> bool {
+    trimmed
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+        || trimmed
+            .get(..7)
+            .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+}
+
+/// Formats an unvalidated URL string for `Debug` output by stripping any query
+/// string and fragment, and redacting completely unless it is a hierarchical
+/// `http://` or `https://` URL with a host and no embedded credentials.
+pub(crate) fn redact_url_for_debug(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !has_http_authority_prefix(trimmed) {
+        return "[REDACTED_OR_INVALID_URL]".to_owned();
+    }
+    match Url::parse(trimmed) {
+        Ok(mut url)
+            if matches!(url.scheme(), "https" | "http")
+                && !url.cannot_be_a_base()
+                && url.host_str().is_some()
+                && url.username().is_empty()
+                && url.password().is_none() =>
+        {
+            url.set_query(None);
+            url.set_fragment(None);
+            url.to_string()
+        }
+        _ => "[REDACTED_OR_INVALID_URL]".to_owned(),
+    }
+}
+
+/// Appends each segment to `base` using [`Url::path_segments_mut`], trimming a
+/// single trailing empty segment first and percent-encoding each segment as a
+/// single path segment.
+pub(crate) fn append_url_segments(base: &Url, segments: &[&str]) -> Option<Url> {
+    let mut url = base.clone();
+    {
+        let mut path = url.path_segments_mut().ok()?;
+        path.pop_if_empty();
+        for segment in segments {
+            path.push(segment);
+        }
+    }
+    Some(url)
 }
 
 fn parse_base_url_inner(raw: &str, allow_http_loopback: bool) -> Result<Url, ValidationError> {
@@ -349,15 +390,16 @@ fn parse_base_url_inner(raw: &str, allow_http_loopback: bool) -> Result<Url, Val
             reason: "must include a host",
         });
     };
-    let scheme_ok = match url.scheme() {
-        "https" => true,
-        #[cfg(any(test, feature = "test-support"))]
-        "http" if allow_http_loopback => is_loopback_host_str(host_str),
-        _ => {
-            let _ = (host_str, allow_http_loopback);
-            false
-        }
-    };
+    let scheme_ok = has_http_authority_prefix(trimmed)
+        && match url.scheme() {
+            "https" => true,
+            #[cfg(any(test, feature = "test-support"))]
+            "http" if allow_http_loopback => is_loopback_host_str(host_str),
+            _ => {
+                let _ = (host_str, allow_http_loopback);
+                false
+            }
+        };
     if !scheme_ok {
         return Err(ValidationError::InvalidGithubApiBaseUrl {
             reason: "must use https://",
@@ -394,16 +436,19 @@ fn is_loopback_host_str(host: &str) -> bool {
 }
 
 #[derive(Clone)]
-struct RedactedAuthHeader(HeaderValue);
+pub(crate) struct RedactedAuthHeader(HeaderValue);
 
 impl RedactedAuthHeader {
-    fn from_bearer_token(token: &str) -> Result<Self, GitHubError> {
+    pub(crate) fn from_bearer_token(token: &str) -> Result<Self, GitHubError> {
+        // Reject ASCII control characters (except horizontal tab) and all
+        // non-ASCII bytes before trimming so `str::trim()` cannot silently
+        // strip invalid header whitespace like `\u{000B}`, `\u{000C}`, `\u{0085}`,
+        // or `\u{00A0}` (or trailing CR/LF).
+        if token.bytes().any(|b| (b < 0x20 && b != b'\t') || b >= 0x7F) {
+            return Err(GitHubError::Unauthorized);
+        }
         let trimmed = token.trim();
-        if trimmed.is_empty()
-            || trimmed
-                .bytes()
-                .any(|b| b == b'\r' || b == b'\n' || b == b'\0')
-        {
+        if trimmed.is_empty() {
             return Err(GitHubError::Unauthorized);
         }
         let mut value = HeaderValue::from_str(&format!("Bearer {trimmed}"))
@@ -412,8 +457,20 @@ impl RedactedAuthHeader {
         Ok(Self(value))
     }
 
-    fn as_header_value(&self) -> HeaderValue {
+    pub(crate) fn as_header_value(&self) -> HeaderValue {
         self.0.clone()
+    }
+
+    /// Returns `true` if `candidate` equals the loaded bearer token or (for
+    /// tokens of at least 8 bytes) embeds it as a substring.
+    pub(crate) fn exposes_token(&self, candidate: &str) -> bool {
+        let Ok(value) = self.0.to_str() else {
+            return false;
+        };
+        let Some(token) = value.strip_prefix("Bearer ") else {
+            return false;
+        };
+        !token.is_empty() && (candidate == token || (token.len() >= 8 && candidate.contains(token)))
     }
 }
 
@@ -480,21 +537,11 @@ impl GitHubHttpCore {
     }
 
     fn endpoint_url(&self, segments: &[&str]) -> Result<Url, GitHubError> {
-        let mut url = self.base_url.clone();
-        {
-            let mut path = url
-                .path_segments_mut()
-                .map_err(|()| GitHubError::Transport {
-                    reason: "invalid GitHub API base URL path",
-                    is_connect: true,
-                    is_timeout: false,
-                })?;
-            path.pop_if_empty();
-            for segment in segments {
-                path.push(segment);
-            }
-        }
-        Ok(url)
+        append_url_segments(&self.base_url, segments).ok_or(GitHubError::Transport {
+            reason: "invalid GitHub API base URL path",
+            is_connect: true,
+            is_timeout: false,
+        })
     }
 
     fn build_request<B: Serialize + ?Sized>(
@@ -1339,7 +1386,7 @@ fn map_error_status(status: u16, forbidden_hint: &'static str) -> GitHubError {
     }
 }
 
-fn same_origin(expected: &Url, candidate: &Url) -> bool {
+pub(crate) fn same_origin(expected: &Url, candidate: &Url) -> bool {
     if !candidate.username().is_empty() || candidate.password().is_some() {
         return false;
     }
@@ -1539,7 +1586,9 @@ fn page_query_number(url: &Url) -> Option<usize> {
         .find_map(|(k, v)| (k == "page").then(|| v.parse::<usize>().ok()).flatten())
 }
 
-async fn decode_json_bounded<T: DeserializeOwned>(mut resp: Response) -> Result<T, GitHubError> {
+pub(crate) async fn decode_json_bounded<T: DeserializeOwned>(
+    mut resp: Response,
+) -> Result<T, GitHubError> {
     if let Some(len) = resp.content_length()
         && usize::try_from(len).is_ok_and(|n| n > MAX_RESPONSE_BODY_BYTES)
     {

@@ -28,7 +28,7 @@ use crate::pr::probe_helpers::{
 use crate::pr::state::PendingReceipt;
 use crate::pr::{
     AttemptDisposition, EvidenceRequirements, PrAdapter, PrDispatchContext, PrEvidence, PrRuntime,
-    ProbeVerdict, TriggerResult,
+    ProbeVerdict, TriggerResult, validate_single_line_field,
 };
 use crate::types::{LimitScope, ProviderKind, ProviderName, TriggerMode};
 
@@ -111,28 +111,6 @@ impl CodeRabbitConfig {
             check_name: self.check_name.trim().to_owned(),
         }
     }
-}
-
-fn validate_single_line_field(
-    provider: &ProviderName,
-    field: &'static str,
-    value: &str,
-) -> Result<(), ValidationError> {
-    if value.trim().is_empty() {
-        return Err(ValidationError::InvalidProviderField {
-            provider: provider.clone(),
-            field,
-            reason: "must not be empty or whitespace-only",
-        });
-    }
-    if value.bytes().any(|b| b < 0x20 || b == 0x7F) {
-        return Err(ValidationError::InvalidProviderField {
-            provider: provider.clone(),
-            field,
-            reason: "must not contain ASCII control characters or newlines",
-        });
-    }
-    Ok(())
 }
 
 /// Comment-only CodeRabbit remote PR adapter (`ProviderKind::CodeRabbit`,
