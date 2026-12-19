@@ -7,7 +7,7 @@ description = "Stateful, quota-aware failover router for local and GitHub AI cod
 publish = false
 
 [features]
-# Enables `http://` loopback-only GitHub client construction for local `wiremock` tests.
+# Enables `http://` loopback-only test clients and the interrupted-sync persistence hook.
 # Never enabled in production builds (`cargo build`).
 test-support = []
 
@@ -18,6 +18,7 @@ clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "query", "http2", "charset", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1.54", features = ["rt", "rt-multi-thread", "macros", "signal", "process", "time", "io-util"] }

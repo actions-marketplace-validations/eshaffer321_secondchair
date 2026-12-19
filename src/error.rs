@@ -367,6 +367,22 @@ pub enum ValidationError {
         "`--config` path resolves to the workflow output `.github/workflows/secondchair.yml`; choose a different config path or pass `--no-workflow`"
     )]
     InitConfigConflictsWithWorkflow,
+
+    /// Intentionally omits the raw rejected ID so unexpected content or secrets
+    /// are never echoed into error messages or logs.
+    #[error("invalid `review.rules[{index}].id`: expected `^[a-z0-9][a-z0-9-]{{0,62}}$`")]
+    InvalidReviewRuleId { index: usize },
+
+    #[error("duplicate review rule ID `{id}` in `review.rules`")]
+    DuplicateReviewRuleId { id: String },
+
+    /// Intentionally omits raw rejected override values or keys so secrets
+    /// cannot leak into error messages or logs.
+    #[error("invalid `[overrides.{vendor}]`: {reason}")]
+    InvalidOverride {
+        vendor: &'static str,
+        reason: &'static str,
+    },
 }
 
 impl ValidationError {
@@ -701,6 +717,109 @@ impl StateError {
     }
 }
 
+/// Sanitized errors returned by the unified config compiler and
+/// `.secondchair/sync.lock` safety layer (`01 §6`).
+///
+/// Deliberately never retains raw `serde_json::Error` values, user review
+/// instructions, override values, or rendered target contents in `Display`,
+/// `Debug`, or [`std::error::Error::source`].
+#[derive(Debug, Error)]
+pub enum SyncError {
+    #[error(
+        "refusing to modify or remove unmanaged, modified, or non-regular path (pass `--force` only to overwrite existing regular targets): {}",
+        path.display()
+    )]
+    OverwriteRefused { path: PathBuf },
+
+    #[error("refusing to traverse or modify symlinked path: {}", path.display())]
+    SymlinkRefused { path: PathBuf },
+
+    #[error(
+        "compiled config drift detected in {} file(s): {}",
+        paths.len(),
+        display_path_list(paths)
+    )]
+    DriftDetected { paths: Vec<PathBuf> },
+
+    #[error("sync I/O error at {}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// Sanitized rendering or target-planning failure (never embeds raw content).
+    #[error("failed to render sync target {}: {message}", path.display())]
+    Render {
+        path: PathBuf,
+        message: &'static str,
+    },
+
+    /// Sanitized `.secondchair/sync.lock` parse, schema, or validation error.
+    ///
+    /// Restricts `message` to a `&'static str` and omits raw `serde_json::Error`
+    /// so untrusted lockfile keys/values cannot leak into error output.
+    #[error(
+        "invalid sync lockfile{}{}: {message}",
+        display_path_suffix(path),
+        display_location(*line, *column)
+    )]
+    Lockfile {
+        path: Option<PathBuf>,
+        line: Option<usize>,
+        column: Option<usize>,
+        message: &'static str,
+    },
+}
+
+impl SyncError {
+    /// Builds a sanitized [`SyncError::Lockfile`] from a `serde_json` decode
+    /// error without retaining raw JSON input.
+    #[must_use]
+    pub(crate) fn from_lockfile_json_error(path: Option<PathBuf>, err: &serde_json::Error) -> Self {
+        let line = NonZeroUsize::new(err.line()).map(NonZeroUsize::get);
+        let column = line.and_then(|_| NonZeroUsize::new(err.column()).map(NonZeroUsize::get));
+        Self::Lockfile {
+            path,
+            line,
+            column,
+            message: sanitize_json_error(err),
+        }
+    }
+
+    /// Builds a [`SyncError::Lockfile`] for a semantic lockfile validation error.
+    #[must_use]
+    pub(crate) fn lockfile(path: Option<PathBuf>, message: &'static str) -> Self {
+        Self::Lockfile {
+            path,
+            line: None,
+            column: None,
+            message,
+        }
+    }
+
+    /// Returns the numeric CLI exit code for this error (`01 §6`):
+    /// - [`Self::OverwriteRefused`] / [`Self::SymlinkRefused`] → `3`
+    /// - [`Self::DriftDetected`] → `4`
+    /// - [`Self::Io`] / [`Self::Render`] / [`Self::Lockfile`] → `1`
+    #[must_use]
+    pub const fn exit_code(&self) -> u8 {
+        match self {
+            Self::OverwriteRefused { .. } | Self::SymlinkRefused { .. } => {
+                exit_code::OVERWRITE_OR_SYMLINK
+            }
+            Self::DriftDetected { .. } => exit_code::SYNC_DRIFT,
+            Self::Io { .. } | Self::Render { .. } | Self::Lockfile { .. } => exit_code::RUNTIME,
+        }
+    }
+
+    /// Returns the `std::process::ExitCode` for this error.
+    #[must_use]
+    pub fn process_exit_code(&self) -> ExitCode {
+        ExitCode::from(self.exit_code())
+    }
+}
+
 /// Sanitized top-level orchestration error taxonomy (`01 §6`).
 ///
 /// Deliberately never retains raw tokens, headers, HTTP bodies, or
@@ -857,6 +976,9 @@ fn sanitize_serde_data_message(msg: &str) -> Option<&'static str> {
     if msg.starts_with("missing field `attempt_ledger`") {
         return Some("missing required field `attempt_ledger`");
     }
+    if msg.starts_with("missing field `files`") {
+        return Some("missing required field `files`");
+    }
 
     let mapped = if msg.starts_with("missing field ") {
         "missing required field"
@@ -956,6 +1078,14 @@ fn display_path_suffix(path: &Option<PathBuf>) -> String {
         Some(p) => format!(" {}", p.display()),
         None => String::new(),
     }
+}
+
+fn display_path_list(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn display_location(line: Option<usize>, column: Option<usize>) -> String {

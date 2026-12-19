@@ -16,7 +16,7 @@ Because neither GitHub nor review vendors provide distributed transactions, `sec
 
 ## Project Status
 
-**Early development — Milestone 1A complete (`v0.1.0-alpha.1`), Milestone 1B offline complete (Slices 1B.1–1B.6; live canary & `M0.1–M0.3` pending), and Milestone 2 offline adapters (`cubic` Slice 2.1 & `sourcery` Slice 2.2; `M0.8` pending) implemented.**
+**Early development — Milestone 1A complete (`v0.1.0-alpha.1`), Milestone 1B offline complete (Slices 1B.1–1B.6; live canary & `M0.1–M0.3` pending), Milestone 2 offline adapters (`cubic` Slice 2.1 & `sourcery` Slice 2.2; `M0.8` pending), and Milestone 3 compiler core (Slice 3.1; emitters & `sync` CLI pending in Slice 3.2) implemented.**
 
 Currently implemented:
 - Crate skeleton (Rust Edition `2024`, MSRV `1.89`, `#![forbid(unsafe_code)]`, `clippy::disallowed_types` for `HashMap`/`HashSet`).
@@ -28,9 +28,10 @@ Currently implemented:
 - Shared UTC rolling (`1h`/`7d`) and monthly (`reset_day` `1..=28`) quota math with checked arithmetic, `LocalState` keyed by `BucketId`, and `FileLocalStore` (sidecar `File::lock` via `spawn_blocking`, atomic rename, unique reservations, and dead-PID/expiry orphan sweeps).
 - Local subprocess runner (`env_clear()` allowlist, single-pass placeholders, bounded `git diff` stdin, `10 MiB` per-stream output caps, Unix process-group `SIGKILL` teardown), `coderabbit-cli` (`--agent` NDJSON) adapter, `command` adapter, and `run_local()` failover cascade.
 - Remote PR routing engine: pure `PrState` / 4-step compaction / transition functions, dual-token GitHub REST client (`GITHUB_TOKEN` read + `SECONDCHAIR_GITHUB_TOKEN` write), `GithubActionsVarStore` with exclusive-CI-writer guard, `secondchair:v1` markers and anchored `probe_helpers`, `dispatch` (durable `Submitting` protocol), `reconcile`, `coderabbit` (comment-only), `greptile` (REST API v1), `cubic` (comment-only, provisional `M0.8` defaults/templates), and `sourcery` (comment-only, `commit_statuses` without `check_runs`, provisional `M0.8` defaults/templates) adapters, and read-only native auto-review detector (`src/config/detect.rs`).
+- Unified config compiler core (Slice 3.1, unconditional): additive optional `.secondchair.toml` sections (`[review]`, `[[review.rules]]`, `[triggers.vendor_native]`, `[sync]`, `[overrides]`), `VendorConfigKind` deduplication (including `coderabbit` + `coderabbit-cli` collapse and `claude` profile detection), recursive `BTreeMap`-backed deep-merge, deterministic kebab-case rule-ID derivation (`<= 63` chars with `-2`/`-3` collision suffixes), and `.secondchair/sync.lock` overwrite/symlink-safe staged atomic writes (`0644`, manifest-last, exclusive `create_new` backups, digest-checked pruning, and read-only drift checks).
 - CLI binary (`secondchair run`, `status [--repo]`, `reset [--repo]`, `dispatch`, `reconcile`, `init`), command/backend/CI compatibility guards, uniform `--json` envelope on `stdout`, stderr-only `tracing`, and `SIGINT`/`SIGTERM` (Unix, terminating active child process groups) or Ctrl-C (non-Unix, terminating the direct child process) shutdown handling.
 
-Not yet completed: live sandbox canary validation for `v0.1.0` (`M0.1–M0.3`, `M0.5–M0.7`), live `M0.8` fixture capture for `cubic` and `sourcery` (before `v0.1.1`), and the `sync` config compiler (Milestone 3). See [`docs/design/06-roadmap-and-verification.md`](docs/design/06-roadmap-and-verification.md) for the full roadmap.
+Not yet completed: live sandbox canary validation for `v0.1.0` (`M0.1–M0.3`, `M0.5–M0.7`), live `M0.8` fixture capture for `cubic` and `sourcery` (before `v0.1.1`), and the Slice 3.2 vendor emitters, `sync` CLI subcommand, and `init` sync hook (before `v0.2.0`). See [`docs/design/06-roadmap-and-verification.md`](docs/design/06-roadmap-and-verification.md) for the full roadmap.
 
 ## Local Quickstart
 

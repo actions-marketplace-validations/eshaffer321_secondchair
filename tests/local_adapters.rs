@@ -231,7 +231,7 @@ fn placeholder_substitution_handles_pr_repo_sha_base_and_preserves_braces() {
     );
 }
 
-/// Consolidated Slice 1B.2 manifest and lockfile invariant contract.
+/// Consolidated Slice 1B.2 / 3.1 manifest and lockfile invariant contract.
 #[test]
 fn slice_1b2_manifest_contract() {
     let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
@@ -336,18 +336,30 @@ fn slice_1b2_manifest_contract() {
         Some(vec!["test-support"])
     );
 
-    let forbidden_crates = ["serde-saphyr", "similar", "sha2"];
+    assert_eq!(
+        deps.get("sha2").and_then(toml::Value::as_str),
+        Some("0.10"),
+        "`sha2 = \"0.10\"` (default features) must exist in [dependencies] for Slice 3.1"
+    );
+
+    let forbidden_crates = ["serde-saphyr", "similar"];
     let check_table = |label: &str, section: &str, table: &toml::map::Map<String, toml::Value>| {
         for forbidden in forbidden_crates {
             assert!(
                 !table.contains_key(forbidden),
-                "`{forbidden}` must not appear in [{label}] during Slice 1B.2"
+                "`{forbidden}` must not appear in [{label}] until Slice 3.2"
             );
         }
         if table.contains_key("reqwest") {
             assert_eq!(
                 label, "dependencies",
                 "`reqwest` is allowed only in [dependencies], not [{label}]"
+            );
+        }
+        if table.contains_key("sha2") {
+            assert_eq!(
+                label, "dependencies",
+                "`sha2` is allowed only in [dependencies], not [{label}]"
             );
         }
         if section != "dev-dependencies" {
@@ -392,9 +404,13 @@ fn slice_1b2_manifest_contract() {
         let needle = format!("name = \"{forbidden}\"");
         assert!(
             !lock_text.contains(&needle),
-            "`{forbidden}` must not appear in Cargo.lock during Slice 1B.2"
+            "`{forbidden}` must not appear in Cargo.lock until Slice 3.2"
         );
     }
+    assert!(
+        lock_text.contains("name = \"sha2\""),
+        "`sha2` must be locked in Cargo.lock for Slice 3.1"
+    );
     let deps = manifest["dependencies"].as_table().unwrap();
     for required in ["async-trait", "tracing", "clap", "tracing-subscriber"] {
         assert!(deps.contains_key(required), "missing M1A dep `{required}`");

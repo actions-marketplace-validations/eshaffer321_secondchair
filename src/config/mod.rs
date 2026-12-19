@@ -24,6 +24,7 @@ use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::clock::{Clock, SystemClock};
+use crate::compiler::VendorConfigKind;
 use crate::env::EnvLookup;
 use crate::error::{ConfigError, ValidationError};
 use crate::github::client::{
@@ -65,6 +66,9 @@ use crate::types::{BreakerScope, BucketId, ProviderKind, ProviderName, ResetDay,
 
 /// Supported `schema_version` for both user and repository configuration files.
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+
+/// Default CodeRabbit `.coderabbit.yaml` schema version emitted by `sync` (`02 §3`).
+pub const DEFAULT_CODERABBIT_SCHEMA_VERSION: u32 = 2;
 
 /// Default filename for repository-scoped configuration.
 pub const REPO_CONFIG_FILENAME: &str = ".secondchair.toml";
@@ -469,15 +473,26 @@ impl fmt::Debug for RedactedList {
     }
 }
 
+struct RedactedMap(usize);
+
+impl fmt::Debug for RedactedMap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[REDACTED; {} keys]", self.0)
+    }
+}
+
 /// Semi-trusted repository configuration (`.secondchair.toml`).
 ///
 /// Accepts `schema_version`, optional `[local]`, `[state]`, `[routing]`,
-/// `[triggers.dispatch]`, and `[[providers]]` (`coderabbit`, `greptile`,
-/// `cubic`, and `sourcery`). Deserialization routes through a private raw schema with
+/// `[triggers.dispatch]`, `[[providers]]` (`coderabbit`, `greptile`, `cubic`,
+/// and `sourcery`), and additive Milestone 3 compiler sections (`[review]`,
+/// `[[review.rules]]`, `[triggers.vendor_native]`, `[sync]`, `[overrides]`).
+/// Deserialization routes through a private raw schema with
 /// `#[serde(deny_unknown_fields)]`, rejecting executable fields (`argv`,
 /// `env_passthrough`, `state_file`, `profiles`), local provider kinds, and
 /// positional arrays for config tables. Does not derive [`Serialize`] so
-/// unredacted URLs and `api_key_env` names cannot be serialized accidentally.
+/// unredacted URLs, `api_key_env` names, and override values cannot be
+/// serialized accidentally.
 /// Prefer [`RepoConfig::from_toml_str`] and [`RepoConfig::load`] over calling
 /// `toml::from_str` directly so parse errors are sanitized.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -494,6 +509,12 @@ pub struct RepoConfig {
     pub triggers: RepoTriggersConfig,
     #[serde(default)]
     pub providers: Vec<RepoProviderConfig>,
+    #[serde(default)]
+    pub review: RepoReviewConfig,
+    #[serde(default)]
+    pub sync: RepoSyncConfig,
+    #[serde(default)]
+    pub overrides: RepoOverridesConfig,
 }
 
 impl RepoConfig {
@@ -871,6 +892,199 @@ impl RepoRoutingConfig {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RepoTriggersConfig {
     pub dispatch: PrDispatchTriggerConfig,
+    pub vendor_native: RepoVendorNativeTriggerConfig,
+}
+
+/// Optional `[triggers.vendor_native]` table compiled into vendor configs by
+/// `sync` (`02 §3`, all flags default to `false`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RepoVendorNativeTriggerConfig {
+    pub auto_review: bool,
+    pub incremental: bool,
+    pub drafts: bool,
+    pub rebase: bool,
+}
+
+/// Desired review verbosity compiled into vendor-specific settings (`02 §3`).
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ReviewVerbosity {
+    Concise,
+    #[default]
+    Balanced,
+    Thorough,
+}
+
+/// Severity level attached to a `[[review.rules]]` entry (`02 §3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleSeverity {
+    Low,
+    Medium,
+    High,
+}
+
+/// Optional `[review]` table inside `.secondchair.toml` (`02 §3`).
+///
+/// [`fmt::Debug`] redacts free-form review text and path-glob lists so
+/// accidentally pasted secrets are never formatted.
+#[derive(Default, Clone, PartialEq, Eq)]
+pub struct RepoReviewConfig {
+    pub language: Option<String>,
+    pub verbosity: ReviewVerbosity,
+    pub ignore: Vec<String>,
+    pub instructions: Option<String>,
+    pub rules: Vec<ReviewRuleConfig>,
+}
+
+impl fmt::Debug for RepoReviewConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RepoReviewConfig")
+            .field("language", &self.language.as_ref().map(|_| Redacted))
+            .field("verbosity", &self.verbosity)
+            .field("ignore", &RedactedList(self.ignore.len()))
+            .field(
+                "instructions",
+                &self.instructions.as_ref().map(|_| Redacted),
+            )
+            .field("rules", &self.rules)
+            .finish()
+    }
+}
+
+/// Single `[[review.rules]]` entry inside `.secondchair.toml` (`02 §3`).
+///
+/// [`fmt::Debug`] redacts `name`, `instruction`, `paths`, and `exclude`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReviewRuleConfig {
+    pub id: Option<String>,
+    pub name: String,
+    pub instruction: String,
+    pub paths: Vec<String>,
+    pub exclude: Vec<String>,
+    pub severity: RuleSeverity,
+}
+
+impl fmt::Debug for ReviewRuleConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReviewRuleConfig")
+            .field("id", &self.id)
+            .field("name", &Redacted)
+            .field("instruction", &Redacted)
+            .field("paths", &RedactedList(self.paths.len()))
+            .field("exclude", &RedactedList(self.exclude.len()))
+            .field("severity", &self.severity)
+            .finish()
+    }
+}
+
+/// Controls whether `secondchair sync` emits `REVIEW.md` for Claude (`02 §3`, `02 §6.1`).
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ClaudeReviewMdMode {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+/// Optional `[sync]` table inside `.secondchair.toml` (`02 §3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RepoSyncConfig {
+    pub enabled: bool,
+    pub claude_review_md: ClaudeReviewMdMode,
+    pub coderabbit_schema_version: u32,
+    pub backup_on_force: bool,
+}
+
+impl Default for RepoSyncConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            claude_review_md: ClaudeReviewMdMode::Auto,
+            coderabbit_schema_version: DEFAULT_CODERABBIT_SCHEMA_VERSION,
+            backup_on_force: false,
+        }
+    }
+}
+
+/// Optional `[overrides.claude]` table (`02 §3–§4`).
+///
+/// `raw` is mutually exclusive with `prepend` and `append`. [`fmt::Debug`]
+/// redacts all string fields.
+#[derive(Default, Clone, PartialEq, Eq)]
+pub struct ClaudeOverrideConfig {
+    pub prepend: Option<String>,
+    pub append: Option<String>,
+    pub raw: Option<String>,
+}
+
+impl fmt::Debug for ClaudeOverrideConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClaudeOverrideConfig")
+            .field("prepend", &self.prepend.as_ref().map(|_| Redacted))
+            .field("append", &self.append.as_ref().map(|_| Redacted))
+            .field("raw", &self.raw.as_ref().map(|_| Redacted))
+            .finish()
+    }
+}
+
+/// Optional `[overrides]` table inside `.secondchair.toml` (`02 §3–§4`).
+///
+/// Accepts strictly keys in [`VendorConfigKind`] (`coderabbit`, `greptile`,
+/// `cubic`, `sourcery`, `claude`). Structured vendor tables are converted into
+/// `BTreeMap`-backed `serde_json::Map` values (rejecting native TOML datetimes
+/// and non-finite floats). [`fmt::Debug`] redacts table contents.
+#[derive(Default, Clone, PartialEq, Eq)]
+pub struct RepoOverridesConfig {
+    pub coderabbit: Option<serde_json::Map<String, serde_json::Value>>,
+    pub greptile: Option<serde_json::Map<String, serde_json::Value>>,
+    pub cubic: Option<serde_json::Map<String, serde_json::Value>>,
+    pub sourcery: Option<serde_json::Map<String, serde_json::Value>>,
+    pub claude: Option<ClaudeOverrideConfig>,
+}
+
+impl RepoOverridesConfig {
+    /// Returns the structured override table for `vendor`, or `None` when unset
+    /// (or for [`VendorConfigKind::Claude`], which uses [`Self::claude`]).
+    #[must_use]
+    pub fn table_for(
+        &self,
+        vendor: VendorConfigKind,
+    ) -> Option<&serde_json::Map<String, serde_json::Value>> {
+        match vendor {
+            VendorConfigKind::CodeRabbit => self.coderabbit.as_ref(),
+            VendorConfigKind::Greptile => self.greptile.as_ref(),
+            VendorConfigKind::Cubic => self.cubic.as_ref(),
+            VendorConfigKind::Sourcery => self.sourcery.as_ref(),
+            VendorConfigKind::Claude => None,
+        }
+    }
+}
+
+impl fmt::Debug for RepoOverridesConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RepoOverridesConfig")
+            .field(
+                "coderabbit",
+                &self.coderabbit.as_ref().map(|m| RedactedMap(m.len())),
+            )
+            .field(
+                "greptile",
+                &self.greptile.as_ref().map(|m| RedactedMap(m.len())),
+            )
+            .field("cubic", &self.cubic.as_ref().map(|m| RedactedMap(m.len())))
+            .field(
+                "sourcery",
+                &self.sourcery.as_ref().map(|m| RedactedMap(m.len())),
+            )
+            .field("claude", &self.claude)
+            .finish()
+    }
 }
 
 /// Semi-trusted remote PR provider entry under `[[providers]]` (`02 §3–§4`).
@@ -1448,6 +1662,12 @@ struct RawRepoConfig {
     triggers: RawRepoTriggersConfig,
     #[serde(default, deserialize_with = "deserialize_table_vec")]
     providers: Vec<RawRepoProviderConfig>,
+    #[serde(default, deserialize_with = "deserialize_table_only")]
+    review: RawRepoReviewConfig,
+    #[serde(default, deserialize_with = "deserialize_table_only")]
+    sync: RawRepoSyncConfig,
+    #[serde(default, deserialize_with = "deserialize_table_only")]
+    overrides: RawRepoOverridesConfig,
 }
 
 /// Deserializes a TOML array strictly as table elements, rejecting Serde's
@@ -1472,7 +1692,7 @@ where
 /// Deserializes a TOML section strictly from a map/table, rejecting Serde's
 /// default positional-sequence representation (e.g., `local = []` or
 /// `routing = []`) and arrays of tables (`[[local]]`).
-fn deserialize_table_only<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+pub(crate) fn deserialize_table_only<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
@@ -1498,6 +1718,15 @@ where
     }
 
     deserializer.deserialize_map(TableOnlyVisitor(std::marker::PhantomData))
+}
+
+/// Deserializes an optional TOML section strictly from a map/table when present.
+fn deserialize_opt_table_only<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    deserialize_table_only(deserializer).map(Some)
 }
 
 #[derive(Default, Deserialize)]
@@ -1586,6 +1815,101 @@ impl Default for RawRepoRoutingConfig {
 struct RawRepoTriggersConfig {
     #[serde(default, deserialize_with = "deserialize_table_only")]
     dispatch: RawRepoDispatchTriggerConfig,
+    #[serde(default, deserialize_with = "deserialize_table_only")]
+    vendor_native: RawRepoVendorNativeTriggerConfig,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRepoVendorNativeTriggerConfig {
+    #[serde(default)]
+    auto_review: bool,
+    #[serde(default)]
+    incremental: bool,
+    #[serde(default)]
+    drafts: bool,
+    #[serde(default)]
+    rebase: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRepoReviewConfig {
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    verbosity: ReviewVerbosity,
+    #[serde(default)]
+    ignore: Vec<String>,
+    #[serde(default)]
+    instructions: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_table_vec")]
+    rules: Vec<RawReviewRuleConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawReviewRuleConfig {
+    #[serde(default)]
+    id: Option<String>,
+    name: String,
+    instruction: String,
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    exclude: Vec<String>,
+    severity: RuleSeverity,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRepoSyncConfig {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    claude_review_md: ClaudeReviewMdMode,
+    #[serde(default = "default_coderabbit_schema_version")]
+    coderabbit_schema_version: u32,
+    #[serde(default)]
+    backup_on_force: bool,
+}
+
+impl Default for RawRepoSyncConfig {
+    fn default() -> Self {
+        let d = RepoSyncConfig::default();
+        Self {
+            enabled: d.enabled,
+            claude_review_md: d.claude_review_md,
+            coderabbit_schema_version: d.coderabbit_schema_version,
+            backup_on_force: d.backup_on_force,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawClaudeOverrideConfig {
+    #[serde(default)]
+    prepend: Option<String>,
+    #[serde(default)]
+    append: Option<String>,
+    #[serde(default)]
+    raw: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRepoOverridesConfig {
+    #[serde(default)]
+    coderabbit: Option<toml::Value>,
+    #[serde(default)]
+    greptile: Option<toml::Value>,
+    #[serde(default)]
+    cubic: Option<toml::Value>,
+    #[serde(default)]
+    sourcery: Option<toml::Value>,
+    #[serde(default, deserialize_with = "deserialize_opt_table_only")]
+    claude: Option<RawClaudeOverrideConfig>,
 }
 
 #[derive(Deserialize)]
@@ -1898,11 +2222,123 @@ impl TryFrom<RawRepoConfig> for RepoConfig {
                     include_base_branches: raw.triggers.dispatch.include_base_branches,
                     ignore_base_branches: raw.triggers.dispatch.ignore_base_branches,
                 },
+                vendor_native: RepoVendorNativeTriggerConfig {
+                    auto_review: raw.triggers.vendor_native.auto_review,
+                    incremental: raw.triggers.vendor_native.incremental,
+                    drafts: raw.triggers.vendor_native.drafts,
+                    rebase: raw.triggers.vendor_native.rebase,
+                },
             },
             providers,
+            review: RepoReviewConfig {
+                language: raw.review.language,
+                verbosity: raw.review.verbosity,
+                ignore: raw.review.ignore,
+                instructions: raw.review.instructions,
+                rules: raw
+                    .review
+                    .rules
+                    .into_iter()
+                    .map(|r| ReviewRuleConfig {
+                        id: r.id,
+                        name: r.name,
+                        instruction: r.instruction,
+                        paths: r.paths,
+                        exclude: r.exclude,
+                        severity: r.severity,
+                    })
+                    .collect(),
+            },
+            sync: RepoSyncConfig {
+                enabled: raw.sync.enabled,
+                claude_review_md: raw.sync.claude_review_md,
+                coderabbit_schema_version: raw.sync.coderabbit_schema_version,
+                backup_on_force: raw.sync.backup_on_force,
+            },
+            overrides: RepoOverridesConfig {
+                coderabbit: raw
+                    .overrides
+                    .coderabbit
+                    .map(|v| toml_override_table(VendorConfigKind::CodeRabbit.as_str(), v))
+                    .transpose()?,
+                greptile: raw
+                    .overrides
+                    .greptile
+                    .map(|v| toml_override_table(VendorConfigKind::Greptile.as_str(), v))
+                    .transpose()?,
+                cubic: raw
+                    .overrides
+                    .cubic
+                    .map(|v| toml_override_table(VendorConfigKind::Cubic.as_str(), v))
+                    .transpose()?,
+                sourcery: raw
+                    .overrides
+                    .sourcery
+                    .map(|v| toml_override_table(VendorConfigKind::Sourcery.as_str(), v))
+                    .transpose()?,
+                claude: raw.overrides.claude.map(|c| ClaudeOverrideConfig {
+                    prepend: c.prepend,
+                    append: c.append,
+                    raw: c.raw,
+                }),
+            },
         };
         cfg.validate()?;
         Ok(cfg)
+    }
+}
+
+fn toml_override_table(
+    vendor: &'static str,
+    value: toml::Value,
+) -> Result<serde_json::Map<String, serde_json::Value>, ValidationError> {
+    match value {
+        toml::Value::Table(table) => {
+            let mut map = serde_json::Map::new();
+            for (k, v) in table {
+                map.insert(k, toml_value_to_json(vendor, v)?);
+            }
+            Ok(map)
+        }
+        _ => Err(ValidationError::InvalidOverride {
+            vendor,
+            reason: "override section must be a TOML table",
+        }),
+    }
+}
+
+fn toml_value_to_json(
+    vendor: &'static str,
+    value: toml::Value,
+) -> Result<serde_json::Value, ValidationError> {
+    match value {
+        toml::Value::String(s) => Ok(serde_json::Value::String(s)),
+        toml::Value::Integer(i) => Ok(serde_json::Value::Number(i.into())),
+        toml::Value::Float(f) => serde_json::Number::from_f64(f)
+            .map(serde_json::Value::Number)
+            .ok_or(ValidationError::InvalidOverride {
+                vendor,
+                reason: "non-finite float values (NaN, inf) are not supported",
+            }),
+        toml::Value::Boolean(b) => Ok(serde_json::Value::Bool(b)),
+        toml::Value::Datetime(_) => Err(ValidationError::InvalidOverride {
+            vendor,
+            reason: "native TOML datetime values are not supported; use quoted RFC 3339 strings",
+        }),
+        toml::Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(toml_value_to_json(vendor, item)?);
+            }
+            Ok(serde_json::Value::Array(out))
+        }
+        toml::Value::Table(table) => {
+            let mut map = serde_json::Map::new();
+            for (k, v) in table {
+                map.insert(k, toml_value_to_json(vendor, v)?);
+            }
+            Ok(serde_json::Value::Object(map))
+        }
     }
 }
 
@@ -2139,6 +2575,10 @@ const fn default_max_stdin_bytes() -> usize {
 
 const fn default_true() -> bool {
     true
+}
+
+const fn default_coderabbit_schema_version() -> u32 {
+    DEFAULT_CODERABBIT_SCHEMA_VERSION
 }
 
 fn default_state_variable_name() -> String {

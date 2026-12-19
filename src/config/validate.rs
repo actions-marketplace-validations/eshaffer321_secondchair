@@ -3,9 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
+use crate::compiler::merge::resolve_rule_ids;
 use crate::config::{
-    CONFIG_SCHEMA_VERSION, LocalProfileConfig, RepoConfig, UserConfig, default_clock,
-    is_valid_state_file_name,
+    CONFIG_SCHEMA_VERSION, LocalProfileConfig, RepoConfig, RepoOverridesConfig, RepoReviewConfig,
+    UserConfig, default_clock, is_valid_state_file_name,
 };
 use crate::error::ValidationError;
 use crate::github::client::parse_base_url;
@@ -75,7 +76,7 @@ pub fn is_forbidden_shell(program: &str) -> bool {
     FORBIDDEN_SHELLS.contains(&lower.as_str()) || FORBIDDEN_SHELLS.contains(&stem)
 }
 
-fn extract_program_basename(program: &str) -> &str {
+pub(crate) fn extract_program_basename(program: &str) -> &str {
     program
         .trim()
         .trim_end_matches(['/', '\\'])
@@ -213,6 +214,27 @@ pub fn validate_repo_config(cfg: &RepoConfig) -> Result<(), ValidationError> {
     let _ = cfg.build_github_client_config(std::sync::Arc::clone(&clock))?;
     let _ = cfg.build_pr_engine_config(clock)?;
 
+    validate_review_config(&cfg.review)?;
+    validate_overrides_config(&cfg.overrides)?;
+
+    Ok(())
+}
+
+fn validate_review_config(review: &RepoReviewConfig) -> Result<(), ValidationError> {
+    let _ = resolve_rule_ids(&review.rules)?;
+    Ok(())
+}
+
+fn validate_overrides_config(overrides: &RepoOverridesConfig) -> Result<(), ValidationError> {
+    if let Some(ref claude) = overrides.claude
+        && claude.raw.is_some()
+        && (claude.prepend.is_some() || claude.append.is_some())
+    {
+        return Err(ValidationError::InvalidOverride {
+            vendor: "claude",
+            reason: "`raw` cannot be combined with `prepend` or `append`",
+        });
+    }
     Ok(())
 }
 
