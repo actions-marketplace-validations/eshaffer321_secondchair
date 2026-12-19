@@ -15,11 +15,15 @@ Walk the user through setup step by step. Run `secondchair <cmd> --help` if unsu
    ```
 2. **Check available local CLIs:** `coderabbit`, `claude`, `codex`, etc.
 3. **Create trusted user config (`0600`):**
-   - Path: `$XDG_CONFIG_HOME/secondchair/config.toml` (fallback `~/.config/secondchair/config.toml`).
+   - Path: `${XDG_CONFIG_HOME:-$HOME/.config}/secondchair/config.toml`.
    - Confirm with the user which CLIs, order, caps, and auth env vars they want before writing.
    - `coderabbit-cli` uses `kind = "coderabbit-cli"` (parses `--agent` NDJSON).
    - Other CLIs (`claude -p`, `codex`, etc.) use `kind = "command"` with `stdin_mode = "git_diff"`.
-   - Set permissions: `chmod 700 ~/.config/secondchair && chmod 600 ~/.config/secondchair/config.toml`.
+   - Set permissions on the same resolved directory and file:
+     ```bash
+     cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/secondchair"
+     chmod 700 "$cfg_dir" && chmod 600 "$cfg_dir/config.toml"
+     ```
 4. **Verify:**
    ```bash
    secondchair run --dry-run --json
