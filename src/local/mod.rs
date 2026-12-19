@@ -235,7 +235,6 @@ impl LocalRunReport {
     }
 
     /// Returns the [`ExitCode`] corresponding to [`Self::exit_code`].
-    #[must_use]
     pub fn process_exit_code(&self) -> ExitCode {
         ExitCode::from(self.exit_code())
     }

@@ -406,7 +406,6 @@ impl ValidationError {
     }
 
     /// Returns the `std::process::ExitCode` for this error (`2`).
-    #[must_use]
     pub fn process_exit_code(&self) -> ExitCode {
         ExitCode::from(self.exit_code())
     }
@@ -482,7 +481,6 @@ impl ConfigError {
     }
 
     /// Returns the `std::process::ExitCode` for this error (`2`).
-    #[must_use]
     pub fn process_exit_code(&self) -> ExitCode {
         ExitCode::from(self.exit_code())
     }
@@ -575,7 +573,6 @@ impl GitHubError {
     }
 
     /// Returns the `std::process::ExitCode` for this error.
-    #[must_use]
     pub fn process_exit_code(&self) -> ExitCode {
         ExitCode::from(self.exit_code())
     }
@@ -724,7 +721,6 @@ impl StateError {
     }
 
     /// Returns the `std::process::ExitCode` for this error (`1`).
-    #[must_use]
     pub fn process_exit_code(&self) -> ExitCode {
         ExitCode::from(self.exit_code())
     }
@@ -832,7 +828,6 @@ impl SyncError {
     }
 
     /// Returns the `std::process::ExitCode` for this error.
-    #[must_use]
     pub fn process_exit_code(&self) -> ExitCode {
         ExitCode::from(self.exit_code())
     }
@@ -901,7 +896,6 @@ impl EngineError {
     }
 
     /// Returns the `std::process::ExitCode` for this error.
-    #[must_use]
     pub fn process_exit_code(&self) -> ExitCode {
         ExitCode::from(self.exit_code())
     }

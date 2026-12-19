@@ -1,5 +1,8 @@
 name: secondchair
 description: Stateful, quota-aware failover router for GitHub AI PR code reviewers
+branding:
+  icon: git-pull-request
+  color: blue
 
 inputs:
   github-read-token:
