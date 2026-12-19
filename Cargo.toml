@@ -4,6 +4,7 @@ version = "0.1.0-alpha.1"
 edition = "2024"
 rust-version = "1.89"
 description = "Stateful, quota-aware failover router for local and GitHub AI code reviewers"
+license = "MIT"
 publish = false
 
 [features]
