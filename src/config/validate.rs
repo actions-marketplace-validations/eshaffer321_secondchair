@@ -5,8 +5,8 @@ use std::num::NonZeroU32;
 
 use crate::compiler::merge::resolve_rule_ids;
 use crate::config::{
-    CONFIG_SCHEMA_VERSION, LocalProfileConfig, RepoConfig, RepoOverridesConfig, RepoReviewConfig,
-    UserConfig, default_clock, is_valid_state_file_name,
+    CONFIG_SCHEMA_VERSION, DEFAULT_CODERABBIT_SCHEMA_VERSION, LocalProfileConfig, RepoConfig,
+    RepoOverridesConfig, RepoReviewConfig, UserConfig, default_clock, is_valid_state_file_name,
 };
 use crate::error::ValidationError;
 use crate::github::client::parse_base_url;
@@ -215,6 +215,12 @@ pub fn validate_repo_config(cfg: &RepoConfig) -> Result<(), ValidationError> {
     let _ = cfg.build_pr_engine_config(clock)?;
 
     validate_review_config(&cfg.review)?;
+    if cfg.sync.coderabbit_schema_version != DEFAULT_CODERABBIT_SCHEMA_VERSION {
+        return Err(ValidationError::UnsupportedCodeRabbitSchemaVersion {
+            found: cfg.sync.coderabbit_schema_version,
+            expected: DEFAULT_CODERABBIT_SCHEMA_VERSION,
+        });
+    }
     validate_overrides_config(&cfg.overrides)?;
 
     Ok(())

@@ -1,14 +1,15 @@
-//! Unified configuration compiler core (Milestone 3 / `v0.2.0`, Slice 3.1).
+//! Unified configuration compiler (Milestone 3 / `v0.2.0`, Slices 3.1–3.2).
 //!
 //! Unconditional (no Cargo feature flag). Provides [`VendorConfigKind`] mapping
 //! and deduplication, recursive `[overrides.<vendor>]` deep-merge and
-//! deterministic rule-ID derivation ([`merge`]), planning/report contracts
-//! ([`PlannedTarget`], [`SyncPlan`], [`SyncApplyOptions`], [`SyncReport`]), and
-//! `.secondchair/sync.lock` overwrite/symlink-safe atomic writes ([`lockfile`]).
-//!
-//! Per-vendor emitters (`emitters.rs`), the `sync` CLI subcommand, and the
-//! `init` sync hook belong to Slice 3.2.
+//! deterministic rule-ID derivation ([`merge`]), per-vendor deterministic
+//! renderers and unified diffs ([`emitters`]), planning/report contracts
+//! ([`PlannedTarget`], [`SyncPlan`], [`SyncApplyOptions`], [`SyncReport`],
+//! [`SyncDryRunReport`], [`SyncCheckReport`], [`plan_sync`], [`diff_sync`]),
+//! and `.secondchair/sync.lock` overwrite/symlink-safe atomic writes
+//! ([`lockfile`]).
 
+pub mod emitters;
 pub mod lockfile;
 pub mod merge;
 
@@ -277,6 +278,127 @@ pub struct SyncReport {
     pub warnings: Vec<String>,
 }
 
+/// Change classification for a single target in [`SyncDryRunReport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncDiffStatus {
+    Create,
+    Update,
+    Unchanged,
+    Prune,
+}
+
+/// Unified diff entry for one target during `secondchair sync --dry-run`.
+///
+/// [`fmt::Debug`] redacts `diff` so repository config contents are not dumped
+/// into structured debug logs (while [`Serialize`] intentionally emits the
+/// unified diff for `--dry-run --json`, matching `git diff`).
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct SyncTargetDiff {
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<VendorConfigKind>,
+    pub status: SyncDiffStatus,
+    pub diff: String,
+}
+
+impl fmt::Debug for SyncTargetDiff {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyncTargetDiff")
+            .field("path", &self.path)
+            .field("vendor", &self.vendor)
+            .field("status", &self.status)
+            .field("diff_len", &self.diff.len())
+            .finish()
+    }
+}
+
+/// Summary produced by `secondchair sync --dry-run` (zero filesystem writes).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub struct SyncDryRunReport {
+    pub enabled: bool,
+    pub dry_run: bool,
+    pub diffs: Vec<SyncTargetDiff>,
+    pub obsolete_kept: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Summary produced when `secondchair sync --check` succeeds (clean or disabled).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SyncCheckReport {
+    pub enabled: bool,
+    pub clean: bool,
+}
+
+/// Compiles `repo_cfg` (plus any resolved `local_profiles`) into a deterministic
+/// [`SyncPlan`] sorted by `relative_path` without modifying the filesystem
+/// (`02 §6.1–§6.2`).
+///
+/// When `repo_cfg.sync.enabled` is `false`, returns
+/// `SyncPlan { enabled: false, targets: vec![], warnings: vec![] }` immediately
+/// without inspecting vendor files or failing on post-merge limits.
+pub fn plan_sync(
+    repo_root: &Path,
+    repo_cfg: &RepoConfig,
+    local_profiles: &[(&ProviderName, &LocalProfileConfig)],
+) -> Result<SyncPlan, SyncError> {
+    if !repo_cfg.sync.enabled {
+        return Ok(SyncPlan {
+            enabled: false,
+            targets: Vec::new(),
+            warnings: Vec::new(),
+        });
+    }
+    repo_cfg.validate()?;
+    let rule_ids = merge::resolve_rule_ids(&repo_cfg.review.rules)?;
+    let kinds = collect_vendor_config_kinds(repo_cfg, local_profiles);
+
+    let mut targets = Vec::with_capacity(kinds.len());
+    let mut warnings = Vec::new();
+    for kind in kinds {
+        let emitted = emitters::emit_vendor(kind, repo_root, repo_cfg, &rule_ids)?;
+        warnings.extend(emitted.warnings);
+        targets.push(PlannedTarget {
+            vendor: kind,
+            relative_path: kind.relative_path().to_owned(),
+            contents: emitted.contents,
+        });
+    }
+    targets.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    Ok(SyncPlan {
+        enabled: true,
+        targets,
+        warnings,
+    })
+}
+
+/// Computes read-only unified diffs for `plan` against `repo_root` and
+/// `.secondchair/sync.lock` without writing any file or creating any directory
+/// (`02 §6.3`).
+pub fn diff_sync(
+    repo_root: &Path,
+    plan: &SyncPlan,
+    sync_cfg: &RepoSyncConfig,
+    options: SyncApplyOptions,
+) -> Result<SyncDryRunReport, SyncError> {
+    if !sync_cfg.enabled || !plan.enabled {
+        return Ok(SyncDryRunReport {
+            enabled: false,
+            dry_run: true,
+            warnings: plan.warnings.clone(),
+            ..SyncDryRunReport::default()
+        });
+    }
+    let mut report =
+        lockfile::diff_targets(repo_root, &plan.targets, options.force, options.prune)?;
+    if !plan.warnings.is_empty() {
+        let mut combined = plan.warnings.clone();
+        combined.extend(report.warnings);
+        report.warnings = combined;
+    }
+    Ok(report)
+}
+
 /// Applies `plan` under `repo_root` honoring `sync_cfg.enabled` and
 /// `sync_cfg.backup_on_force` (`02 §6.1`, `02 §6.3`).
 ///
@@ -289,6 +411,20 @@ pub fn apply_sync(
     options: SyncApplyOptions,
     clock: &dyn Clock,
 ) -> Result<SyncReport, SyncError> {
+    apply_sync_tracking(repo_root, plan, sync_cfg, options, clock, None)
+}
+
+/// Same as [`apply_sync`], optionally appending relative paths of backups and
+/// target files persisted to disk into `touched` so callers such as
+/// `secondchair init` can report leftovers if a mid-flight persist fails.
+pub(crate) fn apply_sync_tracking(
+    repo_root: &Path,
+    plan: &SyncPlan,
+    sync_cfg: &RepoSyncConfig,
+    options: SyncApplyOptions,
+    clock: &dyn Clock,
+    touched: Option<&mut Vec<String>>,
+) -> Result<SyncReport, SyncError> {
     if !sync_cfg.enabled || !plan.enabled {
         return Ok(SyncReport {
             enabled: false,
@@ -297,7 +433,8 @@ pub fn apply_sync(
         });
     }
     let effective = options.with_repo_defaults(sync_cfg);
-    let mut report = lockfile::apply_targets(repo_root, &plan.targets, effective, clock)?;
+    let mut report =
+        lockfile::apply_targets_tracking(repo_root, &plan.targets, effective, clock, touched)?;
     if !plan.warnings.is_empty() {
         let mut combined = plan.warnings.clone();
         combined.extend(report.warnings);

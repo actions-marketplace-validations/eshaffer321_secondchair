@@ -1,0 +1,25 @@
+{
+  "autoReview": [],
+  "custom_flag": true,
+  "ignorePatterns": "dist/**\ntarget/**\n**/*.lock\n**/*.min.js",
+  "instructions": "Focus on correctness, concurrency hazards, security boundaries, and missing error handling.",
+  "rules": [
+    {
+      "enabled": true,
+      "id": "no-unchecked-sql-drops",
+      "rule": "Flag DROP TABLE or TRUNCATE statements lacking a migration safety comment.",
+      "scope": [
+        "**/*.sql",
+        "migrations/**"
+      ],
+      "severity": "high"
+    },
+    {
+      "enabled": true,
+      "id": "check-error-handling",
+      "rule": "Never swallow errors without logging or propagating context.",
+      "severity": "medium"
+    }
+  ],
+  "strictness": 3
+}

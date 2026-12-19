@@ -21,8 +21,16 @@
 //! - Renders `state.variable_name`, bot `login`/`app.slug` allowlists, and
 //!   provider API-key secret `env:` mappings directly from the validated
 //!   [`RepoConfig`].
+//! - Runs `plan_sync` + `apply_sync` when `config.sync.enabled` is `true`
+//!   (pre-flighting every target before touching `.secondchair.toml` or
+//!   `.github/workflows/secondchair.yml`, staging vendor targets and
+//!   `.secondchair/sync.lock` before replacing any file, forwarding `--force`,
+//!   honoring `sync.backup_on_force`, and rolling back `.secondchair.toml` and
+//!   `.github/workflows/secondchair.yml` on sync failure — surfacing
+//!   `InitPartialFailure` with leftover paths if a mid-flight persist fails
+//!   after a vendor file or backup was already written).
 //! - Runs the read-only native auto-review detector (`src/config/detect.rs`)
-//!   and surfaces any findings as warnings.
+//!   after `sync` and surfaces any remaining findings as deduplicated warnings.
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -34,10 +42,14 @@ use std::path::{Path, PathBuf};
 use clap::Args;
 use tempfile::NamedTempFile;
 
-use crate::cli::CliError;
 use crate::cli::output::InitReport;
+use crate::cli::{CliError, load_optional_user_config};
+use crate::clock::{Clock, SystemClock};
+use crate::compiler::lockfile::{SYNC_LOCK_RELATIVE_PATH, preflight_apply_targets};
+use crate::compiler::{SyncApplyOptions, SyncPlan, apply_sync_tracking, plan_sync};
 use crate::config::detect::{detect_native_auto_review_for_config, warning_messages};
-use crate::config::{REPO_CONFIG_FILENAME, RepoConfig, RepoProviderConfig};
+use crate::config::{REPO_CONFIG_FILENAME, RepoConfig, RepoProviderConfig, resolve_local_profiles};
+use crate::env::EnvLookup;
 use crate::error::{ConfigError, ValidationError};
 
 /// Relative path to the generated GitHub Actions workflow.
@@ -339,15 +351,38 @@ impl Drop for CreatedDirsGuard {
 /// Runs `secondchair init` inside `repo_root`, optionally rendering the
 /// workflow strictly from an existing validated `explicit_config` (without
 /// overwriting that config file).
+///
+/// When `config.sync.enabled` is `true`, plans and applies compiled vendor
+/// configs (forwarding `args.force` only, with `backup` governed by
+/// `sync.backup_on_force` and `prune = false`) after pre-flighting every target
+/// before touching disk.
 pub fn run_init_with_config(
     repo_root: &Path,
     explicit_config: Option<&Path>,
     args: &InitArgs,
 ) -> Result<(InitReport, Vec<String>), CliError> {
+    run_init_with_context(repo_root, explicit_config, None, args, &SystemClock)
+}
+
+/// Runs `secondchair init` with optional lazy trusted user-config loading (only
+/// read after repo-config pre-flight when `config.sync.enabled` is `true` or an
+/// explicit `--user-config` path was passed) and an injected [`Clock`] (used
+/// for `backup_on_force` timestamps).
+pub(crate) fn run_init_with_context(
+    repo_root: &Path,
+    explicit_config: Option<&Path>,
+    user_cfg_source: Option<(Option<&Path>, &dyn EnvLookup)>,
+    args: &InitArgs,
+    clock: &dyn Clock,
+) -> Result<(InitReport, Vec<String>), CliError> {
     run_init_inner(
         repo_root,
         explicit_config,
+        user_cfg_source,
         args,
+        clock,
+        #[cfg(test)]
+        None,
         #[cfg(test)]
         None,
         #[cfg(test)]
@@ -355,12 +390,16 @@ pub fn run_init_with_config(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_init_inner(
     repo_root: &Path,
     explicit_config: Option<&Path>,
+    user_cfg_source: Option<(Option<&Path>, &dyn EnvLookup)>,
     args: &InitArgs,
+    clock: &dyn Clock,
     #[cfg(test)] after_preflight_hook: Option<&dyn Fn()>,
     #[cfg(test)] before_workflow_persist_hook: Option<&dyn Fn()>,
+    #[cfg(test)] before_sync_hook: Option<&dyn Fn()>,
 ) -> Result<(InitReport, Vec<String>), CliError> {
     if explicit_config.is_some() && args.no_workflow {
         return Err(ValidationError::InitConfigWithNoWorkflow.into());
@@ -404,6 +443,42 @@ fn run_init_inner(
             let parsed = RepoConfig::from_toml_str(starter)?;
             (parsed, default_config_path.clone(), Some(starter), existed)
         }
+    };
+
+    // Load optional trusted `UserConfig` only after flag/repo-config pre-flight
+    // and only when `sync.enabled` is `true` or `--user-config` was explicitly
+    // provided (matching `execute_sync`).
+    let user_cfg = match user_cfg_source {
+        Some((explicit_user, env)) if config.sync.enabled || explicit_user.is_some() => {
+            load_optional_user_config(explicit_user, env)?
+        }
+        _ => None,
+    };
+
+    // Plan and pre-flight compiled vendor configs before creating any
+    // directory or writing `.secondchair.toml` / workflow files.
+    let sync_stage = if config.sync.enabled {
+        let local_profiles = match user_cfg.as_ref() {
+            Some(user) => resolve_local_profiles(user, Some(&config))?,
+            None => Vec::new(),
+        };
+        let plan = plan_sync(repo_root, &config, &local_profiles)?;
+        if let Some(explicit) = explicit_config {
+            check_config_not_sync_target(explicit, repo_root, &canonical_root, &plan)?;
+        }
+        let sync_opts = SyncApplyOptions {
+            force: args.force,
+            backup: false,
+            prune: false,
+        };
+        let preflight = preflight_apply_targets(
+            repo_root,
+            &plan.targets,
+            sync_opts.with_repo_defaults(&config.sync),
+        )?;
+        Some((plan, sync_opts, preflight))
+    } else {
+        None
     };
 
     let mut tracked_dirs: Vec<TrackedDir> = Vec::new();
@@ -488,101 +563,144 @@ fn run_init_inner(
         None => None,
     };
 
-    // Snapshot previous `.secondchair.toml` when replacing both files under `--force`
-    // so a failure persisting the workflow can roll back `.secondchair.toml`.
-    let backup_config = if staged_config.is_some() && staged_workflow.is_some() && config_existed {
+    // Snapshot previous `.secondchair.toml` (and workflow when `sync` will also
+    // run) when overwriting under `--force` so a later persist failure can roll
+    // them back.
+    let backup_config = if staged_config.is_some()
+        && config_existed
+        && (staged_workflow.is_some() || sync_stage.is_some())
+    {
         Some(snapshot_existing_file(&default_config_path)?)
+    } else {
+        None
+    };
+    let backup_workflow = if staged_workflow.is_some() && workflow_existed && sync_stage.is_some() {
+        for dir in &tracked_dirs {
+            verify_tracked_dir(dir)?;
+        }
+        Some(snapshot_existing_file(&workflow_path)?)
     } else {
         None
     };
 
     // Persist `.secondchair.toml` (when generated).
-    let mut persisted_new_config_id: Option<FileId> = None;
+    let mut created_config: Option<Option<FileId>> = None;
     if let Some(tmp) = staged_config {
         let persisted_id = persist_staged(&default_config_path, tmp, args.force, &[])?;
         if !config_existed {
-            persisted_new_config_id = persisted_id;
+            created_config = Some(persisted_id);
         }
         files_written.push(REPO_CONFIG_FILENAME.to_owned());
     }
 
     // Persist `.github/workflows/secondchair.yml` (rolling back config on failure).
+    let mut created_workflow: Option<Option<FileId>> = None;
     if let Some(tmp) = staged_workflow {
         #[cfg(test)]
         if let Some(hook) = before_workflow_persist_hook {
             hook();
         }
-        if let Err(err) = persist_staged(&workflow_path, tmp, args.force, &tracked_dirs) {
-            if let Some(bak) = backup_config {
-                match bak.persist(&default_config_path) {
-                    Ok(_) => {
-                        if let Some(parent) = default_config_path.parent() {
-                            sync_parent_dir(parent);
-                        }
-                    }
-                    Err(persist_err) => {
-                        let mut bak_file = persist_err.file;
-                        bak_file.disable_cleanup(true);
-                        let backup_path = Some(match bak_file.keep() {
-                            Ok((_, p)) => p,
-                            Err(keep_err) => keep_err.file.path().to_path_buf(),
-                        });
-                        return Err(CliError::InitRollbackFailed {
-                            path: default_config_path,
-                            workflow_error: err.to_string(),
-                            rollback_error: persist_err.error,
-                            backup_path,
-                        });
-                    }
-                }
-            } else if !config_existed && files_written.iter().any(|f| f == REPO_CONFIG_FILENAME) {
-                #[cfg(unix)]
-                if let Some(new_id) = persisted_new_config_id {
-                    match remove_file_if_id_matches(&default_config_path, new_id) {
-                        Ok(RemovedOrMissing::Removed | RemovedOrMissing::Missing) => {}
-                        Ok(RemovedOrMissing::Replaced) => {
-                            return Err(CliError::InitPartialFailure {
-                                created_path: default_config_path,
-                                workflow_error: format!(
-                                    "{err}; created config appeared to be replaced and was left in place"
-                                ),
-                            });
-                        }
-                        Err(unlink_err) => {
-                            return Err(CliError::InitPartialFailure {
-                                created_path: default_config_path,
-                                workflow_error: format!(
-                                    "{err}; failed to remove created config: {unlink_err}"
-                                ),
-                            });
-                        }
-                    }
-                }
-                #[cfg(not(unix))]
+        let workflow_id = match persist_staged(&workflow_path, tmp, args.force, &tracked_dirs) {
+            Ok(id) => id,
+            Err(err) => {
+                if let Err(rb) =
+                    rollback_init_file(&default_config_path, backup_config, created_config, &[])
                 {
-                    let _ = persisted_new_config_id;
-                    return Err(CliError::InitPartialFailure {
-                        created_path: default_config_path,
-                        workflow_error: err.to_string(),
-                    });
+                    return Err(rb.into_cli_error("persist workflow", err.to_string()));
                 }
+                return Err(err);
             }
-            return Err(err);
+        };
+        if !workflow_existed {
+            created_workflow = Some(workflow_id);
         }
         files_written.push(WORKFLOW_RELATIVE_PATH.to_owned());
     }
 
+    let mut sync_overwrote = false;
+    let mut sync_warnings = Vec::new();
+    let sync_report = if let Some((plan, sync_opts, preflight)) = sync_stage {
+        #[cfg(test)]
+        if let Some(hook) = before_sync_hook {
+            hook();
+        }
+        let mut touched = Vec::new();
+        match apply_sync_tracking(
+            repo_root,
+            &plan,
+            &config.sync,
+            sync_opts,
+            clock,
+            Some(&mut touched),
+        ) {
+            Ok(report) => {
+                for path in &report.written {
+                    if preflight.existing_targets.contains(path) {
+                        sync_overwrote = true;
+                    }
+                    files_written.push(path.clone());
+                }
+                if preflight.lockfile_would_change {
+                    files_written.push(SYNC_LOCK_RELATIVE_PATH.to_owned());
+                }
+                sync_warnings.clone_from(&report.warnings);
+                Some(report)
+            }
+            Err(sync_err) => {
+                let wf_rb = rollback_init_file(
+                    &workflow_path,
+                    backup_workflow,
+                    created_workflow,
+                    &tracked_dirs,
+                );
+                let cfg_rb =
+                    rollback_init_file(&default_config_path, backup_config, created_config, &[]);
+                let sync_partial = touched.first().map(|first| RollbackFailure::Partial {
+                    path: repo_root.join(first),
+                    detail: Some(format!(
+                        "sync already wrote {} before failing; `{SYNC_LOCK_RELATIVE_PATH}` was not updated — review and re-run `secondchair init --force`",
+                        touched.join(", ")
+                    )),
+                });
+                return Err(combine_rollback_errors(
+                    "sync vendor configs",
+                    CliError::Sync(sync_err),
+                    [wf_rb.err(), cfg_rb.err(), sync_partial]
+                        .into_iter()
+                        .flatten(),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
     dir_guard.commit();
 
+    // Run native auto-review detection after `sync` so warnings reflect only
+    // settings that remain active (e.g. `sync.enabled = false`, explicit
+    // `triggers.vendor_native.auto_review = true`, or legacy `greptile.json`).
     let findings = detect_native_auto_review_for_config(repo_root, Some(&config));
-    let mut warnings = warning_messages(&findings);
+    let mut seen_warnings = BTreeSet::new();
+    let mut warnings = Vec::new();
+    let mut push_unique = |msg: String| {
+        if seen_warnings.insert(msg.clone()) {
+            warnings.push(msg);
+        }
+    };
+    for msg in sync_warnings {
+        push_unique(msg);
+    }
+    for msg in warning_messages(&findings) {
+        push_unique(msg);
+    }
     if !args.no_workflow {
-        warnings.push(WORKFLOW_PIN_WARNING.to_owned());
+        push_unique(WORKFLOW_PIN_WARNING.to_owned());
         if let Some(explicit) = explicit_config
             && fs::canonicalize(explicit).ok().as_ref()
                 != Some(&canonical_root.join(REPO_CONFIG_FILENAME))
         {
-            warnings.push(
+            push_unique(
                 "custom `--config` path differs from `.secondchair.toml`; update `sparse-checkout` in `.github/workflows/secondchair.yml` if needed"
                     .to_owned(),
             );
@@ -601,12 +719,39 @@ fn run_init_inner(
         config_path: config_path.display().to_string(),
         workflow_path: (!args.no_workflow).then(|| workflow_path.display().to_string()),
         files_written,
-        overwrote: config_existed || workflow_existed,
+        overwrote: config_existed || workflow_existed || sync_overwrote,
         state_variable_name: config.state.variable_name,
         enabled_providers,
         findings,
+        sync: sync_report,
     };
     Ok((report, warnings))
+}
+
+/// Rejects an explicit `--config` path that resolves to any planned `sync`
+/// output target or `.secondchair/sync.lock` so a write cannot clobber its own
+/// source configuration.
+pub(crate) fn check_config_not_sync_target(
+    explicit: &Path,
+    repo_root: &Path,
+    canonical_root: &Path,
+    plan: &SyncPlan,
+) -> Result<(), ValidationError> {
+    for rel in plan
+        .targets
+        .iter()
+        .map(|t| t.relative_path.as_str())
+        .chain(std::iter::once(SYNC_LOCK_RELATIVE_PATH))
+    {
+        if explicit_config_matches_workflow(
+            explicit,
+            &repo_root.join(rel),
+            &canonical_root.join(rel),
+        ) {
+            return Err(ValidationError::ConfigConflictsWithSyncTarget);
+        }
+    }
+    Ok(())
 }
 
 fn explicit_config_matches_workflow(
@@ -847,6 +992,152 @@ fn persist_staged(
     Ok(tmp_id)
 }
 
+enum RollbackFailure {
+    RestoreFailed {
+        path: PathBuf,
+        error: std::io::Error,
+        backup_path: Option<PathBuf>,
+    },
+    Partial {
+        path: PathBuf,
+        detail: Option<String>,
+    },
+}
+
+impl RollbackFailure {
+    fn summary(&self) -> String {
+        match self {
+            Self::RestoreFailed {
+                path,
+                error,
+                backup_path,
+            } => {
+                let bak = backup_path.as_ref().map_or_else(
+                    || "backup could not be retained".to_owned(),
+                    |p| format!("backup retained at {}", p.display()),
+                );
+                format!("failed to restore {} ({error}; {bak})", path.display())
+            }
+            Self::Partial { path, detail } => match detail {
+                Some(d) => format!("left newly created {} ({d})", path.display()),
+                None => format!("left newly created {}", path.display()),
+            },
+        }
+    }
+
+    fn into_cli_error(self, stage: &'static str, cause: String) -> CliError {
+        match self {
+            Self::RestoreFailed {
+                path,
+                error,
+                backup_path,
+            } => CliError::InitRollbackFailed {
+                stage,
+                path,
+                cause,
+                rollback_error: error,
+                backup_path,
+            },
+            Self::Partial { path, detail } => CliError::InitPartialFailure {
+                stage,
+                created_path: path,
+                cause: match detail {
+                    Some(d) => format!("{cause}; {d}"),
+                    None => cause,
+                },
+            },
+        }
+    }
+}
+
+fn retain_backup(mut bak: NamedTempFile) -> Option<PathBuf> {
+    bak.disable_cleanup(true);
+    Some(match bak.keep() {
+        Ok((_, p)) => p,
+        Err(keep_err) => keep_err.file.path().to_path_buf(),
+    })
+}
+
+fn rollback_init_file(
+    path: &Path,
+    backup: Option<NamedTempFile>,
+    created: Option<Option<FileId>>,
+    tracked_dirs: &[TrackedDir],
+) -> Result<(), RollbackFailure> {
+    let dir_err = tracked_dirs
+        .iter()
+        .find_map(|dir| verify_tracked_dir(dir).err());
+    if let Some(bak) = backup {
+        if let Some(err) = dir_err {
+            return Err(RollbackFailure::RestoreFailed {
+                path: path.to_path_buf(),
+                error: std::io::Error::other(err.to_string()),
+                backup_path: retain_backup(bak),
+            });
+        }
+        return match bak.persist(path) {
+            Ok(_) => {
+                if let Some(parent) = path.parent() {
+                    sync_parent_dir(parent);
+                }
+                Ok(())
+            }
+            Err(persist_err) => Err(RollbackFailure::RestoreFailed {
+                path: path.to_path_buf(),
+                error: persist_err.error,
+                backup_path: retain_backup(persist_err.file),
+            }),
+        };
+    }
+    let Some(created_id) = created else {
+        return Ok(());
+    };
+    if let Some(err) = dir_err {
+        return Err(RollbackFailure::Partial {
+            path: path.to_path_buf(),
+            detail: Some(format!("parent directory changed: {err}")),
+        });
+    }
+    #[cfg(unix)]
+    if let Some(id) = created_id {
+        return match remove_file_if_id_matches(path, id) {
+            Ok(RemovedOrMissing::Removed | RemovedOrMissing::Missing) => Ok(()),
+            Ok(RemovedOrMissing::Replaced) => Err(RollbackFailure::Partial {
+                path: path.to_path_buf(),
+                detail: Some(
+                    "created file appeared to be replaced and was left in place".to_owned(),
+                ),
+            }),
+            Err(unlink_err) => Err(RollbackFailure::Partial {
+                path: path.to_path_buf(),
+                detail: Some(format!("failed to remove created file: {unlink_err}")),
+            }),
+        };
+    }
+    let _ = created_id;
+    Err(RollbackFailure::Partial {
+        path: path.to_path_buf(),
+        detail: None,
+    })
+}
+
+fn combine_rollback_errors(
+    stage: &'static str,
+    primary: CliError,
+    failures: impl IntoIterator<Item = RollbackFailure>,
+) -> CliError {
+    let mut iter = failures.into_iter();
+    let Some(first) = iter.next() else {
+        return primary;
+    };
+    let mut cause = primary.to_string();
+    for extra in iter {
+        cause.push_str("; also ");
+        cause.push_str(&extra.summary());
+    }
+    first.into_cli_error(stage, cause)
+}
+
 #[cfg(unix)]
 enum RemovedOrMissing {
     Removed,
@@ -1011,7 +1302,15 @@ app_slug = "disabled-cubic"
             },
         )
         .unwrap();
-        assert_eq!(report.files_written, vec![WORKFLOW_RELATIVE_PATH]);
+        assert_eq!(
+            report.files_written,
+            vec![
+                WORKFLOW_RELATIVE_PATH,
+                ".coderabbit.yaml",
+                "cubic.yaml",
+                SYNC_LOCK_RELATIVE_PATH,
+            ]
+        );
         assert_eq!(fs::read_to_string(&cfg_path).unwrap(), toml);
         let written_wf = fs::read_to_string(dir.path().join(WORKFLOW_RELATIVE_PATH)).unwrap();
         assert!(written_wf.contains("cubic-dev-ai[bot]"));
@@ -1102,7 +1401,15 @@ enabled = true
             },
         )
         .unwrap();
-        assert_eq!(report.files_written, vec![WORKFLOW_RELATIVE_PATH]);
+        assert_eq!(
+            report.files_written,
+            vec![
+                WORKFLOW_RELATIVE_PATH,
+                ".coderabbit.yaml",
+                ".sourcery.yaml",
+                SYNC_LOCK_RELATIVE_PATH,
+            ]
+        );
         assert_eq!(fs::read_to_string(&cfg_path).unwrap(), toml);
         let written_wf = fs::read_to_string(dir.path().join(WORKFLOW_RELATIVE_PATH)).unwrap();
         assert!(written_wf.contains("sourcery-ai[bot]"));
@@ -1155,7 +1462,15 @@ enabled = true
             },
         )
         .unwrap();
-        assert_eq!(report.files_written, vec![REPO_CONFIG_FILENAME]);
+        assert_eq!(
+            report.files_written,
+            vec![
+                REPO_CONFIG_FILENAME,
+                ".coderabbit.yaml",
+                ".greptile/config.json",
+                SYNC_LOCK_RELATIVE_PATH,
+            ]
+        );
         assert!(report.workflow_path.is_none());
         assert!(!warnings.iter().any(|w| w.contains("actions/checkout@v6")));
         assert_eq!(fs::read_to_string(&wf_path).unwrap(), "existing-workflow");
@@ -1315,11 +1630,14 @@ app_slug = "my-cr"
         let err = run_init_inner(
             repo5.path(),
             None,
+            None,
             &InitArgs {
                 force: false,
                 no_workflow: false,
             },
+            &SystemClock,
             Some(&swap_hook),
+            None,
             None,
         )
         .unwrap_err();
@@ -1388,12 +1706,15 @@ app_slug = "my-cr"
         let err = run_init_inner(
             dir.path(),
             None,
+            None,
             &InitArgs {
                 force: true,
                 no_workflow: false,
             },
+            &SystemClock,
             None,
             Some(&lock_wf),
+            None,
         )
         .unwrap_err();
         fs::set_permissions(&wf_dir, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1418,12 +1739,15 @@ app_slug = "my-cr"
         let rb_err = run_init_inner(
             dir2.path(),
             None,
+            None,
             &InitArgs {
                 force: true,
                 no_workflow: false,
             },
+            &SystemClock,
             None,
             Some(&lock_both),
+            None,
         )
         .unwrap_err();
         fs::set_permissions(dir2.path(), fs::Permissions::from_mode(0o755)).unwrap();
@@ -1458,12 +1782,15 @@ app_slug = "my-cr"
         let partial_err = run_init_inner(
             dir3.path(),
             None,
+            None,
             &InitArgs {
                 force: false,
                 no_workflow: false,
             },
+            &SystemClock,
             None,
             Some(&lock_dir3),
+            None,
         )
         .unwrap_err();
         fs::set_permissions(dir3.path(), fs::Permissions::from_mode(0o755)).unwrap();
@@ -1475,7 +1802,7 @@ app_slug = "my-cr"
             "expected InitPartialFailure, got {partial_err:?}"
         );
         assert!(
-            partial_msg.contains("failed to remove created config"),
+            partial_msg.contains("failed to remove created file"),
             "expected unlink error in message: {partial_msg}"
         );
         assert!(cfg_path3.exists());
@@ -1509,5 +1836,120 @@ app_slug = "my-cr"
         fs::set_permissions(&wf_dir, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(fs::read_to_string(&cfg_path).unwrap(), "original-config");
         assert_eq!(fs::read_to_string(&wf_path).unwrap(), "original-workflow");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_rolls_back_or_retains_backups_when_sync_fails_after_preflight() {
+        if rustix::process::getuid().is_root() {
+            return;
+        }
+        // 1. Fresh repo: concurrent unmanaged `.coderabbit.yaml` written right before `apply_sync`
+        //    causes `init` to fail with exit 3 and remove newly created config & workflow.
+        let fresh = tempdir().unwrap();
+        let plant_vendor = || {
+            fs::write(fresh.path().join(".coderabbit.yaml"), "raced\n").unwrap();
+        };
+        let err = run_init_inner(
+            fresh.path(),
+            None,
+            None,
+            &InitArgs {
+                force: false,
+                no_workflow: false,
+            },
+            &SystemClock,
+            None,
+            None,
+            Some(&plant_vendor),
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 3);
+        assert!(!fresh.path().join(REPO_CONFIG_FILENAME).exists());
+        assert!(!fresh.path().join(WORKFLOW_RELATIVE_PATH).exists());
+        assert!(!fresh.path().join(".github").exists());
+
+        // 2. `--force` overwrite: `apply_sync` fails while parent dirs become unwritable ->
+        //    returns `InitRollbackFailed` (exit 1) and retains the original backups on disk.
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join(REPO_CONFIG_FILENAME);
+        let wf_dir = dir.path().join(".github/workflows");
+        let wf_path = wf_dir.join("secondchair.yml");
+        fs::create_dir_all(&wf_dir).unwrap();
+        fs::write(&cfg_path, "orig-cfg-sync").unwrap();
+        fs::write(&wf_path, "orig-wf-sync").unwrap();
+        let lock_before_sync = || {
+            fs::set_permissions(&wf_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        };
+        let rb_err = run_init_inner(
+            dir.path(),
+            None,
+            None,
+            &InitArgs {
+                force: true,
+                no_workflow: false,
+            },
+            &SystemClock,
+            None,
+            None,
+            Some(&lock_before_sync),
+        )
+        .unwrap_err();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&wf_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(rb_err.exit_code(), 1);
+        let msg = rb_err.to_string();
+        assert!(msg.contains("sync vendor configs"), "msg={msg}");
+        let CliError::InitRollbackFailed {
+            backup_path: Some(bak_path),
+            ..
+        } = rb_err
+        else {
+            panic!("expected InitRollbackFailed with backup_path, got {rb_err:?}");
+        };
+        assert_eq!(fs::read_to_string(&bak_path).unwrap(), "orig-wf-sync");
+        assert!(msg.contains("backup retained at"), "msg={msg}");
+
+        // 3. Deterministic read-only `.secondchair/` fails while staging `sync.lock` in Phase 2
+        //    before writing any vendor configs, and `init` rolls back config + workflow cleanly.
+        let ro_lock = tempdir().unwrap();
+        let sc_dir = ro_lock.path().join(".secondchair");
+        fs::create_dir_all(&sc_dir).unwrap();
+        fs::set_permissions(&sc_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let ro_err = run_init(
+            ro_lock.path(),
+            &InitArgs {
+                force: false,
+                no_workflow: false,
+            },
+        )
+        .unwrap_err();
+        fs::set_permissions(&sc_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            matches!(ro_err, CliError::Sync(_)),
+            "expected bare CliError::Sync when nothing was written, got {ro_err:?}"
+        );
+        assert_eq!(ro_err.exit_code(), 1);
+        assert!(!ro_lock.path().join(REPO_CONFIG_FILENAME).exists());
+        assert!(!ro_lock.path().join(".github").exists());
+        assert!(!ro_lock.path().join(".coderabbit.yaml").exists());
+        assert!(!ro_lock.path().join(".greptile").exists());
+        assert!(!sc_dir.join("sync.lock").exists());
+
+        // 4. Mid-flight sync leftovers surface `InitPartialFailure` (or append to rollback error).
+        let partial = combine_rollback_errors(
+            "sync vendor configs",
+            CliError::InitIo {
+                path: PathBuf::from(".greptile/config.json"),
+                source: std::io::Error::other("boom"),
+            },
+            [RollbackFailure::Partial {
+                path: PathBuf::from(".coderabbit.yaml"),
+                detail: Some("sync already wrote .coderabbit.yaml before failing".to_owned()),
+            }],
+        );
+        assert!(matches!(partial, CliError::InitPartialFailure { .. }));
+        assert!(partial.to_string().contains(".coderabbit.yaml"));
     }
 }

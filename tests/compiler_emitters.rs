@@ -1,0 +1,832 @@
+//! Golden-file determinism, emitter edge-case, `serde-saphyr` quoting, and
+//! `plan_sync` / `diff_sync` integration tests for Slice 3.2.
+
+use std::collections::BTreeMap;
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+use std::path::Path;
+
+use chrono::{DateTime, Utc};
+use secondchair::clock::Clock;
+use secondchair::compiler::emitters::{
+    CLAUDE_HEADER, CODERABBIT_CONCISE_TONE_INSTRUCTIONS, CODERABBIT_HEADER, CUBIC_HEADER,
+    MAX_CODERABBIT_TONE_INSTRUCTIONS_CHARS, SOURCERY_HEADER, emit_vendor, unified_diff,
+};
+use secondchair::compiler::lockfile::SYNC_LOCK_RELATIVE_PATH;
+use secondchair::compiler::{
+    SyncApplyOptions, SyncDiffStatus, SyncPlan, VendorConfigKind, apply_sync, diff_sync, plan_sync,
+};
+use secondchair::config::detect::detect_native_auto_review_for_config;
+use secondchair::config::{RepoConfig, UserConfig, resolve_local_profiles};
+use secondchair::error::{ConfigError, SyncError, ValidationError, exit_code};
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+struct FixedClock(i64);
+
+impl Clock for FixedClock {
+    fn now(&self) -> DateTime<Utc> {
+        DateTime::from_timestamp(self.0, 0).expect("valid unix timestamp")
+    }
+}
+
+fn golden_dir() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("golden")
+}
+
+fn assert_lf_single_trailing_newline(label: &str, text: &str) {
+    assert!(!text.contains('\r'), "{label} contains CR byte");
+    assert!(text.ends_with('\n'), "{label} missing trailing LF");
+    assert!(
+        !text.ends_with("\n\n"),
+        "{label} has multiple trailing newlines"
+    );
+}
+
+fn target_by_vendor(plan: &SyncPlan, vendor: VendorConfigKind) -> &str {
+    &plan
+        .targets
+        .iter()
+        .find(|t| t.vendor == vendor)
+        .unwrap_or_else(|| panic!("missing target for {vendor}"))
+        .contents
+}
+
+#[test]
+fn golden_files_match_byte_for_byte_and_are_deterministic() {
+    let dir = tempdir().unwrap();
+    let cfg_text = fs::read_to_string(golden_dir().join("secondchair.toml")).unwrap();
+    let cfg = RepoConfig::from_toml_str(&cfg_text).unwrap();
+
+    let plan = plan_sync(dir.path(), &cfg, &[]).unwrap();
+    assert!(plan.enabled);
+    assert_eq!(plan.targets.len(), 5);
+
+    // Targets are sorted lexicographically by `relative_path`.
+    let rel_paths: Vec<&str> = plan
+        .targets
+        .iter()
+        .map(|t| t.relative_path.as_str())
+        .collect();
+    assert_eq!(
+        rel_paths,
+        vec![
+            ".coderabbit.yaml",
+            ".greptile/config.json",
+            ".sourcery.yaml",
+            "REVIEW.md",
+            "cubic.yaml",
+        ]
+    );
+
+    let expected_files = [
+        (VendorConfigKind::CodeRabbit, "coderabbit.yaml"),
+        (VendorConfigKind::Greptile, "greptile.config.json"),
+        (VendorConfigKind::Cubic, "cubic.yaml"),
+        (VendorConfigKind::Sourcery, "sourcery.yaml"),
+        (VendorConfigKind::Claude, "REVIEW.md"),
+    ];
+    for (vendor, golden_name) in expected_files {
+        let actual = target_by_vendor(&plan, vendor);
+        let expected = fs::read_to_string(golden_dir().join(golden_name)).unwrap();
+        assert_lf_single_trailing_newline(golden_name, actual);
+        assert_eq!(actual, expected, "golden mismatch for {golden_name}");
+        assert!(
+            !actual.contains("0.1.0-alpha.1"),
+            "{golden_name} must not embed crate version"
+        );
+    }
+
+    // Repeated runs produce byte-identical outputs and warnings.
+    for _ in 0..10 {
+        let again = plan_sync(dir.path(), &cfg, &[]).unwrap();
+        assert_eq!(again, plan);
+    }
+
+    // Reverse-ordered override keys in TOML produce byte-identical YAML and JSON.
+    let fwd = RepoConfig::from_toml_str(
+        r#"
+schema_version = 1
+[[providers]]
+name = "cr"
+kind = "coderabbit"
+[[providers]]
+name = "gr"
+kind = "greptile"
+[overrides.coderabbit.reviews]
+alpha = 1
+middle = { a = true, z = false }
+zeta = 2
+[overrides.greptile]
+alpha = "first"
+zeta = "last"
+"#,
+    )
+    .unwrap();
+    let rev = RepoConfig::from_toml_str(
+        r#"
+schema_version = 1
+[[providers]]
+name = "cr"
+kind = "coderabbit"
+[[providers]]
+name = "gr"
+kind = "greptile"
+[overrides.coderabbit.reviews]
+zeta = 2
+middle = { z = false, a = true }
+alpha = 1
+[overrides.greptile]
+zeta = "last"
+alpha = "first"
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        plan_sync(dir.path(), &fwd, &[]).unwrap(),
+        plan_sync(dir.path(), &rev, &[]).unwrap()
+    );
+
+    // Emitted `.coderabbit.yaml` and `.greptile/config.json` satisfy the read-only
+    // native auto-review detector with zero findings (including after adding a
+    // long folded override key sorting before `auto_review` and multiline text).
+    let clock = FixedClock(1_700_000_000);
+    apply_sync(
+        dir.path(),
+        &plan,
+        &cfg.sync,
+        SyncApplyOptions::default(),
+        &clock,
+    )
+    .unwrap();
+    assert!(
+        detect_native_auto_review_for_config(dir.path(), Some(&cfg)).is_empty(),
+        "emitted configs with vendor_native.auto_review = false must trigger zero detect warnings"
+    );
+    assert!(!dir.path().join("CLAUDE.md").exists());
+
+    let long_before_dir = tempdir().unwrap();
+    let long_cfg = RepoConfig::from_toml_str(&format!(
+        r#"
+schema_version = 1
+[review]
+instructions = "Line one.\n\tindented_with_tab()\nNote: don't swallow errors.\nreviews:\n  auto_review:\n    enabled: true"
+[[review.rules]]
+name = "dynamic-routes"
+instruction = "Check dynamic route params."
+paths = ["src/a[{{id}}].ts", "src/a[b'c].ts", "src/foo]bar.ts"]
+severity = "low"
+[overrides.coderabbit.reviews]
+a_long_note = "{}"
+tone_instructions = "Don't emit [{{foo}}] or [don't] or 1] [WIP."
+tab_first = "\tfoo()\nbar()"
+matrix = [["a\nb: *x"], [{{ note = "a\nb: *x" }}]]
+[overrides.coderabbit.reviews.tools]
+[[providers]]
+name = "coderabbit"
+kind = "coderabbit"
+"#,
+        "word ".repeat(30).trim()
+    ))
+    .unwrap();
+    let long_plan = plan_sync(long_before_dir.path(), &long_cfg, &[]).unwrap();
+    apply_sync(
+        long_before_dir.path(),
+        &long_plan,
+        &long_cfg.sync,
+        SyncApplyOptions::default(),
+        &clock,
+    )
+    .unwrap();
+    assert!(
+        detect_native_auto_review_for_config(long_before_dir.path(), Some(&long_cfg)).is_empty()
+    );
+}
+
+#[test]
+fn serde_saphyr_quotes_star_globs_and_yaml_special_scalars_and_sourcery_version() {
+    let dir = tempdir().unwrap();
+    let long_star_glob = format!("**/*.{}.sql", "segment".repeat(14));
+    assert!(long_star_glob.len() > 80);
+
+    let cfg = RepoConfig::from_toml_str(&format!(
+        r#"
+schema_version = 1
+
+[review]
+ignore = ["*", "**", "*.lock", "**/*.sql", "*secret", "{long_star_glob}", "&anchor", "@scope/**", "yes", "no", "1"]
+
+[[review.rules]]
+name = "Glob check"
+instruction = "Check globs."
+paths = ["**", "**/*.sql", "*.rs", "{long_star_glob}"]
+severity = "low"
+
+[[providers]]
+name = "coderabbit"
+kind = "coderabbit"
+
+[[providers]]
+name = "cubic"
+kind = "cubic"
+
+[[providers]]
+name = "sourcery"
+kind = "sourcery"
+"#
+    ))
+    .unwrap();
+
+    let plan = plan_sync(dir.path(), &cfg, &[]).unwrap();
+    let cr = target_by_vendor(&plan, VendorConfigKind::CodeRabbit);
+    let cubic = target_by_vendor(&plan, VendorConfigKind::Cubic);
+    let sourcery = target_by_vendor(&plan, VendorConfigKind::Sourcery);
+
+    // Every `*`-prefixed and YAML-special value is emitted double-quoted (never unquoted alias/tag/bool/int).
+    for needle in [
+        "path: \"**\"",
+        "path: \"**/*.sql\"",
+        "path: \"*.rs\"",
+        &format!("path: \"{long_star_glob}\""),
+        "- \"!*\"",
+        "- \"!**\"",
+        "- \"!*.lock\"",
+        "- \"!**/*.sql\"",
+    ] {
+        assert!(cr.contains(needle), "missing {needle:?} in:\n{cr}");
+    }
+    for (label, doc) in [("cubic.yaml", cubic), (".sourcery.yaml", sourcery)] {
+        for needle in [
+            "- \"*\"",
+            "- \"**\"",
+            "- \"*.lock\"",
+            "- \"**/*.sql\"",
+            "- \"*secret\"",
+            &format!("- \"{long_star_glob}\""),
+            "- \"&anchor\"",
+            "- \"@scope/**\"",
+            "- \"yes\"",
+            "- \"no\"",
+            "- \"1\"",
+        ] {
+            assert!(
+                doc.contains(needle),
+                "missing {needle:?} in {label}:\n{doc}"
+            );
+        }
+    }
+
+    // Sourcery version is strictly a double-quoted string `"1"`; cubic version is integer `1`.
+    assert!(sourcery.lines().any(|l| l == "version: \"1\""));
+    assert!(!sourcery.lines().any(|l| l == "version: 1"));
+    assert!(cubic.lines().any(|l| l == "version: 1"));
+    assert!(!cubic.lines().any(|l| l == "version: \"1\""));
+}
+
+#[test]
+fn coderabbit_edge_cases_verbosity_negation_tone_limit_and_schema_version() {
+    let dir = tempdir().unwrap();
+
+    // `!`-prefixed ignore glob warns and passes through once; never adds `"**"`.
+    let cfg = RepoConfig::from_toml_str(
+        r#"
+schema_version = 1
+[triggers.vendor_native]
+auto_review = true
+incremental = true
+drafts = true
+[review]
+verbosity = "balanced"
+ignore = ["!*.lock", "dist/**"]
+instructions = "  Global guidance.  "
+[[review.rules]]
+id = "r1"
+name = "Rule one"
+instruction = "First rule."
+paths = ["src/**"]
+exclude = ["src/gen/**"]
+severity = "high"
+[[providers]]
+name = "cr"
+kind = "coderabbit"
+"#,
+    )
+    .unwrap();
+    let plan = plan_sync(dir.path(), &cfg, &[]).unwrap();
+    let cr = target_by_vendor(&plan, VendorConfigKind::CodeRabbit);
+    assert!(cr.starts_with(CODERABBIT_HEADER));
+    assert!(cr.contains("enabled: true\n"));
+    assert!(cr.contains("auto_incremental_review: true\n"));
+    assert!(cr.contains("drafts: true\n"));
+    assert!(cr.contains("profile: chill\n"));
+    assert!(!cr.contains("tone_instructions:"));
+    assert!(cr.contains("    - \"!*.lock\"\n"));
+    assert!(!cr.contains("!!*.lock"));
+    assert!(cr.contains("    - \"!dist/**\"\n"));
+    assert!(
+        !cr.contains("    - \"**\"\n"),
+        "must never add allowlist `**` to path_filters"
+    );
+    // `review.instructions` is prepended before rule entries.
+    let global_pos = cr.find("Global guidance.").unwrap();
+    let rule_pos = cr.find("First rule.").unwrap();
+    assert!(global_pos < rule_pos);
+    assert!(plan.warnings.iter().any(|w| w.contains("review.ignore[0]")));
+    assert!(plan.warnings.iter().any(|w| w.contains("`r1`")));
+
+    // `thorough` maps to `assertive` without `tone_instructions`; `concise` uses built-in tone (<= 250 chars).
+    assert!(CODERABBIT_CONCISE_TONE_INSTRUCTIONS.chars().count() <= 250);
+    let thorough = RepoConfig::from_toml_str(
+        "schema_version = 1\n[review]\nverbosity = \"thorough\"\ninstructions = \"   \"\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit\"\n",
+    )
+    .unwrap();
+    let thorough_yaml = target_by_vendor(
+        &plan_sync(dir.path(), &thorough, &[]).unwrap(),
+        VendorConfigKind::CodeRabbit,
+    )
+    .to_owned();
+    assert!(thorough_yaml.contains("profile: assertive\n"));
+    assert!(!thorough_yaml.contains("tone_instructions:"));
+    assert!(!thorough_yaml.contains("path_instructions:"));
+    assert!(!thorough_yaml.contains("path_filters:"));
+
+    // Post-merge `tone_instructions` at exact 250 Unicode scalar values succeeds (multi-byte UTF-8).
+    let exact_250 = format!("{}{}", "é".repeat(249), "🦀");
+    assert_eq!(exact_250.chars().count(), 250);
+    assert!(exact_250.len() > 250);
+    let ok_tone = RepoConfig::from_toml_str(&format!(
+        "schema_version = 1\n[overrides.coderabbit.reviews]\ntone_instructions = \"{exact_250}\"\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit\"\n"
+    ))
+    .unwrap();
+    assert!(plan_sync(dir.path(), &ok_tone, &[]).is_ok());
+
+    // 251 Unicode scalar values fails with `ToneInstructionsTooLong` (exit 2) without leaking sentinel.
+    let sentinel = "SECRET_TONE_TOKEN_DO_NOT_ECHO";
+    let pad = "a".repeat(251 - sentinel.chars().count());
+    let over_251 = format!("{sentinel}{pad}");
+    assert_eq!(over_251.chars().count(), 251);
+    let bad_tone = RepoConfig::from_toml_str(&format!(
+        "schema_version = 1\n[overrides.coderabbit.reviews]\ntone_instructions = \"{over_251}\"\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit\"\n"
+    ))
+    .unwrap();
+    let err = plan_sync(dir.path(), &bad_tone, &[]).unwrap_err();
+    assert_eq!(err.exit_code(), exit_code::USAGE_OR_VALIDATION);
+    assert!(matches!(
+        err,
+        SyncError::Validation(ValidationError::ToneInstructionsTooLong {
+            chars: 251,
+            max: MAX_CODERABBIT_TONE_INSTRUCTIONS_CHARS,
+        })
+    ));
+    let rendered = format!("{err} | {err:?}");
+    assert!(
+        !rendered.contains(sentinel),
+        "ToneInstructionsTooLong leaked sentinel: {rendered}"
+    );
+
+    // Trailing keep-chomping newlines at EOF fall back to quoted scalars so
+    // `ensure_single_trailing_lf` cannot silently strip semantically meaningful `\n`s.
+    for (toml_val, expected_yaml_line) in [
+        (
+            r#""Be concise.\n\n""#,
+            r#"  tone_instructions: "Be concise.\n\n""#,
+        ),
+        (r#""\n""#, r#"  tone_instructions: "\n""#),
+    ] {
+        let nl_cfg = RepoConfig::from_toml_str(&format!(
+            "schema_version = 1\n[overrides.coderabbit.reviews]\ntone_instructions = {toml_val}\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit\"\n"
+        ))
+        .unwrap();
+        let nl_yaml = target_by_vendor(
+            &plan_sync(dir.path(), &nl_cfg, &[]).unwrap(),
+            VendorConfigKind::CodeRabbit,
+        )
+        .to_owned();
+        assert_lf_single_trailing_newline("trailing_nl", &nl_yaml);
+        assert!(
+            nl_yaml.lines().any(|l| l == expected_yaml_line),
+            "expected {expected_yaml_line:?} in:\n{nl_yaml}"
+        );
+    }
+
+    // Non-string `tone_instructions` override does not panic.
+    let non_str = RepoConfig::from_toml_str(
+        "schema_version = 1\n[overrides.coderabbit.reviews]\ntone_instructions = 42\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit\"\n",
+    )
+    .unwrap();
+    assert!(plan_sync(dir.path(), &non_str, &[]).is_ok());
+
+    // `sync.coderabbit_schema_version != 2` fails validation (exit 2) on load and in `emit_vendor`.
+    for bad_ver in [0u32, 1, 3, 99] {
+        let err = RepoConfig::from_toml_str(&format!(
+            "schema_version = 1\n[sync]\ncoderabbit_schema_version = {bad_ver}\n"
+        ))
+        .unwrap_err();
+        assert_eq!(err.exit_code(), exit_code::USAGE_OR_VALIDATION);
+        assert!(matches!(
+            err,
+            ConfigError::Validation(ValidationError::UnsupportedCodeRabbitSchemaVersion {
+                found,
+                expected: 2,
+            }) if found == bad_ver
+        ));
+    }
+    let mut mutated = RepoConfig::from_toml_str(
+        "schema_version = 1\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit\"\n",
+    )
+    .unwrap();
+    mutated.sync.coderabbit_schema_version = 1;
+    assert!(matches!(
+        emit_vendor(VendorConfigKind::CodeRabbit, dir.path(), &mutated, &[]),
+        Err(SyncError::Validation(
+            ValidationError::UnsupportedCodeRabbitSchemaVersion {
+                found: 1,
+                expected: 2
+            }
+        ))
+    ));
+}
+
+#[test]
+fn greptile_edge_cases_strictness_auto_review_and_legacy_file_warning() {
+    let dir = tempdir().unwrap();
+
+    // Inverted strictness mapping.
+    for (verbosity, expected) in [("concise", 3), ("balanced", 2), ("thorough", 1)] {
+        let cfg = RepoConfig::from_toml_str(&format!(
+            "schema_version = 1\n[review]\nverbosity = \"{verbosity}\"\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\n"
+        ))
+        .unwrap();
+        let raw = plan_sync(dir.path(), &cfg, &[]).unwrap();
+        let text = target_by_vendor(&raw, VendorConfigKind::Greptile);
+        assert_lf_single_trailing_newline("greptile", text);
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["strictness"], json!(expected));
+        assert!(parsed.get("$comment").is_none());
+        assert!(parsed.get("ignorePatterns").is_none());
+        assert!(parsed.get("instructions").is_none());
+        assert!(parsed.get("rules").is_none());
+    }
+
+    // `autoReview` combinations & `rebase` without `incremental` warning.
+    for (auto_rev, inc, reb, expected, expect_warn) in [
+        (false, false, false, json!([]), false),
+        (false, true, false, json!([]), false),
+        (false, false, true, json!([]), true),
+        (true, false, false, json!(["open"]), false),
+        (true, true, false, json!(["open", "push"]), false),
+        (true, true, true, json!(["open", "push", "rebase"]), false),
+        (true, false, true, json!(["open", "rebase"]), true),
+    ] {
+        let cfg = RepoConfig::from_toml_str(&format!(
+            "schema_version = 1\n[triggers.vendor_native]\nauto_review = {auto_rev}\nincremental = {inc}\nrebase = {reb}\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\n"
+        ))
+        .unwrap();
+        let plan = plan_sync(dir.path(), &cfg, &[]).unwrap();
+        let parsed: Value =
+            serde_json::from_str(target_by_vendor(&plan, VendorConfigKind::Greptile)).unwrap();
+        assert_eq!(
+            parsed["autoReview"], expected,
+            "auto_review={auto_rev} incremental={inc} rebase={reb}"
+        );
+        let warned = plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("rebase = true without incremental = true"));
+        assert_eq!(
+            warned, expect_warn,
+            "auto_review={auto_rev} incremental={inc} rebase={reb} warnings={:?}",
+            plan.warnings
+        );
+    }
+
+    // Legacy root `greptile.json` produces a warning (regular file and dangling symlink on Unix).
+    let base_cfg = RepoConfig::from_toml_str(
+        "schema_version = 1\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("greptile.json"), "{}").unwrap();
+    let legacy_plan = plan_sync(dir.path(), &base_cfg, &[]).unwrap();
+    assert!(
+        legacy_plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("greptile.json"))
+    );
+
+    #[cfg(unix)]
+    {
+        let sym_dir = tempdir().unwrap();
+        symlink(
+            sym_dir.path().join("does-not-exist"),
+            sym_dir.path().join("greptile.json"),
+        )
+        .unwrap();
+        let sym_plan = plan_sync(sym_dir.path(), &base_cfg, &[]).unwrap();
+        assert!(
+            sym_plan
+                .warnings
+                .iter()
+                .any(|w| w.contains("greptile.json"))
+        );
+    }
+}
+
+#[test]
+fn cubic_sourcery_and_claude_edge_cases() {
+    let dir = tempdir().unwrap();
+
+    // cubic sensitivity & omitted optional fields.
+    for (verbosity, sensitivity) in [
+        ("concise", "low"),
+        ("balanced", "medium"),
+        ("thorough", "high"),
+    ] {
+        let cfg = RepoConfig::from_toml_str(&format!(
+            "schema_version = 1\n[review]\nverbosity = \"{verbosity}\"\n[[providers]]\nname = \"c\"\nkind = \"cubic\"\n"
+        ))
+        .unwrap();
+        let plan = plan_sync(dir.path(), &cfg, &[]).unwrap();
+        let text = target_by_vendor(&plan, VendorConfigKind::Cubic);
+        assert!(text.starts_with(CUBIC_HEADER));
+        assert!(text.contains(&format!("sensitivity: {sensitivity}\n")));
+        assert!(!text.contains("ignore:"));
+        assert!(!text.contains("custom_instructions:"));
+        assert!(!text.contains("custom_rules:"));
+        assert!(plan.warnings.is_empty());
+    }
+
+    // Sourcery never invents `auto_review`/`drafts` or free-form rules even when configured.
+    let sourcery_cfg = RepoConfig::from_toml_str(
+        r#"
+schema_version = 1
+[triggers.dispatch]
+ignore_labels = []
+[triggers.vendor_native]
+auto_review = true
+incremental = true
+drafts = true
+[review]
+language = "fr-FR"
+verbosity = "thorough"
+instructions = "Do not emit me into sourcery."
+[[review.rules]]
+name = "No free-form rule"
+instruction = "Also not emitted into sourcery."
+severity = "high"
+[[providers]]
+name = "s"
+kind = "sourcery"
+"#,
+    )
+    .unwrap();
+    let sourcery_plan = plan_sync(dir.path(), &sourcery_cfg, &[]).unwrap();
+    let sourcery = target_by_vendor(&sourcery_plan, VendorConfigKind::Sourcery);
+    assert!(sourcery.starts_with(SOURCERY_HEADER));
+    assert!(sourcery.lines().any(|l| l == "version: \"1\""));
+    for forbidden in [
+        "auto_review",
+        "drafts",
+        "incremental",
+        "rules",
+        "instructions",
+        "verbosity",
+        "sensitivity",
+        "github:",
+        "ignore:",
+    ] {
+        assert!(
+            !sourcery.contains(forbidden),
+            "sourcery must not emit `{forbidden}`:\n{sourcery}"
+        );
+    }
+
+    // Claude `raw` replaces generated output and normalizes CRLF + single trailing LF.
+    let raw_cfg = RepoConfig::from_toml_str(
+        "schema_version = 1\n[sync]\nclaude_review_md = \"always\"\n[overrides.claude]\nraw = \"# Custom\\r\\n\\r\\nBody\\r\\n\\r\\n\"\n",
+    )
+    .unwrap();
+    let raw_plan = plan_sync(dir.path(), &raw_cfg, &[]).unwrap();
+    let raw_md = target_by_vendor(&raw_plan, VendorConfigKind::Claude);
+    assert_eq!(raw_md, "# Custom\n\nBody\n");
+    assert!(!raw_md.contains(CLAUDE_HEADER));
+
+    // Empty `raw` still yields a single trailing LF.
+    let empty_raw = RepoConfig::from_toml_str(
+        "schema_version = 1\n[sync]\nclaude_review_md = \"always\"\n[overrides.claude]\nraw = \"\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        target_by_vendor(
+            &plan_sync(dir.path(), &empty_raw, &[]).unwrap(),
+            VendorConfigKind::Claude
+        ),
+        "\n"
+    );
+
+    // Claude `prepend` / `append` normalize CRLF and skip whitespace-only wrappers.
+    let wrap_cfg = RepoConfig::from_toml_str(
+        "schema_version = 1\n[sync]\nclaude_review_md = \"always\"\n[overrides.claude]\nprepend = \"   \\n\"\nappend = \"\\r\\nTail line\\r\\n\\r\\n\"\n",
+    )
+    .unwrap();
+    let wrap_md = target_by_vendor(
+        &plan_sync(dir.path(), &wrap_cfg, &[]).unwrap(),
+        VendorConfigKind::Claude,
+    )
+    .to_owned();
+    assert!(wrap_md.starts_with(CLAUDE_HEADER));
+    assert!(wrap_md.ends_with("\n\nTail line\n"));
+    assert_lf_single_trailing_newline("REVIEW.md", &wrap_md);
+
+    // Claude `auto` uses resolved local profiles, deduplicates `coderabbit` + `coderabbit-cli`,
+    // and `apply_sync` never touches an existing `CLAUDE.md`.
+    let claude_md = dir.path().join("CLAUDE.md");
+    fs::write(&claude_md, "User-authored CLAUDE.md\n").unwrap();
+    let user = UserConfig::from_toml_str(
+        r#"
+schema_version = 1
+default_order = ["cr-local", "claude"]
+[profiles.cr-local]
+kind = "coderabbit-cli"
+bucket = "cr"
+[profiles.claude]
+kind = "command"
+bucket = "claude"
+argv = ["claude", "-p"]
+"#,
+    )
+    .unwrap();
+    let repo = RepoConfig::from_toml_str(
+        "schema_version = 1\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit\"\n",
+    )
+    .unwrap();
+    let profiles = resolve_local_profiles(&user, Some(&repo)).unwrap();
+    let dedup_plan = plan_sync(dir.path(), &repo, &profiles).unwrap();
+    let vendors: BTreeMap<_, _> = dedup_plan
+        .targets
+        .iter()
+        .map(|t| (t.vendor, t.relative_path.as_str()))
+        .collect();
+    assert_eq!(
+        vendors,
+        BTreeMap::from([
+            (VendorConfigKind::CodeRabbit, ".coderabbit.yaml"),
+            (VendorConfigKind::Claude, "REVIEW.md"),
+        ])
+    );
+    apply_sync(
+        dir.path(),
+        &dedup_plan,
+        &repo.sync,
+        SyncApplyOptions::default(),
+        &FixedClock(1_700_000_000),
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(&claude_md).unwrap(),
+        "User-authored CLAUDE.md\n"
+    );
+}
+
+#[test]
+fn disabled_plan_unified_diff_and_diff_sync_safety() {
+    let dir = tempdir().unwrap();
+
+    // `sync.enabled = false` returns an empty disabled plan without triggering tone limit.
+    let disabled = RepoConfig::from_toml_str(&format!(
+        "schema_version = 1\n[sync]\nenabled = false\n[overrides.coderabbit.reviews]\ntone_instructions = \"{}\"\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit\"\n",
+        "x".repeat(300)
+    ))
+    .unwrap();
+    let plan = plan_sync(dir.path(), &disabled, &[]).unwrap();
+    assert_eq!(
+        plan,
+        SyncPlan {
+            enabled: false,
+            targets: Vec::new(),
+            warnings: Vec::new(),
+        }
+    );
+    let dry = diff_sync(
+        dir.path(),
+        &plan,
+        &disabled.sync,
+        SyncApplyOptions::default(),
+    )
+    .unwrap();
+    assert!(!dry.enabled);
+    assert!(dry.dry_run);
+    assert!(dry.diffs.is_empty());
+
+    // Pure `unified_diff` helper.
+    assert_eq!(unified_diff("a.yaml", Some("x\n"), Some("x\n")), "");
+    assert_eq!(unified_diff("a.yaml", None, None), "");
+    let create = unified_diff("a.yaml", None, Some("hello\n"));
+    assert!(create.contains("--- /dev/null\n+++ b/a.yaml\n"));
+    assert!(create.contains("+hello\n"));
+    let delete = unified_diff("a.yaml", Some("hello\n"), None);
+    assert!(delete.contains("--- a/a.yaml\n+++ /dev/null\n"));
+    assert!(delete.contains("-hello\n"));
+    let update = unified_diff("a.yaml", Some("old\n"), Some("new\n"));
+    assert!(update.contains("--- a/a.yaml\n+++ b/a.yaml\n"));
+    assert!(update.contains("-old\n+new\n"));
+
+    // `emit_vendor` rejects mismatched `rule_ids` length cleanly.
+    let one_rule = RepoConfig::from_toml_str(
+        "schema_version = 1\n[[review.rules]]\nname = \"R\"\ninstruction = \"I\"\nseverity = \"low\"\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        emit_vendor(VendorConfigKind::CodeRabbit, dir.path(), &one_rule, &[]),
+        Err(SyncError::Render { .. })
+    ));
+
+    // `diff_sync` creates zero directories/files and redacts `diff` in `Debug`.
+    let cfg = RepoConfig::from_toml_str(
+        "schema_version = 1\n[review]\ninstructions = \"SECRET_DIFF_SENTINEL\"\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\n[[providers]]\nname = \"c\"\nkind = \"cubic\"\n",
+    )
+    .unwrap();
+    let p = plan_sync(dir.path(), &cfg, &[]).unwrap();
+    let dry_create = diff_sync(dir.path(), &p, &cfg.sync, SyncApplyOptions::default()).unwrap();
+    assert!(!dir.path().join(".greptile").exists());
+    assert!(!dir.path().join(SYNC_LOCK_RELATIVE_PATH).exists());
+    assert_eq!(dry_create.diffs.len(), 2);
+    assert_eq!(dry_create.diffs[0].status, SyncDiffStatus::Create);
+    assert_eq!(dry_create.diffs[1].status, SyncDiffStatus::Create);
+    assert!(
+        !format!("{dry_create:?}").contains("SECRET_DIFF_SENTINEL"),
+        "Debug must redact diff contents"
+    );
+
+    // `diff_sync` with `prune = true` shows removal diff for clean obsolete target and
+    // warns without deleting for hand-edited obsolete target.
+    apply_sync(
+        dir.path(),
+        &p,
+        &cfg.sync,
+        SyncApplyOptions::default(),
+        &FixedClock(1_700_000_000),
+    )
+    .unwrap();
+    fs::write(dir.path().join("cubic.yaml"), "hand-edited: true\n").unwrap();
+    let empty_cfg = RepoConfig::from_toml_str("schema_version = 1\n").unwrap();
+    let empty_plan = plan_sync(dir.path(), &empty_cfg, &[]).unwrap();
+    let prune_dry = diff_sync(
+        dir.path(),
+        &empty_plan,
+        &empty_cfg.sync,
+        SyncApplyOptions {
+            force: false,
+            backup: false,
+            prune: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(prune_dry.diffs.len(), 1);
+    assert_eq!(prune_dry.diffs[0].path, ".greptile/config.json");
+    assert_eq!(prune_dry.diffs[0].status, SyncDiffStatus::Prune);
+    assert!(prune_dry.diffs[0].diff.contains("+++ /dev/null"));
+    assert_eq!(prune_dry.obsolete_kept, vec!["cubic.yaml"]);
+    assert!(prune_dry.warnings.iter().any(|w| w.contains("cubic.yaml")));
+    assert!(dir.path().join(".greptile/config.json").exists());
+
+    // Non-UTF-8 existing target fails cleanly with exit 1.
+    let bin_dir = tempdir().unwrap();
+    fs::write(bin_dir.path().join("cubic.yaml"), [0xff, 0xfe, 0x00]).unwrap();
+    let cubic_cfg = RepoConfig::from_toml_str(
+        "schema_version = 1\n[[providers]]\nname = \"c\"\nkind = \"cubic\"\n",
+    )
+    .unwrap();
+    let cubic_plan = plan_sync(bin_dir.path(), &cubic_cfg, &[]).unwrap();
+    let bin_err = diff_sync(
+        bin_dir.path(),
+        &cubic_plan,
+        &cubic_cfg.sync,
+        SyncApplyOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(bin_err.exit_code(), exit_code::RUNTIME);
+    assert!(matches!(bin_err, SyncError::Io { .. }));
+
+    // Symlinked target fails closed with `SymlinkRefused` (exit 3) even during `--dry-run`.
+    #[cfg(unix)]
+    {
+        let sym_dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let victim = outside.path().join("secret.txt");
+        fs::write(&victim, "do-not-read\n").unwrap();
+        symlink(&victim, sym_dir.path().join("cubic.yaml")).unwrap();
+        let sym_err = diff_sync(
+            sym_dir.path(),
+            &cubic_plan,
+            &cubic_cfg.sync,
+            SyncApplyOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(sym_err.exit_code(), exit_code::OVERWRITE_OR_SYMLINK);
+        assert!(matches!(sym_err, SyncError::SymlinkRefused { .. }));
+    }
+}

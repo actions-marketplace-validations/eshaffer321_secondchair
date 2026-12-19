@@ -16,7 +16,7 @@ Because neither GitHub nor review vendors provide distributed transactions, `sec
 
 ## Project Status
 
-**Early development — Milestone 1A complete (`v0.1.0-alpha.1`), Milestone 1B offline complete (Slices 1B.1–1B.6; live canary & `M0.1–M0.3` pending), Milestone 2 offline adapters (`cubic` Slice 2.1 & `sourcery` Slice 2.2; `M0.8` pending), and Milestone 3 compiler core (Slice 3.1; emitters & `sync` CLI pending in Slice 3.2) implemented.**
+**Early development — Milestone 1A complete (`v0.1.0-alpha.1`), Milestone 1B offline complete (Slices 1B.1–1B.6; live canary & `M0.1–M0.3` pending), Milestone 2 offline adapters (`cubic` Slice 2.1 & `sourcery` Slice 2.2; `M0.8` pending), and Milestone 3 unified config compiler & `sync` CLI (Slices 3.1–3.2) implemented.**
 
 Currently implemented:
 - Crate skeleton (Rust Edition `2024`, MSRV `1.89`, `#![forbid(unsafe_code)]`, `clippy::disallowed_types` for `HashMap`/`HashSet`).
@@ -28,10 +28,10 @@ Currently implemented:
 - Shared UTC rolling (`1h`/`7d`) and monthly (`reset_day` `1..=28`) quota math with checked arithmetic, `LocalState` keyed by `BucketId`, and `FileLocalStore` (sidecar `File::lock` via `spawn_blocking`, atomic rename, unique reservations, and dead-PID/expiry orphan sweeps).
 - Local subprocess runner (`env_clear()` allowlist, single-pass placeholders, bounded `git diff` stdin, `10 MiB` per-stream output caps, Unix process-group `SIGKILL` teardown), `coderabbit-cli` (`--agent` NDJSON) adapter, `command` adapter, and `run_local()` failover cascade.
 - Remote PR routing engine: pure `PrState` / 4-step compaction / transition functions, dual-token GitHub REST client (`GITHUB_TOKEN` read + `SECONDCHAIR_GITHUB_TOKEN` write), `GithubActionsVarStore` with exclusive-CI-writer guard, `secondchair:v1` markers and anchored `probe_helpers`, `dispatch` (durable `Submitting` protocol), `reconcile`, `coderabbit` (comment-only), `greptile` (REST API v1), `cubic` (comment-only, provisional `M0.8` defaults/templates), and `sourcery` (comment-only, `commit_statuses` without `check_runs`, provisional `M0.8` defaults/templates) adapters, and read-only native auto-review detector (`src/config/detect.rs`).
-- Unified config compiler core (Slice 3.1, unconditional): additive optional `.secondchair.toml` sections (`[review]`, `[[review.rules]]`, `[triggers.vendor_native]`, `[sync]`, `[overrides]`), `VendorConfigKind` deduplication (including `coderabbit` + `coderabbit-cli` collapse and `claude` profile detection), recursive `BTreeMap`-backed deep-merge, deterministic kebab-case rule-ID derivation (`<= 63` chars with `-2`/`-3` collision suffixes), and `.secondchair/sync.lock` overwrite/symlink-safe staged atomic writes (`0644`, manifest-last, exclusive `create_new` backups, digest-checked pruning, and read-only drift checks).
-- CLI binary (`secondchair run`, `status [--repo]`, `reset [--repo]`, `dispatch`, `reconcile`, `init`), command/backend/CI compatibility guards, uniform `--json` envelope on `stdout`, stderr-only `tracing`, and `SIGINT`/`SIGTERM` (Unix, terminating active child process groups) or Ctrl-C (non-Unix, terminating the direct child process) shutdown handling.
+- Unified config compiler (Slices 3.1–3.2, unconditional): additive optional `.secondchair.toml` sections (`[review]`, `[[review.rules]]`, `[triggers.vendor_native]`, `[sync]`, `[overrides]`), `VendorConfigKind` deduplication (including `coderabbit` + `coderabbit-cli` collapse and `claude` profile detection), recursive `BTreeMap`-backed deep-merge, deterministic kebab-case rule-ID derivation (`<= 63` chars with `-2`/`-3` collision suffixes), deterministic emitters (`serde-saphyr` `serialize`-only, `similar` unified diffs) for `.coderabbit.yaml`, `.greptile/config.json`, `cubic.yaml`, `.sourcery.yaml`, and `REVIEW.md` (never touching `CLAUDE.md`), `.secondchair/sync.lock` overwrite/symlink-safe staged atomic writes (`0644`, manifest-last, exclusive `create_new` backups, digest-checked pruning, and read-only drift checks), `secondchair sync`, and the `secondchair init` sync hook.
+- CLI binary (`secondchair run`, `status [--repo]`, `reset [--repo]`, `dispatch`, `reconcile`, `init`, `sync`), command/backend/CI compatibility guards, uniform `--json` envelope on `stdout`, stderr-only `tracing`, and `SIGINT`/`SIGTERM` (Unix, terminating active child process groups) or Ctrl-C (non-Unix, terminating the direct child process) shutdown handling.
 
-Not yet completed: live sandbox canary validation for `v0.1.0` (`M0.1–M0.3`, `M0.5–M0.7`), live `M0.8` fixture capture for `cubic` and `sourcery` (before `v0.1.1`), and the Slice 3.2 vendor emitters, `sync` CLI subcommand, and `init` sync hook (before `v0.2.0`). See [`docs/design/06-roadmap-and-verification.md`](docs/design/06-roadmap-and-verification.md) for the full roadmap.
+Not yet completed: live sandbox canary validation for `v0.1.0` (`M0.1–M0.3`, `M0.5–M0.7`) and live `M0.8` fixture capture for `cubic` and `sourcery` (before `v0.1.1`). See [`docs/design/06-roadmap-and-verification.md`](docs/design/06-roadmap-and-verification.md) for the full roadmap.
 
 ## Local Quickstart
 
@@ -125,7 +125,7 @@ Useful global flags: `--config <path>`, `--user-config <path>`, `--state-file <p
 - **State location:** Defaults to `$XDG_STATE_HOME/secondchair/local-state.json` (fallback `~/.local/state/secondchair/local-state.json`; Windows `%LOCALAPPDATA%\secondchair\local-state.json`), overridden by user config `state_file` (must be absolute and name a file) and then `--state-file` (`~` is not expanded).
 - **JSON output & logs:** `--json` emits a single JSON object `{ schema_version, command, ok, timestamp, data, warnings, error }` on `stdout` (`schema_version = 1`) on both success and failure (`--help` and `--version` remain plain text and exit `0`). All `tracing` logs (controlled via `-v`/`-q` and `RUST_LOG`) are written strictly to `stderr`.
 - **CI guard:** `secondchair run` rejects `GITHUB_ACTIONS=true` and `--state-backend github_actions_var` with exit code `2`. Remote state writes (`dispatch`, `reconcile`, `reset --repo`) require `GITHUB_ACTIONS=true` (except `--dry-run` on `dispatch` and `reconcile`) and reject `--state-backend file` with exit code `2`.
-- **Exit codes:** `0` success (including `dispatch` `AllExhausted` by default) · `1` runtime/state I/O, conflict, `BudgetExceeded`, or partial `reconcile` batch failure · `2` usage/validation/config error, disallowed backend or CI invocation, unresolvable `--base`, or local severity gate failure (`GateFailed`) · `3` overwrite or symlink refusal (`init`) · `5` auth/permission error or missing required GitHub token · `6` all profiles/providers exhausted (`run`, or `dispatch --fail-on-exhausted`) · `7` all attempted providers failed · `130`/`143` interrupted by `SIGINT` (or Ctrl-C) / `SIGTERM`.
+- **Exit codes:** `0` success (including `dispatch` `AllExhausted` by default, `sync --check` clean, and `sync.enabled = false`) · `1` runtime/state/sync I/O, render/lockfile error, conflict, `BudgetExceeded`, or partial `reconcile` batch failure · `2` usage/validation/config error (including `ToneInstructionsTooLong` and unsupported `sync.coderabbit_schema_version`), disallowed backend or CI invocation, unresolvable `--base`, or local severity gate failure (`GateFailed`) · `3` overwrite, unmanaged/hand-edited file, or symlink refusal (`init` / `sync`) · `4` `sync --check` drift or missing target · `5` auth/permission error or missing required GitHub token · `6` all profiles/providers exhausted (`run`, or `dispatch --fail-on-exhausted`) · `7` all attempted providers failed · `130`/`143` interrupted by `SIGINT` (or Ctrl-C) / `SIGTERM`.
 
 ## Remote PR Routing & CI Setup (`v0.1` — `M0.1–M0.3` Verification Pending)
 
@@ -141,7 +141,7 @@ secondchair init --force       # stages & syncs both files before replacing; rol
 secondchair init --config .secondchair.toml --force # preserves existing repo config and regenerates workflow (disallows --no-workflow)
 ```
 
-`init` renders `state.variable_name`, enabled bot `login` / `app.slug` JSON allowlists, and required provider secret mappings (`<api_key_env>: ${{ secrets.<api_key_env> }}`) from the starter config (or from `--config <path>` without modifying it; rejects `--config` targeting `.github/workflows/secondchair.yml` with exit `2` and symlinked `--config` with exit `3`). It stages, `chmod 0644`s, and `fsync`s both outputs before replacing either destination (backing up `.secondchair.toml` when replacing both with `--force`; if restoration also fails, it retains the backup on disk and reports its path and both errors with exit `1`, and on non-Unix reports a partial initialization error if a newly created config cannot be safely rolled back). Because `init` uses pure `std` without dirfd-anchored `openat`/`renameat`, run it only in trusted checkouts. It also runs a read-only check warning if native auto-review is still active in `.coderabbit.yaml` (`reviews.auto_review.enabled: false`) or `.greptile/config.json` / `greptile.json` (`"autoReview": []`). Replace `<owner>/secondchair@v0.1.0` and `actions/checkout@v6` with full commit SHAs before enabling in production.
+`init` renders `state.variable_name`, enabled bot `login` / `app.slug` JSON allowlists, and required provider secret mappings (`<api_key_env>: ${{ secrets.<api_key_env> }}`) from the starter config (or from `--config <path>` without modifying it; rejects `--config` targeting `.github/workflows/secondchair.yml` or a `sync` output with exit `2` and symlinked `--config` with exit `3`). When `sync.enabled` is `true` (the default), `init` also pre-flights and runs `sync` (forwarding `--force` only and honoring `sync.backup_on_force`; set `[sync] enabled = false` to skip `sync` during `init`). It stages, `chmod 0644`s, and `fsync`s its outputs before replacing either destination (backing up `.secondchair.toml` when replacing under `--force`; if restoration also fails, it retains the backup on disk and reports its path and both errors with exit `1`, and on non-Unix reports a partial initialization error if a newly created config cannot be safely rolled back). Because `init` uses pure `std` without dirfd-anchored `openat`/`renameat`, run it only in trusted checkouts. It runs the read-only native auto-review detector after `sync` so warnings reflect only settings that remain active (e.g., `sync.enabled = false`, explicit `triggers.vendor_native.auto_review = true`, or legacy `greptile.json`). Replace `<owner>/secondchair@v0.1.0` and `actions/checkout@v6` with full commit SHAs before enabling in production.
 
 ### 2. Dual-token credentials
 
@@ -185,6 +185,38 @@ gh workflow run secondchair.yml -R owner/repo -f mode=reset -f provider=coderabb
 ```
 
 Inside CI (`GITHUB_ACTIONS=true`), `dispatch --repo <r> --pr <n> [--event-action <action>] [--fail-on-exhausted]`, `reconcile --repo <r> (--pr <n> | --sha <sha> | --all-pending)`, and `reset --repo <r> [--provider <name>] [--clear-pending]` persist state via `GithubActionsVarStore`. Passing `--clear-pending` removes matching pending receipts and advances `cleared_before_attempt` only for the cleared provider(s); omitting `--clear-pending` clears breakers only and leaves pending receipts and markers intact.
+
+## Unified Config Compiler (`secondchair sync`)
+
+`secondchair sync` compiles `.secondchair.toml` (plus optional trusted `UserConfig` local profiles, when present at `--user-config` or the default path) into deterministic native config files for each enabled vendor and records SHA-256 digests in `.secondchair/sync.lock`. When the default `UserConfig` is absent (for example in CI), `sync` proceeds with empty local profiles; an explicit missing or invalid `--user-config` exits `2`.
+
+```bash
+# Write or update compiled vendor configs and .secondchair/sync.lock
+secondchair sync
+
+# Preview unified diffs without writing files or creating directories
+secondchair sync --dry-run
+
+# Read-only drift check for CI (0 = clean/disabled, 4 = drift/missing, 3 = unmanaged/edited/symlink)
+secondchair sync --check
+
+# Overwrite unmanaged or hand-edited regular files (optionally creating <path>.bak.<unix> backups)
+secondchair sync --force
+secondchair sync --force --backup
+
+# Delete obsolete managed vendor files whose digests still match .secondchair/sync.lock
+secondchair sync --prune
+```
+
+| Vendor | Emitted File | Notes |
+| :--- | :--- | :--- |
+| CodeRabbit (`coderabbit`, `coderabbit-cli`) | `.coderabbit.yaml` | Schema V2 (`sync.coderabbit_schema_version = 2`), `!`-prefixed `path_filters` (no `"**"`), prepended `path: "**"` `review.instructions`, post-merge `tone_instructions <= 250` chars. |
+| Greptile (`greptile`) | `.greptile/config.json` | Plain 2-space JSON (no `"$comment"`), inverted `strictness` (`concise` → `3`, `balanced` → `2`, `thorough` → `1`), warns if `rebase = true` without `incremental = true` or if legacy `greptile.json` exists. |
+| cubic (`cubic`) | `cubic.yaml` | Schema header, `version: 1`, `reviews.ignore.{files,base_branches}`, `sensitivity`, and `reviews.custom_rules` (supports `include` and `exclude`). |
+| Sourcery (`sourcery`) | `.sourcery.yaml` | Quoted `version: "1"`, `ignore`, and `github.ignore_labels`; never emits unsupported `auto_review`/`drafts` keys or free-form rules. |
+| Claude (`claude` profile or `claude_review_md = "always"`) | `REVIEW.md` | Deterministic Markdown with `overrides.claude` (`raw` replacement or `prepend`/`append` wrapping); never touches `CLAUDE.md`. |
+
+Set `[sync] enabled = false` to make `sync`, `sync --check`, and `sync --dry-run` exit `0` (`"sync disabled"`) with zero writes and have `init` skip `sync`. `--check` conflicts with `--dry-run`, `--force`, `--backup`, and `--prune`, and `--backup` requires `--force` (exit `2`). `sync` works both locally and inside GitHub Actions (`GITHUB_ACTIONS=true`) and follows `init`'s backend matrix conventions (no state store is accessed).
 
 ## Explicit Non-Goals
 

@@ -505,9 +505,6 @@ fn scan_coderabbit_auto_review(input: &str) -> EnabledScan {
         if after_spaces.is_empty() || after_spaces.starts_with('#') {
             continue;
         }
-        if after_spaces.starts_with('\t') {
-            return EnabledScan::Ambiguous;
-        }
         let indent = line.len() - after_spaces.len();
 
         if let Some(base_indent) = block_scalar_indent {
@@ -515,6 +512,9 @@ fn scan_coderabbit_auto_review(input: &str) -> EnabledScan {
                 continue;
             }
             block_scalar_indent = None;
+        }
+        if after_spaces.starts_with('\t') {
+            return EnabledScan::Ambiguous;
         }
         if let Some(base_indent) = enabled_scalar_indent {
             if indent > base_indent {
@@ -548,6 +548,26 @@ fn scan_coderabbit_auto_review(input: &str) -> EnabledScan {
                 stack.pop();
             }
             stack.push((indent, SEQ_SENTINEL.to_owned()));
+            let mut dash_indent = indent;
+            let mut cursor = content;
+            while let Some(rest) = cursor.strip_prefix("- ") {
+                let trimmed_rest = rest.trim_start_matches(' ');
+                let next_indent = dash_indent + 2 + (rest.len() - trimmed_rest.len());
+                if trimmed_rest == "-" || trimmed_rest.starts_with("- ") {
+                    dash_indent = next_indent;
+                    cursor = trimmed_rest;
+                    continue;
+                }
+                if is_block_scalar_header(trimmed_rest) {
+                    block_scalar_indent = Some(dash_indent);
+                } else if let Some((raw_key, raw_val)) = split_yaml_mapping(trimmed_rest)
+                    && !has_unsupported_yaml_value(raw_key)
+                    && is_block_scalar_header(raw_val.trim())
+                {
+                    block_scalar_indent = Some(next_indent);
+                }
+                break;
+            }
             continue;
         }
         // Reject explicit YAML mapping key/value indicators (`? ...` / `: ...`)
@@ -649,10 +669,13 @@ fn scan_coderabbit_auto_review(input: &str) -> EnabledScan {
 /// single/double quotes (multiline quoted scalars).
 fn has_unsupported_yaml_value(value: &str) -> bool {
     let trimmed = value.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed == "{}" {
         return false;
     }
-    if matches!(trimmed.as_bytes().first(), Some(b'&' | b'*' | b'!' | b'{')) {
+    if matches!(
+        trimmed.as_bytes().first(),
+        Some(b'&' | b'*' | b'!' | b'{' | b'}' | b']')
+    ) {
         return true;
     }
 
@@ -660,7 +683,7 @@ fn has_unsupported_yaml_value(value: &str) -> bool {
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
-    let mut bracket_depth: isize = 0;
+    let mut bracket_depth = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -682,16 +705,16 @@ fn has_unsupported_yaml_value(value: &str) -> bool {
             }
         } else {
             match b {
-                b'\'' => in_single = true,
-                b'"' => in_double = true,
-                b'[' => bracket_depth += 1,
-                b']' => {
+                b'\'' if i == 0 || bracket_depth > 0 => in_single = true,
+                b'"' if i == 0 || bracket_depth > 0 => in_double = true,
+                b'[' if i == 0 || bracket_depth > 0 => bracket_depth += 1,
+                b']' if bracket_depth > 0 => {
                     bracket_depth -= 1;
-                    if bracket_depth < 0 {
+                    if bracket_depth == 0 && i + 1 < bytes.len() {
                         return true;
                     }
                 }
-                b'{' | b'}' => return true,
+                b'{' | b'}' if bracket_depth > 0 => return true,
                 _ => {}
             }
         }
@@ -1029,6 +1052,19 @@ mod tests {
             "reviews:\n  auto_review:\n    enabled: false\n    ? \"enabl\\u0065d\"\n    : true\n"
                 .to_owned(),
             "reviews:\n  auto_review:\n    enabled: false\n    ?\n      \"enabl\\u0065d\"\n    : true\n"
+                .to_owned(),
+            "reviews: {}\n".to_owned(),
+            "reviews:\n  auto_review: {}\n".to_owned(),
+            "reviews:\n  auto_review:\n    enabled: false\n  path_filters: [a, {enabled: true}]\n"
+                .to_owned(),
+            "reviews:\n  auto_review:\n    enabled: false\n  path_filters: [a] {enabled: true}\n"
+                .to_owned(),
+            "reviews:\n  auto_review:\n    enabled: false\n  path_filters: [a] [b\n".to_owned(),
+            "reviews:\n  auto_review:\n    enabled: false\n  path_filters: [a] ]\n".to_owned(),
+            "reviews:\n  auto_review:\n    enabled: false\n  tone_instructions: ]bad\n".to_owned(),
+            "reviews:\n  auto_review:\n    enabled: false\n  path_instructions:\n    - instructions: |-\n        ok\n      \tbad\n"
+                .to_owned(),
+            "reviews:\n  auto_review:\n    enabled: false\n  matrix:\n    - - note: |-\n          ok\n        other: *alias\n"
                 .to_owned(),
         ] {
             fs::write(&path, &bad).unwrap();

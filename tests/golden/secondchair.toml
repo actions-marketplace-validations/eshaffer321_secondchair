@@ -1,0 +1,72 @@
+schema_version = 1
+
+[triggers.dispatch]
+ignore_base_branches = ["release/*"]
+ignore_labels = ["secondchair-ignore", "no-ai-review"]
+
+[triggers.vendor_native]
+auto_review = false
+incremental = false
+drafts = false
+rebase = false
+
+[review]
+language = "en-US"
+verbosity = "concise"
+ignore = ["dist/**", "target/**", "**/*.lock", "**/*.min.js"]
+instructions = "Focus on correctness, concurrency hazards, security boundaries, and missing error handling."
+
+[[review.rules]]
+id = "no-unchecked-sql-drops"
+name = "No unchecked SQL drops"
+instruction = "Flag DROP TABLE or TRUNCATE statements lacking a migration safety comment."
+paths = ["**/*.sql", "migrations/**"]
+exclude = ["tests/fixtures/**"]
+severity = "high"
+
+[[review.rules]]
+name = "Check error handling"
+instruction = "Never swallow errors without logging or propagating context."
+severity = "medium"
+
+[sync]
+enabled = true
+claude_review_md = "always"
+coderabbit_schema_version = 2
+backup_on_force = false
+
+[overrides.coderabbit.reviews]
+collapse_walkthrough = true
+
+[overrides.greptile]
+custom_flag = true
+
+[overrides.cubic.reviews]
+auto_approve = false
+
+[overrides.sourcery.refactor]
+skip = ["use-named-expression"]
+
+[overrides.claude]
+prepend = "<!-- Team note: review migrations carefully. -->"
+append = "Never propose edits to generated lockfiles."
+
+[[providers]]
+name = "coderabbit"
+kind = "coderabbit"
+enabled = true
+
+[[providers]]
+name = "greptile"
+kind = "greptile"
+enabled = true
+
+[[providers]]
+name = "cubic"
+kind = "cubic"
+enabled = true
+
+[[providers]]
+name = "sourcery"
+kind = "sourcery"
+enabled = true

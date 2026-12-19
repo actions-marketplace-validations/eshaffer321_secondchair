@@ -12,6 +12,7 @@ use std::io::{self, Write};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 
+use crate::compiler::{SyncCheckReport, SyncDryRunReport, SyncReport};
 use crate::config::detect::AutoReviewFinding;
 use crate::error::exit_code;
 use crate::local::state::{CooldownReason, LocalReservation, SkipReason};
@@ -238,6 +239,8 @@ pub struct InitReport {
     pub state_variable_name: String,
     pub enabled_providers: Vec<ProviderName>,
     pub findings: Vec<AutoReviewFinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync: Option<SyncReport>,
 }
 
 /// Returns the [`JsonError`] describing a failing [`DispatchReport`] when
@@ -839,6 +842,78 @@ pub fn write_human_init<W: Write>(out: &mut W, report: &InitReport) -> io::Resul
     writeln!(out, "{verb} secondchair files in {}:", report.repo_root)?;
     for file in &report.files_written {
         writeln!(out, "  {file}")?;
+    }
+    out.flush()
+}
+
+/// Renders a [`SyncReport`] as a concise human summary on `out`.
+pub fn write_human_sync<W: Write>(out: &mut W, report: &SyncReport) -> io::Result<()> {
+    if !report.enabled {
+        writeln!(out, "sync disabled")?;
+        return out.flush();
+    }
+    if report.written.is_empty() && report.pruned.is_empty() {
+        if report.unchanged.is_empty() {
+            writeln!(out, "No enabled vendor config targets to sync.")?;
+        } else {
+            writeln!(
+                out,
+                "All {} compiled vendor config(s) are up to date.",
+                report.unchanged.len()
+            )?;
+        }
+        return out.flush();
+    }
+    for path in &report.written {
+        writeln!(out, "wrote {path}")?;
+    }
+    for path in &report.backups {
+        writeln!(out, "backup {path}")?;
+    }
+    for path in &report.pruned {
+        writeln!(out, "pruned {path}")?;
+    }
+    for path in &report.unchanged {
+        writeln!(out, "unchanged {path}")?;
+    }
+    out.flush()
+}
+
+/// Renders a [`SyncDryRunReport`] on `out` as unified diffs (or a single status
+/// line when disabled or no files would change).
+pub fn write_human_sync_dry_run<W: Write>(
+    out: &mut W,
+    report: &SyncDryRunReport,
+) -> io::Result<()> {
+    if !report.enabled {
+        writeln!(out, "sync disabled")?;
+        return out.flush();
+    }
+    let mut emitted_any = false;
+    for entry in &report.diffs {
+        if !entry.diff.is_empty() {
+            out.write_all(entry.diff.as_bytes())?;
+            if !entry.diff.ends_with('\n') {
+                out.write_all(b"\n")?;
+            }
+            emitted_any = true;
+        }
+    }
+    if !emitted_any {
+        writeln!(out, "sync dry-run: no changes")?;
+    }
+    out.flush()
+}
+
+/// Renders a passing [`SyncCheckReport`] on `out`.
+pub fn write_human_sync_check<W: Write>(out: &mut W, report: &SyncCheckReport) -> io::Result<()> {
+    if !report.enabled {
+        writeln!(out, "sync disabled")?;
+    } else {
+        writeln!(
+            out,
+            "sync check: ok (all compiled vendor configs are up to date)"
+        )?;
     }
     out.flush()
 }

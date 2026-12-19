@@ -368,6 +368,19 @@ pub enum ValidationError {
     )]
     InitConfigConflictsWithWorkflow,
 
+    #[error("`--config` path resolves to a `sync` output file; choose a different config path")]
+    ConfigConflictsWithSyncTarget,
+
+    /// Intentionally omits the raw `tone_instructions` text so review content or
+    /// accidentally embedded secrets are never echoed into error output or logs.
+    #[error(
+        "CodeRabbit `reviews.tone_instructions` length ({chars} characters) exceeds maximum of {max} characters"
+    )]
+    ToneInstructionsTooLong { chars: usize, max: usize },
+
+    #[error("unsupported `sync.coderabbit_schema_version` {found}: expected {expected}")]
+    UnsupportedCodeRabbitSchemaVersion { found: u32, expected: u32 },
+
     /// Intentionally omits the raw rejected ID so unexpected content or secrets
     /// are never echoed into error messages or logs.
     #[error("invalid `review.rules[{index}].id`: expected `^[a-z0-9][a-z0-9-]{{0,62}}$`")]
@@ -725,6 +738,9 @@ impl StateError {
 /// `Debug`, or [`std::error::Error::source`].
 #[derive(Debug, Error)]
 pub enum SyncError {
+    #[error(transparent)]
+    Validation(#[from] ValidationError),
+
     #[error(
         "refusing to modify or remove unmanaged, modified, or non-regular path (pass `--force` only to overwrite existing regular targets): {}",
         path.display()
@@ -799,12 +815,14 @@ impl SyncError {
     }
 
     /// Returns the numeric CLI exit code for this error (`01 §6`):
+    /// - [`Self::Validation`] → `2`
     /// - [`Self::OverwriteRefused`] / [`Self::SymlinkRefused`] → `3`
     /// - [`Self::DriftDetected`] → `4`
     /// - [`Self::Io`] / [`Self::Render`] / [`Self::Lockfile`] → `1`
     #[must_use]
     pub const fn exit_code(&self) -> u8 {
         match self {
+            Self::Validation(err) => err.exit_code(),
             Self::OverwriteRefused { .. } | Self::SymlinkRefused { .. } => {
                 exit_code::OVERWRITE_OR_SYMLINK
             }

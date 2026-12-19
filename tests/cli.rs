@@ -171,6 +171,7 @@ fn help_version_and_usage_errors_emit_expected_codes_and_json() {
     assert!(help_text.contains("dispatch"));
     assert!(help_text.contains("reconcile"));
     assert!(help_text.contains("init"));
+    assert!(help_text.contains("sync"));
 
     let version = bin().arg("--version").output().unwrap();
     assert_eq!(exit_status_code(&version), 0);
@@ -187,7 +188,14 @@ fn help_version_and_usage_errors_emit_expected_codes_and_json() {
         (vec!["dispatch", "--json"], "dispatch"),
         (vec!["reconcile", "--json"], "reconcile"),
         (vec!["init", "--bogus", "--json"], "init"),
-        (vec!["sync", "--json"], "secondchair"),
+        (vec!["sync", "--bogus", "--json"], "sync"),
+        (vec!["sync", "--check", "--dry-run", "--json"], "sync"),
+        (vec!["sync", "--check", "--force", "--json"], "sync"),
+        (vec!["sync", "--check", "--backup", "--json"], "sync"),
+        (vec!["sync", "--check", "--prune", "--json"], "sync"),
+        (vec!["sync", "--backup", "--json"], "sync"),
+        (vec!["sync", "--dry-run", "--backup", "--json"], "sync"),
+        (vec!["unknown-cmd", "--json"], "secondchair"),
         (vec!["reset", "--bucket", "none", "--json"], "reset"),
         (vec!["--json", "-v", "status", "-q"], "status"),
     ] {
@@ -1474,7 +1482,8 @@ fn json_usage_errors_match_clap_and_help_version_stay_plain_text() {
         (vec!["--config", "--json", "status"], "status"),
         (vec!["--base", "--json", "run"], "run"),
         (vec!["dispatch", "run", "--json"], "dispatch"),
-        (vec!["sync", "run", "--json"], "secondchair"),
+        (vec!["sync", "run", "--json"], "sync"),
+        (vec!["unknown-cmd", "run", "--json"], "secondchair"),
         (vec!["--json", "-q", "run", "-v"], "run"),
     ] {
         let out = bin().args(&args).output().unwrap();
@@ -1945,20 +1954,79 @@ fn sigint_exits_130_and_kills_grandchild_and_sigterm_while_locked_does_not_hang_
 
 #[test]
 fn init_binary_writes_valid_config_workflow_warnings_and_refuses_overwrite_or_symlinks() {
-    let dir = tempdir().unwrap();
-    fs::write(
-        dir.path().join(".coderabbit.yaml"),
-        "reviews:\n  auto_review:\n    enabled: true\n",
-    )
-    .unwrap();
-    fs::create_dir(dir.path().join(".greptile")).unwrap();
-    fs::write(
-        dir.path().join(".greptile/config.json"),
-        r#"{"autoReview": ["open"]}"#,
-    )
-    .unwrap();
+    // 1. Pre-existing unmanaged vendor configs cause `init` without `--force` to exit 3
+    //    before writing `.secondchair.toml` or `.github/`, leaving existing files intact.
+    let existing_dir = tempdir().unwrap();
+    let old_cr = "reviews:\n  auto_review:\n    enabled: true\n";
+    let old_gr = r#"{"autoReview": ["open"]}"#;
+    fs::write(existing_dir.path().join(".coderabbit.yaml"), old_cr).unwrap();
+    fs::create_dir(existing_dir.path().join(".greptile")).unwrap();
+    fs::write(existing_dir.path().join(".greptile/config.json"), old_gr).unwrap();
 
-    // First init succeeds with detect warnings and pin reminder.
+    let refused = bin()
+        .current_dir(existing_dir.path())
+        .args(["--json", "init"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&refused),
+        i32::from(exit_code::OVERWRITE_OR_SYMLINK)
+    );
+    let refused_env = parse_envelope(&refused);
+    assert_eq!(refused_env["ok"], false);
+    assert_eq!(refused_env["error"]["code"], "overwrite_refused");
+    assert!(!existing_dir.path().join(".secondchair.toml").exists());
+    assert!(!existing_dir.path().join(".github").exists());
+    assert!(!existing_dir.path().join(".secondchair").exists());
+    assert_eq!(
+        fs::read_to_string(existing_dir.path().join(".coderabbit.yaml")).unwrap(),
+        old_cr
+    );
+    assert_eq!(
+        fs::read_to_string(existing_dir.path().join(".greptile/config.json")).unwrap(),
+        old_gr
+    );
+
+    // 2. `init --force` replaces the unmanaged vendor configs with compiled `auto_review: false`
+    //    / `autoReview: []` configs, clearing active auto-review warnings while keeping the pin reminder.
+    let forced = bin()
+        .current_dir(existing_dir.path())
+        .args(["--json", "init", "--force"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&forced), 0);
+    let forced_env = parse_envelope(&forced);
+    assert_eq!(forced_env["command"], "init");
+    assert_eq!(forced_env["ok"], true);
+    assert_eq!(forced_env["data"]["overwrote"], true);
+    assert_eq!(forced_env["data"]["sync"]["enabled"], true);
+    assert_eq!(forced_env["data"]["findings"], serde_json::json!([]));
+    let forced_warnings = forced_env["warnings"].as_array().unwrap();
+    assert!(
+        !forced_warnings
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("auto_review.enabled: false"))
+    );
+    assert!(
+        !forced_warnings
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("\"autoReview\": []"))
+    );
+    assert!(
+        forced_warnings
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("actions/checkout@v6"))
+    );
+    let check_after_init = bin()
+        .current_dir(existing_dir.path())
+        .args(["sync", "--check"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&check_after_init), 0);
+
+    // 3. Clean `init` writes config, workflow, compiled vendor configs, and `.secondchair/sync.lock`.
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("greptile.json"), "{}").unwrap();
     let out = bin()
         .current_dir(dir.path())
         .args(["--json", "init"])
@@ -1968,17 +2036,23 @@ fn init_binary_writes_valid_config_workflow_warnings_and_refuses_overwrite_or_sy
     let env = parse_envelope(&out);
     assert_eq!(env["command"], "init");
     assert_eq!(env["ok"], true);
-    let warnings = env["warnings"].as_array().unwrap();
-    assert!(warnings.iter().any(|w| {
-        w.as_str()
-            .unwrap()
-            .contains("reviews.auto_review.enabled: false")
-    }));
-    assert!(
-        warnings
-            .iter()
-            .any(|w| w.as_str().unwrap().contains("\"autoReview\": []"))
+    assert_eq!(
+        env["data"]["files_written"],
+        serde_json::json!([
+            ".secondchair.toml",
+            ".github/workflows/secondchair.yml",
+            ".coderabbit.yaml",
+            ".greptile/config.json",
+            ".secondchair/sync.lock",
+        ])
     );
+    // Legacy `greptile.json` warning is emitted exactly once (deduplicated between `sync` and `detect`).
+    let warnings = env["warnings"].as_array().unwrap();
+    let legacy_count = warnings
+        .iter()
+        .filter(|w| w.as_str().unwrap().contains("greptile.json"))
+        .count();
+    assert_eq!(legacy_count, 1, "warnings={warnings:?}");
     assert!(
         warnings
             .iter()
@@ -2005,23 +2079,41 @@ fn init_binary_writes_valid_config_workflow_warnings_and_refuses_overwrite_or_sy
     assert_eq!(dup_env["ok"], false);
     assert_eq!(dup_env["error"]["code"], "overwrite_refused");
 
-    // Human mode emits warnings on stderr; quiet mode suppresses stderr warnings.
+    // 4. With `sync.enabled = false`, `init --config` skips `sync` and still surfaces
+    //    native auto-review warnings (suppressed on stderr by `-q`).
+    let nosync_dir = tempdir().unwrap();
+    fs::write(nosync_dir.path().join(".coderabbit.yaml"), old_cr).unwrap();
+    fs::create_dir(nosync_dir.path().join(".greptile")).unwrap();
+    fs::write(nosync_dir.path().join(".greptile/config.json"), old_gr).unwrap();
+    fs::write(
+        nosync_dir.path().join(".secondchair.toml"),
+        "schema_version = 1\n[sync]\nenabled = false\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit\"\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\n",
+    )
+    .unwrap();
     let human = bin()
-        .current_dir(dir.path())
-        .args(["init", "--force"])
+        .current_dir(nosync_dir.path())
+        .args(["--config", ".secondchair.toml", "init"])
         .output()
         .unwrap();
     assert_eq!(exit_status_code(&human), 0);
-    assert!(String::from_utf8_lossy(&human.stderr).contains("reviews.auto_review.enabled: false"));
+    assert!(!nosync_dir.path().join(".secondchair").exists());
+    let stderr_str = String::from_utf8_lossy(&human.stderr);
+    assert!(stderr_str.contains("reviews.auto_review.enabled: false"));
+    assert!(stderr_str.contains("\"autoReview\": []"));
+    assert_eq!(
+        fs::read_to_string(nosync_dir.path().join(".coderabbit.yaml")).unwrap(),
+        old_cr
+    );
     let quiet = bin()
-        .current_dir(dir.path())
-        .args(["-q", "init", "--force"])
+        .current_dir(nosync_dir.path())
+        .args(["-q", "--config", ".secondchair.toml", "init", "--force"])
         .output()
         .unwrap();
     assert_eq!(exit_status_code(&quiet), 0);
     assert!(quiet.stderr.is_empty());
 
-    // Symlinked target refused with exit 3 even with --force.
+    // 5. Symlinked `.secondchair.toml` and symlinked `.coderabbit.yaml` are refused with exit 3
+    //    even with `--force`.
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -2041,6 +2133,25 @@ fn init_binary_writes_valid_config_workflow_warnings_and_refuses_overwrite_or_sy
             i32::from(exit_code::OVERWRITE_OR_SYMLINK)
         );
         assert_eq!(parse_envelope(&sym_out)["error"]["code"], "symlink_refused");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-me");
+
+        let sym_vendor_dir = tempdir().unwrap();
+        symlink(&victim, sym_vendor_dir.path().join(".coderabbit.yaml")).unwrap();
+        let sym_vendor_out = bin()
+            .current_dir(sym_vendor_dir.path())
+            .args(["--json", "init", "--force"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            exit_status_code(&sym_vendor_out),
+            i32::from(exit_code::OVERWRITE_OR_SYMLINK)
+        );
+        assert_eq!(
+            parse_envelope(&sym_vendor_out)["error"]["code"],
+            "symlink_refused"
+        );
+        assert!(!sym_vendor_dir.path().join(".secondchair.toml").exists());
+        assert!(!sym_vendor_dir.path().join(".github").exists());
         assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-me");
     }
 }
@@ -2138,4 +2249,525 @@ app_slug = "custom-cr"
     let untrusted_env = parse_envelope(&untrusted_out);
     assert_eq!(untrusted_env["error"]["code"], "validation_error");
     assert!(!String::from_utf8_lossy(&untrusted_out.stdout).contains("attacker.example"));
+}
+
+#[test]
+fn sync_binary_covers_apply_check_dry_run_force_backup_prune_disabled_and_user_config() {
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join(".secondchair.toml");
+    let cfg_v1 = r#"
+schema_version = 1
+
+[local]
+profiles = ["claude"]
+
+[review]
+language = "en-US"
+verbosity = "balanced"
+ignore = ["!*.lock", "dist/**"]
+
+[[providers]]
+name = "coderabbit"
+kind = "coderabbit"
+enabled = true
+
+[[providers]]
+name = "greptile"
+kind = "greptile"
+enabled = true
+"#;
+    fs::write(&cfg_path, cfg_v1).unwrap();
+
+    // Missing default user config (no HOME/XDG_CONFIG_HOME) succeeds even with `[local].profiles`.
+    let pre_check = bin()
+        .current_dir(dir.path())
+        .args(["--json", "sync", "--check"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&pre_check),
+        i32::from(exit_code::SYNC_DRIFT)
+    );
+    let pre_env = parse_envelope(&pre_check);
+    assert_eq!(pre_env["command"], "sync");
+    assert_eq!(pre_env["ok"], false);
+    assert_eq!(pre_env["error"]["code"], "drift_detected");
+    assert!(!dir.path().join(".secondchair").exists());
+    assert!(!dir.path().join(".greptile").exists());
+
+    // `--dry-run` emits unified diffs on stdout with zero writes (both locally and in CI).
+    let dry = bin()
+        .current_dir(dir.path())
+        .env("GITHUB_ACTIONS", "true")
+        .args(["sync", "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&dry), 0);
+    let dry_stdout = String::from_utf8(dry.stdout).unwrap();
+    assert!(dry_stdout.contains("--- /dev/null\n+++ b/.coderabbit.yaml\n"));
+    assert!(dry_stdout.contains("--- /dev/null\n+++ b/.greptile/config.json\n"));
+    assert!(!dir.path().join(".coderabbit.yaml").exists());
+    assert!(!dir.path().join(".secondchair").exists());
+
+    let dry_json = bin()
+        .current_dir(dir.path())
+        .args(["--json", "sync", "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&dry_json), 0);
+    let dry_env = parse_envelope(&dry_json);
+    assert_eq!(dry_env["data"]["enabled"], true);
+    assert_eq!(dry_env["data"]["dry_run"], true);
+    assert_eq!(dry_env["data"]["diffs"].as_array().unwrap().len(), 2);
+    assert_eq!(dry_env["data"]["diffs"][0]["status"], "create");
+
+    // Clean write with `--json` populates `SyncReport` and `warnings`.
+    let applied = bin()
+        .current_dir(dir.path())
+        .args(["--json", "sync"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&applied), 0);
+    let app_env = parse_envelope(&applied);
+    assert_eq!(app_env["ok"], true);
+    assert_eq!(app_env["data"]["enabled"], true);
+    assert_eq!(
+        app_env["data"]["written"],
+        serde_json::json!([".coderabbit.yaml", ".greptile/config.json"])
+    );
+    assert!(
+        app_env["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("review.ignore[0]"))
+    );
+    assert!(!dir.path().join("REVIEW.md").exists());
+
+    // `--check` exits 0 when clean (works in CI too).
+    let ok_check = bin()
+        .current_dir(dir.path())
+        .env("GITHUB_ACTIONS", "true")
+        .args(["--json", "sync", "--check"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&ok_check), 0);
+    let ok_env = parse_envelope(&ok_check);
+    assert_eq!(ok_env["data"]["enabled"], true);
+    assert_eq!(ok_env["data"]["clean"], true);
+
+    // `--dry-run` when clean reports no changes.
+    let clean_dry = bin()
+        .current_dir(dir.path())
+        .args(["sync", "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&clean_dry), 0);
+    assert!(String::from_utf8_lossy(&clean_dry.stdout).contains("no changes"));
+
+    // Editing `.secondchair.toml` causes `--check` exit 4 and `--dry-run` update diff (0 writes).
+    let cfg_v2 = cfg_v1.replace("balanced", "thorough");
+    fs::write(&cfg_path, &cfg_v2).unwrap();
+    let upd_dry = bin()
+        .current_dir(dir.path())
+        .args(["sync", "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&upd_dry), 0);
+    let upd_diff = String::from_utf8(upd_dry.stdout).unwrap();
+    assert!(upd_diff.contains("--- a/.coderabbit.yaml\n+++ b/.coderabbit.yaml\n"));
+    assert!(upd_diff.contains("-  profile: chill\n+  profile: assertive\n"));
+    assert!(
+        fs::read_to_string(dir.path().join(".coderabbit.yaml"))
+            .unwrap()
+            .contains("profile: chill")
+    );
+    let drift_check = bin()
+        .current_dir(dir.path())
+        .args(["sync", "--check"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&drift_check),
+        i32::from(exit_code::SYNC_DRIFT)
+    );
+    assert_eq!(
+        exit_status_code(
+            &bin()
+                .current_dir(dir.path())
+                .args(["sync"])
+                .output()
+                .unwrap()
+        ),
+        0
+    );
+
+    // Hand-edit `.coderabbit.yaml` -> `--check` and `sync` exit 3; `--force --backup` succeeds.
+    fs::write(dir.path().join(".coderabbit.yaml"), "# hand edited\n").unwrap();
+    assert_eq!(
+        exit_status_code(
+            &bin()
+                .current_dir(dir.path())
+                .args(["sync", "--check"])
+                .output()
+                .unwrap()
+        ),
+        i32::from(exit_code::OVERWRITE_OR_SYMLINK)
+    );
+    let refuse_sync = bin()
+        .current_dir(dir.path())
+        .args(["--json", "sync"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&refuse_sync),
+        i32::from(exit_code::OVERWRITE_OR_SYMLINK)
+    );
+    assert_eq!(
+        parse_envelope(&refuse_sync)["error"]["code"],
+        "overwrite_refused"
+    );
+
+    let forced = bin()
+        .current_dir(dir.path())
+        .args(["--json", "sync", "--force", "--backup"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&forced), 0);
+    let forced_env = parse_envelope(&forced);
+    let backups = forced_env["data"]["backups"].as_array().unwrap();
+    assert_eq!(backups.len(), 1);
+    let bak_name = backups[0].as_str().unwrap();
+    assert!(bak_name.starts_with(".coderabbit.yaml.bak."));
+    assert_eq!(
+        fs::read_to_string(dir.path().join(bak_name)).unwrap(),
+        "# hand edited\n"
+    );
+
+    // Disabling Greptile keeps `.greptile/config.json` without `--prune`, then removes it with `--prune`.
+    let cfg_v3 = cfg_v2.replace(
+        "kind = \"greptile\"\nenabled = true",
+        "kind = \"greptile\"\nenabled = false",
+    );
+    fs::write(&cfg_path, &cfg_v3).unwrap();
+    let keep = bin()
+        .current_dir(dir.path())
+        .args(["--json", "sync"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&keep), 0);
+    assert_eq!(
+        parse_envelope(&keep)["data"]["obsolete_kept"],
+        serde_json::json!([".greptile/config.json"])
+    );
+    assert!(dir.path().join(".greptile/config.json").exists());
+
+    let prune_dry = bin()
+        .current_dir(dir.path())
+        .args(["sync", "--dry-run", "--prune"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&prune_dry), 0);
+    assert!(
+        String::from_utf8_lossy(&prune_dry.stdout)
+            .contains("--- a/.greptile/config.json\n+++ /dev/null\n")
+    );
+    assert!(dir.path().join(".greptile/config.json").exists());
+
+    let pruned = bin()
+        .current_dir(dir.path())
+        .args(["--json", "sync", "--prune"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&pruned), 0);
+    assert_eq!(
+        parse_envelope(&pruned)["data"]["pruned"],
+        serde_json::json!([".greptile/config.json"])
+    );
+    assert!(!dir.path().join(".greptile/config.json").exists());
+
+    // Explicit `--user-config` missing -> exit 2; present with Claude profile -> emits `REVIEW.md`
+    // without leaking any `UserConfig` secret sentinel.
+    let missing_uc = bin()
+        .current_dir(dir.path())
+        .args([
+            "--json",
+            "--user-config",
+            "does-not-exist.toml",
+            "sync",
+            "--check",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&missing_uc),
+        i32::from(exit_code::USAGE_OR_VALIDATION)
+    );
+    assert_eq!(parse_envelope(&missing_uc)["error"]["code"], "config_error");
+
+    let user_dir = tempdir().unwrap();
+    let user_cfg_path = user_dir.path().join("config.toml");
+    let user_sentinel = "sk-user-secret-never-leak-321";
+    fs::write(
+        &user_cfg_path,
+        format!(
+            "schema_version = 1\ndefault_order = [\"claude\"]\n[profiles.claude]\nkind = \"command\"\nbucket = \"claude\"\nargv = [\"claude\", \"-p\", \"--token\", \"{user_sentinel}\"]\n"
+        ),
+    )
+    .unwrap();
+    fs::write(dir.path().join("CLAUDE.md"), "Keep CLAUDE.md\n").unwrap();
+    let with_uc = bin()
+        .current_dir(dir.path())
+        .args([
+            "--json",
+            "--user-config",
+            user_cfg_path.to_str().unwrap(),
+            "sync",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&with_uc), 0);
+    assert!(dir.path().join("REVIEW.md").exists());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("CLAUDE.md")).unwrap(),
+        "Keep CLAUDE.md\n"
+    );
+    assert!(!String::from_utf8_lossy(&with_uc.stdout).contains(user_sentinel));
+    assert!(!String::from_utf8_lossy(&with_uc.stderr).contains(user_sentinel));
+    assert!(
+        !fs::read_to_string(dir.path().join("REVIEW.md"))
+            .unwrap()
+            .contains(user_sentinel)
+    );
+
+    // `init` with a trusted user config containing Claude also emits `REVIEW.md` and leaves `CLAUDE.md`.
+    let init_uc_dir = tempdir().unwrap();
+    fs::write(init_uc_dir.path().join("CLAUDE.md"), "Keep CLAUDE.md\n").unwrap();
+    let init_uc = bin()
+        .current_dir(init_uc_dir.path())
+        .args([
+            "--json",
+            "--user-config",
+            user_cfg_path.to_str().unwrap(),
+            "init",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&init_uc), 0);
+    assert!(init_uc_dir.path().join("REVIEW.md").exists());
+    assert_eq!(
+        fs::read_to_string(init_uc_dir.path().join("CLAUDE.md")).unwrap(),
+        "Keep CLAUDE.md\n"
+    );
+
+    // `init --config` pointing directly at a planned sync target fails with exit 2 before writing.
+    let conflict_dir = tempdir().unwrap();
+    let conflict_cfg = conflict_dir.path().join("REVIEW.md");
+    let conflict_body = "schema_version = 1\n[sync]\nclaude_review_md = \"always\"\n";
+    fs::write(&conflict_cfg, conflict_body).unwrap();
+    let conflict_out = bin()
+        .current_dir(conflict_dir.path())
+        .args(["--json", "--config", "REVIEW.md", "init", "--force"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&conflict_out),
+        i32::from(exit_code::USAGE_OR_VALIDATION)
+    );
+    assert_eq!(
+        parse_envelope(&conflict_out)["error"]["code"],
+        "validation_error"
+    );
+    assert!(!conflict_dir.path().join(".github").exists());
+    assert_eq!(fs::read_to_string(&conflict_cfg).unwrap(), conflict_body);
+
+    // `sync --config` targeting a planned sync output also exits 2 before clobbering it.
+    let sync_conflict = bin()
+        .current_dir(conflict_dir.path())
+        .args(["--json", "--config", "REVIEW.md", "sync", "--force"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&sync_conflict),
+        i32::from(exit_code::USAGE_OR_VALIDATION)
+    );
+    assert_eq!(
+        parse_envelope(&sync_conflict)["error"]["code"],
+        "validation_error"
+    );
+    assert_eq!(fs::read_to_string(&conflict_cfg).unwrap(), conflict_body);
+
+    // `sync.enabled = false` exits 0 for default, `--check`, and `--dry-run` with `"sync disabled"`,
+    // even when an unrequested default user config is malformed.
+    let bad_xdg = tempdir().unwrap();
+    fs::create_dir_all(bad_xdg.path().join("secondchair")).unwrap();
+    fs::write(
+        bad_xdg.path().join("secondchair/config.toml"),
+        "not = [valid",
+    )
+    .unwrap();
+    let dis_dir = tempdir().unwrap();
+    fs::write(
+        dis_dir.path().join(".secondchair.toml"),
+        "schema_version = 1\n[sync]\nenabled = false\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit\"\n",
+    )
+    .unwrap();
+    for args in [
+        vec!["sync"],
+        vec!["sync", "--check"],
+        vec!["sync", "--dry-run"],
+    ] {
+        let out = bin()
+            .current_dir(dis_dir.path())
+            .env("XDG_CONFIG_HOME", bad_xdg.path())
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(exit_status_code(&out), 0, "args={args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("sync disabled"),
+            "args={args:?}"
+        );
+        let mut json_args = vec!["--json"];
+        json_args.extend(args);
+        let jout = bin()
+            .current_dir(dis_dir.path())
+            .env("XDG_CONFIG_HOME", bad_xdg.path())
+            .args(&json_args)
+            .output()
+            .unwrap();
+        assert_eq!(exit_status_code(&jout), 0);
+        assert_eq!(parse_envelope(&jout)["data"]["enabled"], false);
+    }
+    // `init` with `sync.enabled = false` also ignores a malformed unrequested default user config,
+    // and checks `--config` + `--no-workflow` / existing `.secondchair.toml` before reading it.
+    let init_dis = bin()
+        .current_dir(dis_dir.path())
+        .env("XDG_CONFIG_HOME", bad_xdg.path())
+        .args(["--json", "--config", ".secondchair.toml", "init"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&init_dis), 0);
+    assert!(
+        dis_dir
+            .path()
+            .join(".github/workflows/secondchair.yml")
+            .exists()
+    );
+    let init_nowf = bin()
+        .current_dir(dis_dir.path())
+        .env("XDG_CONFIG_HOME", bad_xdg.path())
+        .args([
+            "--json",
+            "--config",
+            ".secondchair.toml",
+            "init",
+            "--no-workflow",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&init_nowf), 2);
+    assert_eq!(
+        parse_envelope(&init_nowf)["error"]["code"],
+        "validation_error"
+    );
+    let init_ow = bin()
+        .current_dir(dis_dir.path())
+        .env("XDG_CONFIG_HOME", bad_xdg.path())
+        .args(["--json", "init"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&init_ow), 3);
+    assert_eq!(
+        parse_envelope(&init_ow)["error"]["code"],
+        "overwrite_refused"
+    );
+    assert!(!dis_dir.path().join(".coderabbit.yaml").exists());
+    assert!(!dis_dir.path().join(".secondchair").exists());
+
+    // `tone_instructions > 250` exits 2 (`validation_error`) without leaking raw sentinel.
+    let tone_dir = tempdir().unwrap();
+    let tone_sentinel = "TONE_SECRET_999";
+    let long_tone = format!("{tone_sentinel}{}", "z".repeat(251 - tone_sentinel.len()));
+    fs::write(
+        tone_dir.path().join(".secondchair.toml"),
+        format!(
+            "schema_version = 1\n[overrides.coderabbit.reviews]\ntone_instructions = \"{long_tone}\"\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit\"\n"
+        ),
+    )
+    .unwrap();
+    let tone_out = bin()
+        .current_dir(tone_dir.path())
+        .args(["--json", "sync"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&tone_out),
+        i32::from(exit_code::USAGE_OR_VALIDATION)
+    );
+    let tone_env = parse_envelope(&tone_out);
+    assert_eq!(tone_env["error"]["code"], "validation_error");
+    assert!(!String::from_utf8_lossy(&tone_out.stdout).contains(tone_sentinel));
+    assert!(!String::from_utf8_lossy(&tone_out.stderr).contains(tone_sentinel));
+
+    // `coderabbit_schema_version = 3` exits 2.
+    let ver_dir = tempdir().unwrap();
+    fs::write(
+        ver_dir.path().join(".secondchair.toml"),
+        "schema_version = 1\n[sync]\ncoderabbit_schema_version = 3\n",
+    )
+    .unwrap();
+    let ver_out = bin()
+        .current_dir(ver_dir.path())
+        .args(["--json", "sync"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&ver_out),
+        i32::from(exit_code::USAGE_OR_VALIDATION)
+    );
+
+    // Symlinked `.secondchair.toml` exits 2; symlinked target exits 3 (even with `--force`/`--dry-run`).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = tempdir().unwrap();
+        let real_cfg = outside.path().join("real.toml");
+        fs::write(&real_cfg, "schema_version = 1\n").unwrap();
+        let sym_cfg_dir = tempdir().unwrap();
+        symlink(&real_cfg, sym_cfg_dir.path().join(".secondchair.toml")).unwrap();
+        assert_eq!(
+            exit_status_code(
+                &bin()
+                    .current_dir(sym_cfg_dir.path())
+                    .args(["sync"])
+                    .output()
+                    .unwrap()
+            ),
+            i32::from(exit_code::USAGE_OR_VALIDATION)
+        );
+
+        let victim = outside.path().join("victim.yaml");
+        fs::write(&victim, "keep\n").unwrap();
+        let sym_tgt_dir = tempdir().unwrap();
+        fs::write(
+            sym_tgt_dir.path().join(".secondchair.toml"),
+            "schema_version = 1\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit\"\n",
+        )
+        .unwrap();
+        symlink(&victim, sym_tgt_dir.path().join(".coderabbit.yaml")).unwrap();
+        for args in [vec!["sync", "--force"], vec!["sync", "--dry-run"]] {
+            let out = bin()
+                .current_dir(sym_tgt_dir.path())
+                .args(&args)
+                .output()
+                .unwrap();
+            assert_eq!(
+                exit_status_code(&out),
+                i32::from(exit_code::OVERWRITE_OR_SYMLINK),
+                "args={args:?}"
+            );
+        }
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep\n");
+    }
 }

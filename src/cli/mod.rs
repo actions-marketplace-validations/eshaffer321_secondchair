@@ -1,9 +1,9 @@
 //! Command-line definitions, compatibility guards, and local/remote execution.
 //!
 //! Exposes local commands (`run`, `status`, `reset`), remote PR routing
-//! commands (`status --repo`, `dispatch`, `reconcile`, `reset --repo`), and
-//! `init` per `docs/design/04-adapters-cli-and-actions.md` (§4), enforcing the
-//! command/backend/CI matrix (`03 §1`). `sync` lands in Milestone 3.
+//! commands (`status --repo`, `dispatch`, `reconcile`, `reset --repo`),
+//! `init`, and `sync` per `docs/design/04-adapters-cli-and-actions.md` (§4),
+//! enforcing the command/backend/CI matrix (`03 §1`).
 
 pub mod init;
 pub mod output;
@@ -21,16 +21,20 @@ use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use thiserror::Error;
 use tracing::debug;
 
-use crate::cli::init::{InitArgs, run_init_with_config};
+use crate::cli::init::{InitArgs, check_config_not_sync_target, run_init_with_context};
 use crate::cli::output::{
     BucketStatusEntry, InitReport, JsonEnvelope, JsonError, RemoteProviderStatusEntry,
     RemoteResetReport, RemoteStatusReport, ResetReport, StatusReport, dispatch_report_error,
     reconcile_batch_error, run_report_error, write_human_dispatch, write_human_error,
     write_human_init, write_human_reconcile, write_human_reconcile_batch, write_human_remote_reset,
     write_human_remote_status, write_human_reset, write_human_run, write_human_status,
-    write_json_envelope,
+    write_human_sync, write_human_sync_check, write_human_sync_dry_run, write_json_envelope,
 };
 use crate::clock::Clock;
+use crate::compiler::{
+    SyncApplyOptions, SyncCheckReport, SyncDryRunReport, SyncReport, apply_sync, check_sync,
+    diff_sync, plan_sync,
+};
 use crate::config::detect::{detect_native_auto_review_for_config, warning_messages};
 use crate::config::{
     REPO_CONFIG_FILENAME, RepoConfig, RepoProviderConfig, UserConfig, default_user_config_path,
@@ -38,8 +42,8 @@ use crate::config::{
 };
 use crate::env::EnvLookup;
 use crate::error::{
-    ConfigError, EngineError, GitHubError, RemoteWriteTarget, StateError, ValidationError,
-    exit_code,
+    ConfigError, EngineError, GitHubError, RemoteWriteTarget, StateError, SyncError,
+    ValidationError, exit_code,
 };
 use crate::github::client::{
     GitHubClientConfig, GitHubReadHttpClient, GitHubWriteHttpClient, ValidatedGitHubClientConfig,
@@ -174,8 +178,10 @@ pub enum Commands {
     Dispatch(DispatchArgs),
     /// Reconcile pending remote PR reviews (CI-only unless `--dry-run`).
     Reconcile(ReconcileArgs),
-    /// Write starter `.secondchair.toml` and `.github/workflows/secondchair.yml`.
+    /// Write starter `.secondchair.toml` and `.github/workflows/secondchair.yml` (and run `sync` when enabled).
     Init(InitArgs),
+    /// Compile `.secondchair.toml` into native vendor config files and update `.secondchair/sync.lock`.
+    Sync(SyncArgs),
 }
 
 impl Commands {
@@ -189,6 +195,7 @@ impl Commands {
             Self::Dispatch(_) => "dispatch",
             Self::Reconcile(_) => "reconcile",
             Self::Init(_) => "init",
+            Self::Sync(_) => "sync",
         }
     }
 }
@@ -290,6 +297,30 @@ pub struct ReconcileArgs {
     pub dry_run: bool,
 }
 
+/// Arguments for `secondchair sync`.
+#[derive(Debug, Default, Args)]
+pub struct SyncArgs {
+    /// Verify compiled vendor configs match `.secondchair.toml` and `.secondchair/sync.lock` without writing.
+    #[arg(long, conflicts_with_all = ["dry_run", "force", "backup", "prune"])]
+    pub check: bool,
+
+    /// Emit unified diffs of planned changes without writing files or creating directories.
+    #[arg(long, conflicts_with = "check")]
+    pub dry_run: bool,
+
+    /// Overwrite unmanaged or hand-edited regular vendor config files (never follows symlinks).
+    #[arg(long, conflicts_with = "check")]
+    pub force: bool,
+
+    /// With `--force`, back up overwritten regular files to `<path>.bak.<unix>` before replacing.
+    #[arg(long, requires = "force", conflicts_with = "check")]
+    pub backup: bool,
+
+    /// Delete obsolete managed vendor config files whose digests still match `.secondchair/sync.lock`.
+    #[arg(long, conflicts_with = "check")]
+    pub prune: bool,
+}
+
 /// Sanitized error returned by [`execute`].
 #[derive(Debug, Error)]
 pub enum CliError {
@@ -304,6 +335,9 @@ pub enum CliError {
 
     #[error(transparent)]
     Engine(#[from] EngineError),
+
+    #[error(transparent)]
+    Sync(#[from] SyncError),
 
     #[error("missing or empty required GitHub token environment variable `{env_var}`")]
     MissingAuthToken { env_var: &'static str },
@@ -322,7 +356,7 @@ pub enum CliError {
     },
 
     #[error(
-        "failed to persist workflow ({workflow_error}) AND failed to restore {} ({rollback_error}); {}",
+        "failed to {stage} ({cause}) AND failed to restore {} ({rollback_error}); {}",
         path.display(),
         backup_path
             .as_ref()
@@ -332,20 +366,22 @@ pub enum CliError {
             )
     )]
     InitRollbackFailed {
+        stage: &'static str,
         path: PathBuf,
-        workflow_error: String,
+        cause: String,
         #[source]
         rollback_error: io::Error,
         backup_path: Option<PathBuf>,
     },
 
     #[error(
-        "failed to persist workflow ({workflow_error}) after creating {}; inspect or remove it manually before retrying `secondchair init`",
+        "failed to {stage} ({cause}) after creating {}; inspect or remove it manually before retrying `secondchair init`",
         created_path.display()
     )]
     InitPartialFailure {
+        stage: &'static str,
         created_path: PathBuf,
-        workflow_error: String,
+        cause: String,
     },
 }
 
@@ -358,6 +394,7 @@ impl CliError {
             Self::Config(err) => err.exit_code(),
             Self::State(err) => err.exit_code(),
             Self::Engine(err) => err.exit_code(),
+            Self::Sync(err) => err.exit_code(),
             Self::MissingAuthToken { .. } => exit_code::AUTH,
             Self::OverwriteRefused { .. } | Self::SymlinkRefused { .. } => {
                 exit_code::OVERWRITE_OR_SYMLINK
@@ -389,6 +426,15 @@ impl CliError {
                 EngineError::AllProvidersFailed => "all_providers_failed",
                 EngineError::AuthFailed => "auth_error",
                 EngineError::AttemptLimitExceeded { .. } => "runtime_error",
+            },
+            Self::Sync(err) => match err {
+                SyncError::Validation(_) => "validation_error",
+                SyncError::OverwriteRefused { .. } => "overwrite_refused",
+                SyncError::SymlinkRefused { .. } => "symlink_refused",
+                SyncError::DriftDetected { .. } => "drift_detected",
+                SyncError::Io { .. } => "io_error",
+                SyncError::Render { .. } => "render_error",
+                SyncError::Lockfile { .. } => "lockfile_error",
             },
             Self::MissingAuthToken { .. } => "auth_error",
             Self::OverwriteRefused { .. } => "overwrite_refused",
@@ -425,6 +471,9 @@ pub enum CommandReport {
     Reconcile(Box<ReconcileOutcome>),
     ReconcileBatch(ReconcileBatchReport),
     Init(Box<InitReport>),
+    Sync(SyncReport),
+    SyncDryRun(SyncDryRunReport),
+    SyncCheck(SyncCheckReport),
 }
 
 /// Output bundle returned by [`execute`] before rendering to `stdout`/`stderr`.
@@ -454,7 +503,10 @@ impl CommandExecution {
             | CommandReport::Reset(_)
             | CommandReport::RemoteReset(_)
             | CommandReport::Reconcile(_)
-            | CommandReport::Init(_) => exit_code::SUCCESS,
+            | CommandReport::Init(_)
+            | CommandReport::Sync(_)
+            | CommandReport::SyncDryRun(_)
+            | CommandReport::SyncCheck(_) => exit_code::SUCCESS,
         }
     }
 }
@@ -569,6 +621,36 @@ pub fn render_outcome<WO: Write, WE: Write>(
                         );
                         write_json_envelope(out, &envelope)?;
                     }
+                    CommandReport::Sync(report) => {
+                        let envelope = JsonEnvelope::with_data(
+                            exec.command,
+                            timestamp,
+                            report,
+                            exec.warnings,
+                            None,
+                        );
+                        write_json_envelope(out, &envelope)?;
+                    }
+                    CommandReport::SyncDryRun(report) => {
+                        let envelope = JsonEnvelope::with_data(
+                            exec.command,
+                            timestamp,
+                            report,
+                            exec.warnings,
+                            None,
+                        );
+                        write_json_envelope(out, &envelope)?;
+                    }
+                    CommandReport::SyncCheck(report) => {
+                        let envelope = JsonEnvelope::with_data(
+                            exec.command,
+                            timestamp,
+                            report,
+                            exec.warnings,
+                            None,
+                        );
+                        write_json_envelope(out, &envelope)?;
+                    }
                 }
             } else {
                 match exec.report {
@@ -609,6 +691,18 @@ pub fn render_outcome<WO: Write, WE: Write>(
                     CommandReport::Init(report) => {
                         emit_human_warnings(err, &exec.warnings, cli.quiet)?;
                         write_human_init(out, &report)?;
+                    }
+                    CommandReport::Sync(report) => {
+                        emit_human_warnings(err, &exec.warnings, cli.quiet)?;
+                        write_human_sync(out, &report)?;
+                    }
+                    CommandReport::SyncDryRun(report) => {
+                        emit_human_warnings(err, &exec.warnings, cli.quiet)?;
+                        write_human_sync_dry_run(out, &report)?;
+                    }
+                    CommandReport::SyncCheck(report) => {
+                        emit_human_warnings(err, &exec.warnings, cli.quiet)?;
+                        write_human_sync_check(out, &report)?;
                     }
                 }
             }
@@ -700,6 +794,7 @@ where
                 b"dispatch" => Some("dispatch"),
                 b"reconcile" => Some("reconcile"),
                 b"init" => Some("init"),
+                b"sync" => Some("sync"),
                 _ => None,
             };
         }
@@ -747,7 +842,7 @@ pub fn check_backend_and_ci(
                 });
             }
         }
-        Commands::Init(_) => {}
+        Commands::Init(_) | Commands::Sync(_) => {}
         Commands::Reset(args) if args.repo.is_none() => {
             if backend == StateBackendArg::GithubActionsVar {
                 return Err(ValidationError::UnsupportedBackendForCommand {
@@ -986,7 +1081,8 @@ async fn execute_inner(
             )
             .await
         }
-        Commands::Init(args) => execute_init(&paths, args, cwd, env.as_ref()).await,
+        Commands::Init(args) => execute_init(&paths, args, cwd, env.as_ref(), clock.as_ref()).await,
+        Commands::Sync(args) => execute_sync(&paths, args, cwd, env.as_ref(), clock.as_ref()).await,
     }
 }
 
@@ -1165,12 +1261,85 @@ async fn execute_init(
     args: &InitArgs,
     cwd: &Path,
     env: &dyn EnvLookup,
+    clock: &dyn Clock,
 ) -> Result<CommandExecution, CliError> {
     let repo_root = resolve_worktree_root(cwd, env).await;
-    let (report, warnings) = run_init_with_config(&repo_root, paths.config.as_deref(), args)?;
+    let (report, warnings) = run_init_with_context(
+        &repo_root,
+        paths.config.as_deref(),
+        Some((paths.user_config.as_deref(), env)),
+        args,
+        clock,
+    )?;
     Ok(CommandExecution {
         command: "init",
         report: CommandReport::Init(Box::new(report)),
+        warnings,
+    })
+}
+
+async fn execute_sync(
+    paths: &ResolvedPathFlags,
+    args: &SyncArgs,
+    cwd: &Path,
+    env: &dyn EnvLookup,
+    clock: &dyn Clock,
+) -> Result<CommandExecution, CliError> {
+    let repo_root = resolve_worktree_root(cwd, env).await;
+    let repo_cfg = load_required_repo_config(paths.config.as_deref(), &repo_root)?;
+    let user_cfg = if repo_cfg.sync.enabled || paths.user_config.is_some() {
+        load_optional_user_config(paths.user_config.as_deref(), env)?
+    } else {
+        None
+    };
+    let local_profiles = if repo_cfg.sync.enabled {
+        match user_cfg.as_ref() {
+            Some(user) => resolve_local_profiles(user, Some(&repo_cfg))?,
+            None => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    let plan = plan_sync(&repo_root, &repo_cfg, &local_profiles)?;
+    let options = SyncApplyOptions {
+        force: args.force,
+        backup: args.backup,
+        prune: args.prune,
+    };
+
+    if args.check {
+        check_sync(&repo_root, &plan, &repo_cfg.sync)?;
+        return Ok(CommandExecution {
+            command: "sync",
+            report: CommandReport::SyncCheck(SyncCheckReport {
+                enabled: plan.enabled,
+                clean: true,
+            }),
+            warnings: plan.warnings,
+        });
+    }
+    if args.dry_run {
+        let report = diff_sync(&repo_root, &plan, &repo_cfg.sync, options)?;
+        let warnings = report.warnings.clone();
+        return Ok(CommandExecution {
+            command: "sync",
+            report: CommandReport::SyncDryRun(report),
+            warnings,
+        });
+    }
+
+    if plan.enabled
+        && let Some(explicit) = paths.config.as_deref()
+    {
+        let canonical_root =
+            std::fs::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone());
+        check_config_not_sync_target(explicit, &repo_root, &canonical_root, &plan)?;
+    }
+    let report = apply_sync(&repo_root, &plan, &repo_cfg.sync, options, clock)?;
+    let warnings = report.warnings.clone();
+    Ok(CommandExecution {
+        command: "sync",
+        report: CommandReport::Sync(report),
         warnings,
     })
 }
@@ -1809,7 +1978,7 @@ fn validate_explicit_repo_config(
     )])
 }
 
-fn load_optional_user_config(
+pub(crate) fn load_optional_user_config(
     explicit: Option<&Path>,
     env: &dyn EnvLookup,
 ) -> Result<Option<UserConfig>, ConfigError> {
@@ -2223,13 +2392,21 @@ mod tests {
             infer_json_and_command(to_os(&["secondchair", "init", "--json", "--bogus"])),
             (true, "init")
         );
-        // Unrecognized first positional latches the subcommand slot.
+        assert_eq!(
+            infer_json_and_command(to_os(&["secondchair", "sync", "--json", "--bogus"])),
+            (true, "sync")
+        );
         assert_eq!(
             infer_json_and_command(to_os(&["secondchair", "sync", "run", "--json"])),
+            (true, "sync")
+        );
+        // Unrecognized first positional latches the subcommand slot.
+        assert_eq!(
+            infer_json_and_command(to_os(&["secondchair", "unknown-cmd", "run", "--json"])),
             (true, "secondchair")
         );
         assert_eq!(
-            infer_json_and_command(to_os(&["secondchair", "--json", "sync", "status"])),
+            infer_json_and_command(to_os(&["secondchair", "--json", "unknown-cmd", "status"])),
             (true, "secondchair")
         );
         // Non-UTF-8 first positional also latches the subcommand slot on Unix.
@@ -2365,6 +2542,15 @@ mod tests {
         ));
         assert!(check_backend_and_ci(&init_cmd, StateBackendArg::Auto, &local_env).is_ok());
         assert!(check_backend_and_ci(&init_cmd, StateBackendArg::Auto, &ci_env).is_ok());
+        let sync_cmd = Commands::Sync(SyncArgs::default());
+        for backend in [
+            StateBackendArg::Auto,
+            StateBackendArg::File,
+            StateBackendArg::GithubActionsVar,
+        ] {
+            assert!(check_backend_and_ci(&sync_cmd, backend, &local_env).is_ok());
+            assert!(check_backend_and_ci(&sync_cmd, backend, &ci_env).is_ok());
+        }
 
         // Remote writes outside CI fail with RemoteWriteRequiresCi (exit 2).
         for (cmd, expected) in [

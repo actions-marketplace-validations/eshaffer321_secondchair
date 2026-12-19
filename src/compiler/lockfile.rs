@@ -35,7 +35,11 @@ use sha2::{Digest as _, Sha256};
 use tempfile::NamedTempFile;
 
 use crate::clock::Clock;
-use crate::compiler::{PlannedTarget, SyncApplyOptions, SyncReport, VendorConfigKind};
+use crate::compiler::emitters::unified_diff;
+use crate::compiler::{
+    PlannedTarget, SyncApplyOptions, SyncDiffStatus, SyncDryRunReport, SyncReport, SyncTargetDiff,
+    VendorConfigKind,
+};
 use crate::config::{REPO_CONFIG_FILENAME, deserialize_table_only};
 use crate::error::SyncError;
 use crate::pr::state::deserialize_unique_btree_map;
@@ -278,7 +282,9 @@ pub fn check_targets(repo_root: &Path, targets: &[PlannedTarget]) -> Result<(), 
                 drifted.push(PathBuf::from(rel));
             }
             TargetFileState::ExistingFile(abs_path) => {
+                verify_parent_dirs(rel, &tracked_dirs)?;
                 let verified = read_target_file(&abs_path)?;
+                verify_parent_dirs(rel, &tracked_dirs)?;
                 let disk_digest = sha256_digest(&verified.bytes);
                 match lockfile.files.get(rel) {
                     Some(recorded) if recorded == &disk_digest => {
@@ -314,11 +320,24 @@ pub fn apply_targets(
     options: SyncApplyOptions,
     clock: &dyn Clock,
 ) -> Result<SyncReport, SyncError> {
+    apply_targets_tracking(repo_root, targets, options, clock, None)
+}
+
+/// Same as [`apply_targets`], optionally appending relative paths of backups
+/// and target files persisted to disk into `touched` before returning an error.
+pub(crate) fn apply_targets_tracking(
+    repo_root: &Path,
+    targets: &[PlannedTarget],
+    options: SyncApplyOptions,
+    clock: &dyn Clock,
+    touched: Option<&mut Vec<String>>,
+) -> Result<SyncReport, SyncError> {
     apply_targets_inner(
         repo_root,
         targets,
         options,
         clock,
+        touched,
         #[cfg(any(test, feature = "test-support"))]
         None,
     )
@@ -347,8 +366,200 @@ pub fn apply_targets_with_hook_for_tests(
         targets,
         options,
         clock,
+        None,
         Some(after_target_persist),
     )
+}
+
+/// Read-only summary returned by [`preflight_apply_targets`] so callers such as
+/// `secondchair init` can report whether `sync` would overwrite an existing
+/// target or create/update `.secondchair/sync.lock` without performing any
+/// writes or unchecked filesystem reads.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct SyncPreflightSummary {
+    pub(crate) existing_targets: BTreeSet<String>,
+    pub(crate) lockfile_would_change: bool,
+}
+
+/// Runs the full read-only pre-flight checks of [`apply_targets`] (lockfile
+/// parsing, symlink/containment, overwrite/unmanaged, and prune-digest checks)
+/// without creating directories or modifying files.
+pub(crate) fn preflight_apply_targets(
+    repo_root: &Path,
+    targets: &[PlannedTarget],
+    options: SyncApplyOptions,
+) -> Result<SyncPreflightSummary, SyncError> {
+    let prepared = prepare_apply(repo_root, targets, options)?;
+    let existing_targets = prepared
+        .pending_writes
+        .iter()
+        .filter(|w| w.existed)
+        .map(|w| w.rel.to_owned())
+        .chain(prepared.unchanged.iter().cloned())
+        .collect();
+    Ok(SyncPreflightSummary {
+        existing_targets,
+        lockfile_would_change: prepared.should_write_lockfile(),
+    })
+}
+
+/// Computes read-only unified diffs for `targets` (and, when `prune` is `true`,
+/// unmodified obsolete entries recorded in `.secondchair/sync.lock`) using
+/// safe symlink-checked, size-bounded reads without creating directories or
+/// writing any file (`02 §6.3`).
+///
+/// Unmanaged or hand-edited regular files still produce diffs (with a warning
+/// when `!force`) so operators can preview changes before passing `--force`.
+/// Symlinks, non-regular files, oversized files, non-UTF-8 existing targets,
+/// and malformed lockfiles fail closed with [`SyncError`].
+pub(crate) fn diff_targets(
+    repo_root: &Path,
+    targets: &[PlannedTarget],
+    force: bool,
+    prune: bool,
+) -> Result<SyncDryRunReport, SyncError> {
+    let canonical_root = canonicalize_repo_root(repo_root)?;
+    let ordered = order_and_validate_targets(targets)?;
+
+    let mut tracked_dirs = BTreeMap::new();
+    let (existing_lockfile, _existed) =
+        load_existing_lockfile(repo_root, &canonical_root, &mut tracked_dirs)?;
+
+    let mut inspected = Vec::with_capacity(ordered.len());
+    for (rel, target) in &ordered {
+        let state = inspect_rel_path(repo_root, &canonical_root, rel, &mut tracked_dirs)?;
+        inspected.push((*rel, *target, state));
+    }
+
+    let target_keys: BTreeSet<&str> = ordered.keys().copied().collect();
+    let obsolete_entries: Vec<(&str, &str)> = existing_lockfile
+        .files
+        .iter()
+        .filter(|(rel, _)| !target_keys.contains(rel.as_str()))
+        .map(|(rel, digest)| (rel.as_str(), digest.as_str()))
+        .collect();
+
+    let mut inspected_obsolete = Vec::new();
+    let mut obsolete_kept = Vec::new();
+    let mut warnings = Vec::new();
+    if prune {
+        for &(rel, recorded_digest) in &obsolete_entries {
+            let state = inspect_rel_path(repo_root, &canonical_root, rel, &mut tracked_dirs)?;
+            inspected_obsolete.push((rel, recorded_digest, state));
+        }
+    } else {
+        for &(rel, _) in &obsolete_entries {
+            obsolete_kept.push(rel.to_owned());
+            warnings.push(format!(
+                "obsolete managed target `{rel}` is no longer emitted; leaving on disk (re-run with `--prune` to remove)"
+            ));
+        }
+    }
+
+    let mut diffs = Vec::with_capacity(inspected.len() + inspected_obsolete.len());
+    for (rel, target, state) in inspected {
+        match state {
+            TargetFileState::Missing(_) => {
+                diffs.push(SyncTargetDiff {
+                    path: rel.to_owned(),
+                    vendor: Some(target.vendor),
+                    status: SyncDiffStatus::Create,
+                    diff: unified_diff(rel, None, Some(&target.contents)),
+                });
+            }
+            TargetFileState::ExistingFile(abs_path) => {
+                verify_parent_dirs(rel, &tracked_dirs)?;
+                let verified = read_target_file(&abs_path)?;
+                verify_parent_dirs(rel, &tracked_dirs)?;
+                let disk_digest = sha256_digest(&verified.bytes);
+                let existing_text =
+                    String::from_utf8(verified.bytes).map_err(|_| SyncError::Io {
+                        path: abs_path,
+                        source: std::io::Error::new(
+                            ErrorKind::InvalidData,
+                            "existing target file is not valid UTF-8",
+                        ),
+                    })?;
+                let matches_lock = existing_lockfile
+                    .files
+                    .get(rel)
+                    .is_some_and(|recorded| recorded == &disk_digest);
+                let same_contents = existing_text == target.contents;
+                if !matches_lock && !force {
+                    if same_contents {
+                        warnings.push(format!(
+                            "target `{rel}` is unmanaged (not recorded in `{SYNC_LOCK_RELATIVE_PATH}`); re-run with `--force` to adopt it"
+                        ));
+                    } else {
+                        warnings.push(format!(
+                            "target `{rel}` is unmanaged or modified since last sync; re-run with `--force` to overwrite"
+                        ));
+                    }
+                }
+                if same_contents {
+                    diffs.push(SyncTargetDiff {
+                        path: rel.to_owned(),
+                        vendor: Some(target.vendor),
+                        status: SyncDiffStatus::Unchanged,
+                        diff: String::new(),
+                    });
+                } else {
+                    diffs.push(SyncTargetDiff {
+                        path: rel.to_owned(),
+                        vendor: Some(target.vendor),
+                        status: SyncDiffStatus::Update,
+                        diff: unified_diff(rel, Some(&existing_text), Some(&target.contents)),
+                    });
+                }
+            }
+        }
+    }
+
+    for (rel, recorded_digest, state) in inspected_obsolete {
+        match state {
+            TargetFileState::Missing(_) => {
+                warnings.push(format!(
+                    "obsolete managed target `{rel}` is already absent; would remove from `{SYNC_LOCK_RELATIVE_PATH}`"
+                ));
+            }
+            TargetFileState::ExistingFile(abs_path) => {
+                verify_parent_dirs(rel, &tracked_dirs)?;
+                let verified = read_target_file(&abs_path)?;
+                verify_parent_dirs(rel, &tracked_dirs)?;
+                let disk_digest = sha256_digest(&verified.bytes);
+                if disk_digest != recorded_digest {
+                    obsolete_kept.push(rel.to_owned());
+                    warnings.push(format!(
+                        "obsolete managed target `{rel}` has been modified since last sync; `--prune` would refuse to delete it"
+                    ));
+                    continue;
+                }
+                let existing_text =
+                    String::from_utf8(verified.bytes).map_err(|_| SyncError::Io {
+                        path: abs_path,
+                        source: std::io::Error::new(
+                            ErrorKind::InvalidData,
+                            "existing target file is not valid UTF-8",
+                        ),
+                    })?;
+                diffs.push(SyncTargetDiff {
+                    path: rel.to_owned(),
+                    vendor: VendorConfigKind::from_relative_path(rel),
+                    status: SyncDiffStatus::Prune,
+                    diff: unified_diff(rel, Some(&existing_text), None),
+                });
+            }
+        }
+    }
+
+    diffs.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(SyncDryRunReport {
+        enabled: true,
+        dry_run: true,
+        diffs,
+        obsolete_kept,
+        warnings,
+    })
 }
 
 struct PendingWrite<'a> {
@@ -365,15 +576,36 @@ struct PendingPrune {
     expected_digest: String,
 }
 
-fn apply_targets_inner(
+struct PreparedApply<'a> {
+    canonical_root: PathBuf,
+    tracked_dirs: BTreeMap<String, TrackedDir>,
+    existing_lockfile: SyncLockfile,
+    lockfile_existed: bool,
+    pending_writes: Vec<PendingWrite<'a>>,
+    unchanged: Vec<String>,
+    to_prune: Vec<PendingPrune>,
+    already_missing_obsolete: Vec<String>,
+    obsolete_kept: Vec<String>,
+    warnings: Vec<String>,
+    new_files: BTreeMap<String, String>,
+}
+
+impl PreparedApply<'_> {
+    fn should_write_lockfile(&self) -> bool {
+        let new_lockfile = SyncLockfile {
+            schema_version: SYNC_LOCK_SCHEMA_VERSION,
+            files: self.new_files.clone(),
+        };
+        new_lockfile != self.existing_lockfile
+            || (!self.lockfile_existed && !new_lockfile.files.is_empty())
+    }
+}
+
+fn prepare_apply<'a>(
     repo_root: &Path,
-    targets: &[PlannedTarget],
+    targets: &'a [PlannedTarget],
     options: SyncApplyOptions,
-    clock: &dyn Clock,
-    #[cfg(any(test, feature = "test-support"))] mut after_target_persist: Option<
-        AfterPersistHook<'_>,
-    >,
-) -> Result<SyncReport, SyncError> {
+) -> Result<PreparedApply<'a>, SyncError> {
     let canonical_root = canonicalize_repo_root(repo_root)?;
     let ordered = order_and_validate_targets(targets)?;
 
@@ -447,7 +679,9 @@ fn apply_targets_inner(
                 });
             }
             TargetFileState::ExistingFile(abs_path) => {
+                verify_parent_dirs(rel, &tracked_dirs)?;
                 let verified = read_target_file(&abs_path)?;
+                verify_parent_dirs(rel, &tracked_dirs)?;
                 let disk_digest = sha256_digest(&verified.bytes);
                 let matches_lock = existing_lockfile
                     .files
@@ -490,9 +724,51 @@ fn apply_targets_inner(
         }
     }
 
-    // --- Phase 2: Ensure parent dirs and stage all target writes ---
+    Ok(PreparedApply {
+        canonical_root,
+        tracked_dirs,
+        existing_lockfile,
+        lockfile_existed,
+        pending_writes,
+        unchanged,
+        to_prune,
+        already_missing_obsolete,
+        obsolete_kept,
+        warnings,
+        new_files,
+    })
+}
+
+fn apply_targets_inner(
+    repo_root: &Path,
+    targets: &[PlannedTarget],
+    options: SyncApplyOptions,
+    clock: &dyn Clock,
+    mut touched: Option<&mut Vec<String>>,
+    #[cfg(any(test, feature = "test-support"))] mut after_target_persist: Option<
+        AfterPersistHook<'_>,
+    >,
+) -> Result<SyncReport, SyncError> {
+    let PreparedApply {
+        canonical_root,
+        mut tracked_dirs,
+        existing_lockfile,
+        lockfile_existed,
+        pending_writes,
+        unchanged,
+        to_prune,
+        mut already_missing_obsolete,
+        obsolete_kept,
+        mut warnings,
+        new_files,
+    } = prepare_apply(repo_root, targets, options)?;
+
+    // --- Phase 2: Ensure parent dirs and stage all target writes + `sync.lock` ---
     // Declared BEFORE staged `NamedTempFile`s so temp files drop before
     // `CreatedDirsGuard::drop` removes any empty directories we created.
+    // Staging `sync.lock` here fails fast (e.g. read-only `.secondchair/`)
+    // before Phase 3/4 writes any backups or targets, while still persisting it
+    // last in Phase 6.
     let mut dir_guard = CreatedDirsGuard::new();
     let mut staged = Vec::with_capacity(pending_writes.len());
 
@@ -510,6 +786,30 @@ fn apply_targets_inner(
         staged.push((item, tmp));
     }
 
+    let new_lockfile = SyncLockfile {
+        schema_version: SYNC_LOCK_SCHEMA_VERSION,
+        files: new_files,
+    };
+    let should_write_lockfile =
+        new_lockfile != existing_lockfile || (!lockfile_existed && !new_lockfile.files.is_empty());
+    let staged_lockfile = if should_write_lockfile {
+        let rendered = new_lockfile.to_json_string()?;
+        ensure_parent_dirs(
+            repo_root,
+            &canonical_root,
+            SYNC_LOCK_RELATIVE_PATH,
+            &mut tracked_dirs,
+            &mut dir_guard,
+        )?;
+        let lockfile_abs = repo_root.join(SYNC_LOCK_DIR).join("sync.lock");
+        verify_parent_dirs(SYNC_LOCK_RELATIVE_PATH, &tracked_dirs)?;
+        ensure_target_not_symlink(&lockfile_abs)?;
+        let tmp = stage_temp_file(&lockfile_abs, rendered.as_bytes())?;
+        Some((lockfile_abs, tmp))
+    } else {
+        None
+    };
+
     // --- Phase 3: Create exclusive backups before replacing differing targets ---
     let mut backups = Vec::new();
     if options.force && options.backup {
@@ -519,6 +819,9 @@ fn apply_targets_inner(
                 verify_parent_dirs(item.rel, &tracked_dirs)?;
                 let backup_rel =
                     create_backup_file(repo_root, &item.abs_path, item.rel, src, unix_ts)?;
+                if let Some(t) = touched.as_deref_mut() {
+                    t.push(backup_rel.clone());
+                }
                 backups.push(backup_rel);
             }
         }
@@ -550,6 +853,9 @@ fn apply_targets_inner(
         }
         if let Some(parent) = item.abs_path.parent() {
             sync_parent_dir(parent);
+        }
+        if let Some(t) = touched.as_deref_mut() {
+            t.push(item.rel.to_owned());
         }
         written.push(item.rel.to_owned());
 
@@ -599,25 +905,7 @@ fn apply_targets_inner(
     }
 
     // --- Phase 6: Write `.secondchair/sync.lock` LAST (atomically) ---
-    let new_lockfile = SyncLockfile {
-        schema_version: SYNC_LOCK_SCHEMA_VERSION,
-        files: new_files,
-    };
-    let should_write_lockfile =
-        new_lockfile != existing_lockfile || (!lockfile_existed && !new_lockfile.files.is_empty());
-    if should_write_lockfile {
-        let rendered = new_lockfile.to_json_string()?;
-        ensure_parent_dirs(
-            repo_root,
-            &canonical_root,
-            SYNC_LOCK_RELATIVE_PATH,
-            &mut tracked_dirs,
-            &mut dir_guard,
-        )?;
-        let lockfile_abs = repo_root.join(SYNC_LOCK_DIR).join("sync.lock");
-        verify_parent_dirs(SYNC_LOCK_RELATIVE_PATH, &tracked_dirs)?;
-        ensure_target_not_symlink(&lockfile_abs)?;
-        let tmp = stage_temp_file(&lockfile_abs, rendered.as_bytes())?;
+    if let Some((lockfile_abs, tmp)) = staged_lockfile {
         verify_parent_dirs(SYNC_LOCK_RELATIVE_PATH, &tracked_dirs)?;
         ensure_target_not_symlink(&lockfile_abs)?;
         tmp.persist(&lockfile_abs).map_err(|err| SyncError::Io {
@@ -1248,5 +1536,60 @@ mod tests {
                 && validate_relative_target_path(".SecondChair.toml").is_err()
                 && validate_relative_target_path("REVIEW.md:stream").is_err()
         );
+    }
+
+    #[test]
+    fn apply_targets_inner_records_touched_paths_on_mid_flight_error() {
+        struct Fixed(i64);
+        impl Clock for Fixed {
+            fn now(&self) -> chrono::DateTime<chrono::Utc> {
+                chrono::DateTime::from_timestamp(self.0, 0).unwrap()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let targets = vec![
+            PlannedTarget {
+                vendor: VendorConfigKind::CodeRabbit,
+                relative_path: ".coderabbit.yaml".to_owned(),
+                contents: "a: 1\n".to_owned(),
+            },
+            PlannedTarget {
+                vendor: VendorConfigKind::Greptile,
+                relative_path: ".greptile/config.json".to_owned(),
+                contents: "{}\n".to_owned(),
+            },
+        ];
+        fs::write(dir.path().join(".coderabbit.yaml"), "old: 1\n").unwrap();
+        let mut touched = Vec::new();
+        let mut hook = |count: usize, rel: &str| {
+            if count == 1 {
+                Err(SyncError::Io {
+                    path: dir.path().join(rel),
+                    source: std::io::Error::other("mid-flight"),
+                })
+            } else {
+                Ok(())
+            }
+        };
+        let err = apply_targets_inner(
+            dir.path(),
+            &targets,
+            SyncApplyOptions {
+                force: true,
+                backup: true,
+                prune: false,
+            },
+            &Fixed(1_700_000_000),
+            Some(&mut touched),
+            Some(&mut hook),
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert_eq!(
+            touched,
+            vec![".coderabbit.yaml.bak.1700000000", ".coderabbit.yaml"]
+        );
+        assert!(!dir.path().join(SYNC_LOCK_RELATIVE_PATH).exists());
+        assert!(!dir.path().join(".greptile").exists());
     }
 }
