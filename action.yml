@@ -1,4 +1,4 @@
-name: secondchair
+name: secondchair PR Review Router
 description: Stateful, quota-aware failover router for GitHub AI PR code reviewers
 branding:
   icon: git-pull-request
