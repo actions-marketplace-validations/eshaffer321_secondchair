@@ -1,7 +1,8 @@
 //! Remote PR review routing contracts, state, compaction, pure transitions,
 //! GitHub Actions variable storage, shared probe helpers, orchestration loops
 //! (`dispatch`, `reconcile`), and the `coderabbit` (comment-only), `cubic`
-//! (comment-only), and `greptile` (REST API v1) adapters.
+//! (comment-only), `sourcery` (comment-only), and `greptile` (REST API v1)
+//! adapters.
 
 pub mod coderabbit;
 pub mod compact;
@@ -12,6 +13,7 @@ pub mod github_var;
 pub mod greptile;
 pub mod probe_helpers;
 pub mod reconcile;
+pub mod sourcery;
 pub mod state;
 pub mod transitions;
 
@@ -1203,9 +1205,9 @@ pub(crate) fn validate_store_repo(
 /// Posts a comment-only review trigger (`mention_command` + line-2
 /// `secondchair:v1` marker) and maps GitHub write errors to [`TriggerResult`].
 ///
-/// Shared by comment-only adapters (`coderabbit`, `cubic`) so clock-domain
-/// alignment (`dispatched_at_override = Some(comment.created_at)`) and
-/// ambiguous-vs-definite error handling stay identical.
+/// Shared by comment-only adapters (`coderabbit`, `cubic`, `sourcery`) so
+/// clock-domain alignment (`dispatched_at_override = Some(comment.created_at)`)
+/// and ambiguous-vs-definite error handling stay identical.
 pub(crate) async fn trigger_mention_comment(
     name: &ProviderName,
     mention_command: &str,

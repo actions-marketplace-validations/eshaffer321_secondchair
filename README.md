@@ -2,7 +2,7 @@
 
 `secondchair` is a **Rust CLI and reusable GitHub Action** (single package with an internal library target) that acts as:
 
-- A **stateful, quota-aware failover router and circuit breaker** across configured AI GitHub PR review bots (CodeRabbit, Greptile, and later cubic and Sourcery—written exclusively by GitHub Actions) and local synchronous review CLIs (such as `coderabbit` in `--agent` mode and `claude -p`, configured via trusted user-scoped profiles).
+- A **stateful, quota-aware failover router and circuit breaker** across configured AI GitHub PR review bots (CodeRabbit, Greptile, cubic, and Sourcery—written exclusively by GitHub Actions; `M0.1–M0.3` and `M0.8` live verification pending) and local synchronous review CLIs (such as `coderabbit` in `--agent` mode and `claude -p`, configured via trusted user-scoped profiles).
 - A **unified config compiler** (Milestone 3 / `v0.2.0`) that compiles one TOML spec (`.secondchair.toml`) into each enabled vendor's native config file with deterministic formatting and `.secondchair/sync.lock` hash verification.
 
 ## Problem
@@ -16,21 +16,21 @@ Because neither GitHub nor review vendors provide distributed transactions, `sec
 
 ## Project Status
 
-**Early development — Milestone 1A complete (`v0.1.0-alpha.1`), Milestone 1B offline complete (Slices 1B.1–1B.6; live canary & `M0.1–M0.3` pending), and Slice 2.1 (`cubic`, `M0.8` pending) implemented.**
+**Early development — Milestone 1A complete (`v0.1.0-alpha.1`), Milestone 1B offline complete (Slices 1B.1–1B.6; live canary & `M0.1–M0.3` pending), and Milestone 2 offline adapters (`cubic` Slice 2.1 & `sourcery` Slice 2.2; `M0.8` pending) implemented.**
 
 Currently implemented:
 - Crate skeleton (Rust Edition `2024`, MSRV `1.89`, `#![forbid(unsafe_code)]`, `clippy::disallowed_types` for `HashMap`/`HashSet`).
 - Validated domain newtypes (`RepoSlug`, `CommitSha`, `PrNumber`, `ProviderName`, `BucketId`, `ResetDay`) and `NonZeroU32` quota-cap bounds (`1..=1_000_000`).
 - Two-file TOML-only configuration schemas and trust split:
   - Trusted `UserConfig` (`$XDG_CONFIG_HOME/secondchair/config.toml`, fallback `~/.config/secondchair/config.toml`, Windows `%APPDATA%\secondchair\config.toml`) holding executable local profiles (`coderabbit-cli`, `command`), quota caps, and optional `state_file`.
-  - Semi-trusted `RepoConfig` (`.secondchair.toml`) accepting `[local].profiles` profile IDs plus remote PR routing (`[state]`, `[routing]`, `[triggers.dispatch]`, `[[providers]]` for `coderabbit`, `greptile`, and `cubic`), rejecting executable fields (`argv`, `env_passthrough`, `state_file`), local provider kinds, and symlinks (`api_key_env` in `greptile` accepts env-var names only and is redacted in `Debug`; `cubic` custom string fields are redacted in `Debug`).
+  - Semi-trusted `RepoConfig` (`.secondchair.toml`) accepting `[local].profiles` profile IDs plus remote PR routing (`[state]`, `[routing]`, `[triggers.dispatch]`, `[[providers]]` for `coderabbit`, `greptile`, `cubic`, and `sourcery`), rejecting executable fields (`argv`, `env_passthrough`, `state_file`), local provider kinds, and symlinks (`api_key_env` in `greptile` accepts env-var names only and is redacted in `Debug`; `cubic` and `sourcery` custom string fields are redacted in `Debug`).
 - Shell denylist guardrail for `argv[0]` in local user profiles.
 - Shared UTC rolling (`1h`/`7d`) and monthly (`reset_day` `1..=28`) quota math with checked arithmetic, `LocalState` keyed by `BucketId`, and `FileLocalStore` (sidecar `File::lock` via `spawn_blocking`, atomic rename, unique reservations, and dead-PID/expiry orphan sweeps).
 - Local subprocess runner (`env_clear()` allowlist, single-pass placeholders, bounded `git diff` stdin, `10 MiB` per-stream output caps, Unix process-group `SIGKILL` teardown), `coderabbit-cli` (`--agent` NDJSON) adapter, `command` adapter, and `run_local()` failover cascade.
-- Remote PR routing engine: pure `PrState` / 4-step compaction / transition functions, dual-token GitHub REST client (`GITHUB_TOKEN` read + `SECONDCHAIR_GITHUB_TOKEN` write), `GithubActionsVarStore` with exclusive-CI-writer guard, `secondchair:v1` markers and anchored `probe_helpers`, `dispatch` (durable `Submitting` protocol), `reconcile`, `coderabbit` (comment-only), `greptile` (REST API v1), and `cubic` (comment-only, provisional `M0.8` defaults/templates) adapters, and read-only native auto-review detector (`src/config/detect.rs`).
+- Remote PR routing engine: pure `PrState` / 4-step compaction / transition functions, dual-token GitHub REST client (`GITHUB_TOKEN` read + `SECONDCHAIR_GITHUB_TOKEN` write), `GithubActionsVarStore` with exclusive-CI-writer guard, `secondchair:v1` markers and anchored `probe_helpers`, `dispatch` (durable `Submitting` protocol), `reconcile`, `coderabbit` (comment-only), `greptile` (REST API v1), `cubic` (comment-only, provisional `M0.8` defaults/templates), and `sourcery` (comment-only, `commit_statuses` without `check_runs`, provisional `M0.8` defaults/templates) adapters, and read-only native auto-review detector (`src/config/detect.rs`).
 - CLI binary (`secondchair run`, `status [--repo]`, `reset [--repo]`, `dispatch`, `reconcile`, `init`), command/backend/CI compatibility guards, uniform `--json` envelope on `stdout`, stderr-only `tracing`, and `SIGINT`/`SIGTERM` (Unix, terminating active child process groups) or Ctrl-C (non-Unix, terminating the direct child process) shutdown handling.
 
-Not yet completed: live sandbox canary validation for `v0.1.0` (`M0.1–M0.3`, `M0.5–M0.7`), live `M0.8` fixture capture for `cubic` (before `v0.1.1`), `sourcery` adapter (Slice 2.2 — Milestone 2), and the `sync` config compiler (Milestone 3). See [`docs/design/06-roadmap-and-verification.md`](docs/design/06-roadmap-and-verification.md) for the full roadmap.
+Not yet completed: live sandbox canary validation for `v0.1.0` (`M0.1–M0.3`, `M0.5–M0.7`), live `M0.8` fixture capture for `cubic` and `sourcery` (before `v0.1.1`), and the `sync` config compiler (Milestone 3). See [`docs/design/06-roadmap-and-verification.md`](docs/design/06-roadmap-and-verification.md) for the full roadmap.
 
 ## Local Quickstart
 

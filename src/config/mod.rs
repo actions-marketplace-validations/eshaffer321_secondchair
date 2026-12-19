@@ -6,7 +6,7 @@
 //! semi-trusted: under `[local]` it may only select approved profile IDs from
 //! [`UserConfig`], and under `[state]`, `[routing]`, `[triggers.dispatch]`, and
 //! `[[providers]]` it declares remote PR routing policy (`coderabbit`,
-//! `greptile`, and `cubic`).
+//! `greptile`, `cubic`, and `sourcery`).
 
 pub mod detect;
 pub mod validate;
@@ -48,6 +48,10 @@ use crate::pr::greptile::{
     DEFAULT_GREPTILE_API_BASE_URL, DEFAULT_GREPTILE_API_KEY_ENV, DEFAULT_GREPTILE_APP_SLUG,
     DEFAULT_GREPTILE_BOT_LOGIN, GreptileAdapter, GreptileConfig, GreptileTier,
     is_forbidden_remote_api_key_env,
+};
+use crate::pr::sourcery::{
+    DEFAULT_SOURCERY_BOT_LOGIN, DEFAULT_SOURCERY_MENTION_COMMAND, DEFAULT_SOURCERY_STATUS_CONTEXT,
+    SourceryAdapter, SourceryConfig,
 };
 use crate::pr::transitions::{
     DEFAULT_HARD_TIMEOUT_SECONDS, DEFAULT_TIMEOUT_BREAKER_THRESHOLD,
@@ -468,8 +472,8 @@ impl fmt::Debug for RedactedList {
 /// Semi-trusted repository configuration (`.secondchair.toml`).
 ///
 /// Accepts `schema_version`, optional `[local]`, `[state]`, `[routing]`,
-/// `[triggers.dispatch]`, and `[[providers]]` (`coderabbit`, `greptile`, and
-/// `cubic`). Deserialization routes through a private raw schema with
+/// `[triggers.dispatch]`, and `[[providers]]` (`coderabbit`, `greptile`,
+/// `cubic`, and `sourcery`). Deserialization routes through a private raw schema with
 /// `#[serde(deny_unknown_fields)]`, rejecting executable fields (`argv`,
 /// `env_passthrough`, `state_file`, `profiles`), local provider kinds, and
 /// positional arrays for config tables. Does not derive [`Serialize`] so
@@ -559,7 +563,7 @@ impl RepoConfig {
 
     /// Builds a validated [`PrEngineConfig`] pairing each configured PR
     /// provider policy with its concrete adapter (`CodeRabbitAdapter`,
-    /// `GreptileAdapter`, or `CubicAdapter`).
+    /// `GreptileAdapter`, `CubicAdapter`, or `SourceryAdapter`).
     pub fn build_pr_engine_config(
         &self,
         clock: Arc<dyn Clock>,
@@ -871,7 +875,8 @@ pub struct RepoTriggersConfig {
 
 /// Semi-trusted remote PR provider entry under `[[providers]]` (`02 §3–§4`).
 ///
-/// Supports `coderabbit` (comment-only), `greptile` (REST API v1), and `cubic`
+/// Supports `coderabbit` (comment-only), `greptile` (REST API v1), `cubic`
+/// (comment-only; provisional `M0.8` defaults/templates), and `sourcery`
 /// (comment-only; provisional `M0.8` defaults/templates). Does not derive
 /// [`Serialize`] so `api_key_env` and unredacted URLs are never serialized
 /// accidentally.
@@ -880,6 +885,7 @@ pub enum RepoProviderConfig {
     CodeRabbit(RepoCodeRabbitProviderConfig),
     Greptile(RepoGreptileProviderConfig),
     Cubic(RepoCubicProviderConfig),
+    Sourcery(RepoSourceryProviderConfig),
 }
 
 impl RepoProviderConfig {
@@ -890,6 +896,7 @@ impl RepoProviderConfig {
             Self::CodeRabbit(p) => &p.name,
             Self::Greptile(p) => &p.name,
             Self::Cubic(p) => &p.name,
+            Self::Sourcery(p) => &p.name,
         }
     }
 
@@ -900,6 +907,7 @@ impl RepoProviderConfig {
             Self::CodeRabbit(_) => ProviderKind::CodeRabbit,
             Self::Greptile(_) => ProviderKind::Greptile,
             Self::Cubic(_) => ProviderKind::Cubic,
+            Self::Sourcery(_) => ProviderKind::Sourcery,
         }
     }
 
@@ -907,7 +915,7 @@ impl RepoProviderConfig {
     #[must_use]
     pub const fn trigger_mode(&self) -> TriggerMode {
         match self {
-            Self::CodeRabbit(_) | Self::Cubic(_) => TriggerMode::Comment,
+            Self::CodeRabbit(_) | Self::Cubic(_) | Self::Sourcery(_) => TriggerMode::Comment,
             Self::Greptile(_) => TriggerMode::Api,
         }
     }
@@ -919,6 +927,7 @@ impl RepoProviderConfig {
             Self::CodeRabbit(p) => p.enabled,
             Self::Greptile(p) => p.enabled,
             Self::Cubic(p) => p.enabled,
+            Self::Sourcery(p) => p.enabled,
         }
     }
 
@@ -929,6 +938,7 @@ impl RepoProviderConfig {
             Self::CodeRabbit(p) => p.breaker_scope,
             Self::Greptile(p) => p.breaker_scope,
             Self::Cubic(p) => p.breaker_scope,
+            Self::Sourcery(p) => p.breaker_scope,
         }
     }
 
@@ -939,6 +949,7 @@ impl RepoProviderConfig {
             Self::CodeRabbit(p) => p.cooldown_minutes_fallback,
             Self::Greptile(p) => p.cooldown_minutes_fallback,
             Self::Cubic(p) => p.cooldown_minutes_fallback,
+            Self::Sourcery(p) => p.cooldown_minutes_fallback,
         }
     }
 
@@ -949,6 +960,7 @@ impl RepoProviderConfig {
             Self::CodeRabbit(p) => p.timeout_seconds,
             Self::Greptile(p) => p.timeout_seconds,
             Self::Cubic(p) => p.timeout_seconds,
+            Self::Sourcery(p) => p.timeout_seconds,
         }
     }
 
@@ -977,6 +989,13 @@ impl RepoProviderConfig {
                 reset_day: p.reset_day,
                 credits_per_dispatch: p.credits_per_dispatch,
             },
+            Self::Sourcery(p) => QuotaLimits {
+                hourly_cap: p.hourly_cap,
+                rolling_7d_cap: p.rolling_7d_cap,
+                monthly_cap: p.monthly_cap,
+                reset_day: p.reset_day,
+                credits_per_dispatch: p.credits_per_dispatch,
+            },
         }
     }
 
@@ -987,16 +1006,19 @@ impl RepoProviderConfig {
             Self::CodeRabbit(p) => &p.bot_login,
             Self::Greptile(p) => &p.bot_login,
             Self::Cubic(p) => &p.bot_login,
+            Self::Sourcery(p) => &p.bot_login,
         }
     }
 
-    /// Returns the GitHub App slug configured for this provider.
+    /// Returns the GitHub App slug configured for this provider (`None` for
+    /// commit-status-based providers such as `sourcery`).
     #[must_use]
-    pub fn app_slug(&self) -> &str {
+    pub fn app_slug(&self) -> Option<&str> {
         match self {
-            Self::CodeRabbit(p) => &p.app_slug,
-            Self::Greptile(p) => &p.app_slug,
-            Self::Cubic(p) => &p.app_slug,
+            Self::CodeRabbit(p) => Some(&p.app_slug),
+            Self::Greptile(p) => Some(&p.app_slug),
+            Self::Cubic(p) => Some(&p.app_slug),
+            Self::Sourcery(_) => None,
         }
     }
 
@@ -1004,7 +1026,7 @@ impl RepoProviderConfig {
     #[must_use]
     pub fn api_key_env(&self) -> Option<&str> {
         match self {
-            Self::CodeRabbit(_) | Self::Cubic(_) => None,
+            Self::CodeRabbit(_) | Self::Cubic(_) | Self::Sourcery(_) => None,
             Self::Greptile(p) => Some(&p.api_key_env),
         }
     }
@@ -1048,6 +1070,10 @@ impl RepoProviderConfig {
             }
             Self::Cubic(p) => {
                 let adapter = CubicAdapter::new(p.name.clone(), p.to_cubic_config())?;
+                ConfiguredPrProvider::new(policy, Arc::new(adapter))
+            }
+            Self::Sourcery(p) => {
+                let adapter = SourceryAdapter::new(p.name.clone(), p.to_sourcery_config())?;
                 ConfiguredPrProvider::new(policy, Arc::new(adapter))
             }
         }
@@ -1138,6 +1164,59 @@ impl RepoCubicProviderConfig {
             bot_login: self.bot_login.clone(),
             app_slug: self.app_slug.clone(),
             check_name: self.check_name.clone(),
+        }
+    }
+}
+
+/// Configuration for a `kind = "sourcery"` entry under `[[providers]]` (`02 §3–§4`).
+///
+/// [`fmt::Debug`] redacts custom string fields (`mention_command`, `bot_login`,
+/// `status_context`) so accidentally pasted secrets are never formatted.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RepoSourceryProviderConfig {
+    pub name: ProviderName,
+    pub enabled: bool,
+    pub cooldown_minutes_fallback: u64,
+    pub hourly_cap: Option<NonZeroU32>,
+    pub rolling_7d_cap: Option<NonZeroU32>,
+    pub monthly_cap: Option<NonZeroU32>,
+    pub reset_day: ResetDay,
+    pub credits_per_dispatch: NonZeroU32,
+    pub breaker_scope: BreakerScope,
+    pub timeout_seconds: Option<u64>,
+    pub mention_command: String,
+    pub bot_login: String,
+    pub status_context: String,
+}
+
+impl fmt::Debug for RepoSourceryProviderConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RepoSourceryProviderConfig")
+            .field("name", &self.name)
+            .field("enabled", &self.enabled)
+            .field("cooldown_minutes_fallback", &self.cooldown_minutes_fallback)
+            .field("hourly_cap", &self.hourly_cap)
+            .field("rolling_7d_cap", &self.rolling_7d_cap)
+            .field("monthly_cap", &self.monthly_cap)
+            .field("reset_day", &self.reset_day)
+            .field("credits_per_dispatch", &self.credits_per_dispatch)
+            .field("breaker_scope", &self.breaker_scope)
+            .field("timeout_seconds", &self.timeout_seconds)
+            .field("mention_command", &Redacted)
+            .field("bot_login", &Redacted)
+            .field("status_context", &Redacted)
+            .finish()
+    }
+}
+
+impl RepoSourceryProviderConfig {
+    /// Converts provider-specific fields into [`SourceryConfig`].
+    #[must_use]
+    pub fn to_sourcery_config(&self) -> SourceryConfig {
+        SourceryConfig {
+            mention_command: self.mention_command.clone(),
+            bot_login: self.bot_login.clone(),
+            status_context: self.status_context.clone(),
         }
     }
 }
@@ -1561,6 +1640,8 @@ enum RawRepoProviderConfig {
     Greptile(RawRepoGreptileProvider),
     #[serde(rename = "cubic")]
     Cubic(RawRepoCubicProvider),
+    #[serde(rename = "sourcery")]
+    Sourcery(RawRepoSourceryProvider),
 }
 
 #[derive(Deserialize)]
@@ -1663,6 +1744,36 @@ struct RawRepoCubicProvider {
     app_slug: String,
     #[serde(default = "default_cubic_check_name")]
     check_name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRepoSourceryProvider {
+    name: ProviderName,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default = "default_cooldown_minutes_fallback")]
+    cooldown_minutes_fallback: u64,
+    #[serde(default)]
+    hourly_cap: Option<u32>,
+    #[serde(default)]
+    rolling_7d_cap: Option<u32>,
+    #[serde(default)]
+    monthly_cap: Option<u32>,
+    #[serde(default)]
+    reset_day: ResetDay,
+    #[serde(default = "default_raw_credits_per_dispatch")]
+    credits_per_dispatch: u32,
+    #[serde(default)]
+    breaker_scope: BreakerScope,
+    #[serde(default)]
+    timeout_seconds: Option<u64>,
+    #[serde(default = "default_sourcery_mention_command")]
+    mention_command: String,
+    #[serde(default = "default_sourcery_bot_login")]
+    bot_login: String,
+    #[serde(default = "default_sourcery_status_context")]
+    status_context: String,
 }
 
 impl TryFrom<RawUserConfig> for UserConfig {
@@ -1903,6 +2014,48 @@ impl RepoProviderConfig {
                     check_name: p.check_name.trim().to_owned(),
                 }))
             }
+            RawRepoProviderConfig::Sourcery(p) => {
+                let id = p.name;
+                // Validate before trimming so leading/trailing ASCII control
+                // characters (e.g. `\n`, `\r`, `\t`) are rejected consistently
+                // with `SourceryAdapter::new`.
+                let validated = SourceryConfig {
+                    mention_command: p.mention_command,
+                    bot_login: p.bot_login,
+                    status_context: p.status_context,
+                };
+                validated.validate(&id)?;
+                Ok(Self::Sourcery(RepoSourceryProviderConfig {
+                    hourly_cap: opt_non_zero_cap_at("providers", &id, "hourly_cap", p.hourly_cap)?,
+                    rolling_7d_cap: opt_non_zero_cap_at(
+                        "providers",
+                        &id,
+                        "rolling_7d_cap",
+                        p.rolling_7d_cap,
+                    )?,
+                    monthly_cap: opt_non_zero_cap_at(
+                        "providers",
+                        &id,
+                        "monthly_cap",
+                        p.monthly_cap,
+                    )?,
+                    credits_per_dispatch: non_zero_cap_at(
+                        "providers",
+                        &id,
+                        "credits_per_dispatch",
+                        p.credits_per_dispatch,
+                    )?,
+                    name: id,
+                    enabled: p.enabled,
+                    cooldown_minutes_fallback: p.cooldown_minutes_fallback,
+                    reset_day: p.reset_day,
+                    breaker_scope: p.breaker_scope,
+                    timeout_seconds: p.timeout_seconds,
+                    mention_command: validated.mention_command.trim().to_owned(),
+                    bot_login: validated.bot_login.trim().to_owned(),
+                    status_context: validated.status_context.trim().to_owned(),
+                }))
+            }
         }
     }
 }
@@ -2090,6 +2243,18 @@ fn default_cubic_app_slug() -> String {
 
 fn default_cubic_check_name() -> String {
     DEFAULT_CUBIC_CHECK_NAME.to_owned()
+}
+
+fn default_sourcery_mention_command() -> String {
+    DEFAULT_SOURCERY_MENTION_COMMAND.to_owned()
+}
+
+fn default_sourcery_bot_login() -> String {
+    DEFAULT_SOURCERY_BOT_LOGIN.to_owned()
+}
+
+fn default_sourcery_status_context() -> String {
+    DEFAULT_SOURCERY_STATUS_CONTEXT.to_owned()
 }
 
 // Keep `SystemClock` import referenced when `validate_repo_config` runs.
@@ -2791,7 +2956,7 @@ cooldown_minutes_fallback = 60
         let sentinel = "sk-repo-sentinel-DoNotLeak-987";
         let secret_url = format!("https://user:{sentinel}@api.example.com/v1?token={sentinel}");
 
-        // ADR-006 & M1B/Slice 2.1 restrictions: local kinds, unimplemented M2 kinds,
+        // ADR-006 & M1B/Slice 2.1–2.2 restrictions: local kinds, unknown kinds,
         // api_key_env in coderabbit, argv/env_passthrough/state_file in providers,
         // positional table arrays.
         let rejected = [
@@ -2801,7 +2966,7 @@ cooldown_minutes_fallback = 60
             "schema_version = 1\n[triggers]\ndispatch = []\n",
             "schema_version = 1\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit-cli\"\n",
             "schema_version = 1\n[[providers]]\nname = \"cmd\"\nkind = \"command\"\n",
-            "schema_version = 1\n[[providers]]\nname = \"so\"\nkind = \"sourcery\"\n",
+            "schema_version = 1\n[[providers]]\nname = \"uk\"\nkind = \"unknown_bot\"\n",
             "schema_version = 1\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit\"\napi_key_env = \"X\"\n",
             "schema_version = 1\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\nargv = [\"sh\"]\n",
             "schema_version = 1\n[[providers]]\nname = \"gr\"\nkind = \"greptile\"\nenv_passthrough = [\"AWS_KEY\"]\n",
@@ -3023,7 +3188,7 @@ reset_day = 1
         assert_eq!(p.quota_limits().reset_day.get(), 1);
         assert_eq!(p.quota_limits().credits_per_dispatch.get(), 1);
         assert_eq!(p.bot_login(), DEFAULT_CUBIC_BOT_LOGIN);
-        assert_eq!(p.app_slug(), DEFAULT_CUBIC_APP_SLUG);
+        assert_eq!(p.app_slug(), Some(DEFAULT_CUBIC_APP_SLUG));
         assert_eq!(p.api_key_env(), None);
         assert!(!cfg.requires_remote_trust_approval());
         assert!(cfg.validate_remote_trust(None).is_ok());
@@ -3069,7 +3234,7 @@ check_name = "  {sentinel}-check  "
         assert_eq!(fp.quota_limits().reset_day.get(), 15);
         assert_eq!(fp.quota_limits().credits_per_dispatch.get(), 2);
         assert_eq!(fp.bot_login(), format!("{sentinel}[bot]"));
-        assert_eq!(fp.app_slug(), format!("{sentinel}-app"));
+        assert_eq!(fp.app_slug(), Some(format!("{sentinel}-app").as_str()));
         if let RepoProviderConfig::Cubic(c) = fp {
             assert_eq!(
                 c.mention_command,
@@ -3140,5 +3305,155 @@ check_name = "  {sentinel}-check  "
         let ctrl_err = RepoConfig::from_toml_str(&bad_ctrl).unwrap_err();
         assert_eq!(ctrl_err.exit_code(), 2);
         assert_error_chain_redacts(&ctrl_err, sentinel, "cubic control char sentinel");
+    }
+
+    #[test]
+    fn sourcery_provider_config_defaults_validation_engine_wiring_and_debug_redaction() {
+        let default_toml = r#"
+schema_version = 1
+
+[[providers]]
+name = "sourcery"
+kind = "sourcery"
+enabled = false
+"#;
+        let cfg = RepoConfig::from_toml_str(default_toml).unwrap();
+        assert_eq!(cfg.providers.len(), 1);
+        let p = &cfg.providers[0];
+        assert_eq!(p.name().as_str(), "sourcery");
+        assert_eq!(p.kind(), ProviderKind::Sourcery);
+        assert_eq!(p.trigger_mode(), TriggerMode::Comment);
+        assert!(!p.enabled());
+        assert_eq!(p.breaker_scope(), BreakerScope::Provider);
+        assert_eq!(p.cooldown_minutes_fallback(), 60);
+        assert_eq!(p.timeout_seconds(), None);
+        assert_eq!(p.quota_limits().monthly_cap, None);
+        assert_eq!(p.quota_limits().reset_day.get(), 1);
+        assert_eq!(p.quota_limits().credits_per_dispatch.get(), 1);
+        assert_eq!(p.bot_login(), DEFAULT_SOURCERY_BOT_LOGIN);
+        if let RepoProviderConfig::Sourcery(s) = p {
+            assert_eq!(s.mention_command, DEFAULT_SOURCERY_MENTION_COMMAND);
+            assert_eq!(s.bot_login, DEFAULT_SOURCERY_BOT_LOGIN);
+            assert_eq!(s.status_context, DEFAULT_SOURCERY_STATUS_CONTEXT);
+        } else {
+            panic!("expected Sourcery provider config");
+        }
+        assert_eq!(p.app_slug(), None);
+        assert_eq!(p.api_key_env(), None);
+        assert!(!cfg.requires_remote_trust_approval());
+        assert!(cfg.validate_remote_trust(None).is_ok());
+
+        let sentinel = "sk-sourcery-cfg-sentinel-6622";
+        let full_toml = format!(
+            r#"
+schema_version = 1
+
+[[providers]]
+name = "sourcery-review"
+kind = "sourcery"
+enabled = true
+monthly_cap = 30
+credits_per_dispatch = 2
+reset_day = 12
+hourly_cap = 4
+rolling_7d_cap = 18
+breaker_scope = "provider+author"
+cooldown_minutes_fallback = 50
+timeout_seconds = 240
+mention_command = "  @sourcery-ai review {sentinel}  "
+bot_login = "  {sentinel}[bot]  "
+status_context = "  {sentinel} review  "
+"#
+        );
+        let full = RepoConfig::from_toml_str(&full_toml).unwrap();
+        let fp = &full.providers[0];
+        assert_eq!(fp.name().as_str(), "sourcery-review");
+        assert_eq!(fp.kind(), ProviderKind::Sourcery);
+        assert_eq!(fp.trigger_mode(), TriggerMode::Comment);
+        assert!(fp.enabled());
+        assert_eq!(fp.breaker_scope(), BreakerScope::ProviderAuthor);
+        assert_eq!(fp.cooldown_minutes_fallback(), 50);
+        assert_eq!(fp.timeout_seconds(), Some(240));
+        assert_eq!(fp.quota_limits().hourly_cap.map(NonZeroU32::get), Some(4));
+        assert_eq!(
+            fp.quota_limits().rolling_7d_cap.map(NonZeroU32::get),
+            Some(18)
+        );
+        assert_eq!(fp.quota_limits().monthly_cap.map(NonZeroU32::get), Some(30));
+        assert_eq!(fp.quota_limits().reset_day.get(), 12);
+        assert_eq!(fp.quota_limits().credits_per_dispatch.get(), 2);
+        assert_eq!(fp.bot_login(), format!("{sentinel}[bot]"));
+        assert_eq!(fp.app_slug(), None);
+        if let RepoProviderConfig::Sourcery(s) = fp {
+            assert_eq!(s.mention_command, format!("@sourcery-ai review {sentinel}"));
+            assert_eq!(s.status_context, format!("{sentinel} review"));
+        } else {
+            panic!("expected Sourcery provider config");
+        }
+
+        let dbg = format!("{full:?}");
+        assert!(!dbg.contains(sentinel), "Debug leaked sentinel: {dbg}");
+        assert!(dbg.contains("[REDACTED]"));
+
+        let clock = default_clock();
+        let engine = full.build_pr_engine_config(Arc::clone(&clock)).unwrap();
+        assert_eq!(engine.providers.len(), 1);
+        assert_eq!(engine.providers[0].adapter().kind(), ProviderKind::Sourcery);
+        assert_eq!(
+            engine.providers[0].adapter().trigger_mode(),
+            TriggerMode::Comment
+        );
+        let engine_loopback = full
+            .build_pr_engine_config_with_loopback_for_tests(None, clock)
+            .unwrap();
+        assert_eq!(
+            engine_loopback.providers[0].adapter().kind(),
+            ProviderKind::Sourcery
+        );
+
+        let rejected = [
+            "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nunknown_field = true\n",
+            "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nmonthly_cap = 0\n",
+            "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nmonthly_cap = 1000001\n",
+            "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nhourly_cap = 0\n",
+            "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nrolling_7d_cap = 0\n",
+            "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\ncredits_per_dispatch = 0\n",
+            "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nreset_day = 29\n",
+            "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\ncooldown_minutes_fallback = 0\n",
+            "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\ntimeout_seconds = 901\n",
+            "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nargv = [\"sh\"]\n",
+            "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nenv_passthrough = [\"AWS_SECRET_ACCESS_KEY\"]\n",
+            "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nstate_file = \"/tmp/x\"\n",
+            "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\napi_key_env = \"SOURCERY_API_KEY\"\n",
+            "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\napp_slug = \"sourcery-ai\"\n",
+            "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\ncheck_name = \"Sourcery\"\n",
+            "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nmention_command = \"   \"\n",
+            "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nmention_command = \"@sourcery-ai review\\n\"\n",
+            "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nbot_login = \"sourcery-ai[bot]\\r\"\n",
+            "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nbot_login = \"bad\\nlogin\"\n",
+            "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nstatus_context = \"\\tSourcery review\"\n",
+            "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nstatus_context = \"\"\n",
+            "schema_version = 1\nproviders = [[\"sourcery\", \"sr\"]]\n",
+            "schema_version = 1\n[[providers]]\nname = \"dup\"\nkind = \"sourcery\"\n[[providers]]\nname = \"dup\"\nkind = \"coderabbit\"\n",
+        ];
+        for case in rejected {
+            let err = RepoConfig::from_toml_str(case).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "expected exit 2 for:\n{case}");
+        }
+
+        // UserConfig still rejects `kind = "sourcery"` as a local subprocess profile.
+        let user_err = UserConfig::from_toml_str(
+            "schema_version = 1\n[profiles.sr]\nkind = \"sourcery\"\nbucket = \"sr\"\n",
+        )
+        .unwrap_err();
+        assert_eq!(user_err.exit_code(), 2);
+
+        // Sentinel in rejected sourcery field never leaks into errors.
+        let bad_ctrl = format!(
+            "schema_version = 1\n[[providers]]\nname = \"sr\"\nkind = \"sourcery\"\nstatus_context = \"Sourcery\\n{sentinel}\"\n"
+        );
+        let ctrl_err = RepoConfig::from_toml_str(&bad_ctrl).unwrap_err();
+        assert_eq!(ctrl_err.exit_code(), 2);
+        assert_error_chain_redacts(&ctrl_err, sentinel, "sourcery control char sentinel");
     }
 }

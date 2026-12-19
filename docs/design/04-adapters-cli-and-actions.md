@@ -106,7 +106,7 @@ v0.1 ships **one proven trigger mode per vendor** (alternate modes are deferred 
 
 ### 3.3 `cubic` & `sourcery` *(M2 / `v0.1.1` — Comment-Only)*
 * **`cubic`:** `@cubic-dev-ai review this PR`; requests `issue_comments`, `pull_reviews`, `check_runs` (`check_name_filter`). Maps anchored quota templates → `QuotaDenied`, `success` → `Succeeded`, `skipped`/`neutral` → `NoOp`, `cancelled` → `TransientFailure`, `failure`/`timed_out`/`action_required` → ignored, PR review (`commit_id == Some(receipt.sha)`) → `Succeeded`.
-* **`sourcery`:** `@sourcery-ai review`; requests `issue_comments`, `pull_reviews`, `commit_statuses` (`check_runs: false`). `Sourcery review` status `pending` → `InProgress`, `success` → `Succeeded`, `failure`/`error` → `QuotaDenied` only on anchored quota template, else `NoOp` (or `TransientFailure` on error). PR review (`commit_id == Some(receipt.sha)`) → `Succeeded`.
+* **`sourcery`:** `@sourcery-ai review`; requests `issue_comments`, `pull_reviews`, `commit_statuses` (`check_runs: false`). `Sourcery review` status `pending` → `InProgress`, `success` → `Succeeded`, `failure`/`error` → `QuotaDenied` only on anchored quota template, else `NoOp` on anchored benign-skip template, `TransientFailure` on `error`, or ignored on unrecognized `failure` (safe cascading; confirm in `M0.8`). PR review (`commit_id == Some(receipt.sha)`) → `Succeeded`.
 
 ## 4. CLI Reference, Exit Codes & `--json` Envelope
 
