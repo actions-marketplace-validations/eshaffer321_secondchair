@@ -32,8 +32,18 @@ use crate::local::state::{
     BucketCandidate, CooldownReason, CooldownSpec, FileLocalStore, ReservationSettlement,
     SkipReason,
 };
+use crate::local::subprocess::non_empty;
 use crate::quota::{clamped_retry_after_seconds, compute_rate_limit_until, truncate_seconds};
 use crate::types::{BucketId, CommitSha, CooldownKind, LimitScope, ProviderName, RepoSlug};
+
+/// Maximum number of UTF-8 bytes retained per diagnostic stream (`stderr` /
+/// `partial_stdout`) on [`LocalAttemptOutcome::FailedTransient`].
+pub const MAX_DIAGNOSTIC_SNIPPET_BYTES: usize = 4_096;
+
+/// Trivial scalar `env_passthrough` values excluded from redaction so flags
+/// such as `DEBUG=1` or `CI=true` do not corrupt diagnostic text.
+/// (`api_key_env` is always redacted regardless of value.)
+const TRIVIAL_PASSTHROUGH_VALUES: &[&str] = &["0", "1", "true", "false"];
 
 /// Runtime context supplied to [`LocalAdapter::run`].
 ///
@@ -88,6 +98,9 @@ pub enum LocalOutcome {
     FailedTransient {
         reason: String,
         partial_stdout: Option<String>,
+        partial_stdout_truncated: bool,
+        stderr: Option<String>,
+        stderr_truncated: bool,
     },
     FailedConfig {
         reason: String,
@@ -159,6 +172,14 @@ pub enum LocalAttemptOutcome {
     FailedTransient {
         reason: String,
         has_partial_stdout: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        partial_stdout: Option<String>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        partial_stdout_truncated: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stderr: Option<String>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        stderr_truncated: bool,
     },
     FailedConfig {
         reason: String,
@@ -477,7 +498,17 @@ pub(crate) async fn run_local_with_adapters(
             LocalOutcome::FailedTransient {
                 reason,
                 partial_stdout,
+                partial_stdout_truncated,
+                stderr,
+                stderr_truncated,
             } => {
+                let needles = collect_redaction_needles(profile, rt.env.as_ref());
+                let (partial_stdout, partial_stdout_truncated) =
+                    sanitize_diagnostic_tail(partial_stdout, partial_stdout_truncated, &needles);
+                let (stderr, stderr_truncated) =
+                    sanitize_diagnostic_tail(stderr, stderr_truncated, &needles);
+                let has_partial_stdout = partial_stdout.is_some();
+                let has_stderr = stderr.is_some();
                 let applied = store
                     .settle(
                         reservation.id.clone(),
@@ -488,6 +519,10 @@ pub(crate) async fn run_local_with_adapters(
                     profile = %profile_id,
                     reservation_id = %reservation.id,
                     settled = applied,
+                    has_partial_stdout,
+                    partial_stdout_truncated,
+                    has_stderr,
+                    stderr_truncated,
                     "local profile failed transiently; cascading"
                 );
                 attempts.push(LocalAttemptRecord {
@@ -495,7 +530,11 @@ pub(crate) async fn run_local_with_adapters(
                     bucket,
                     outcome: LocalAttemptOutcome::FailedTransient {
                         reason,
-                        has_partial_stdout: partial_stdout.is_some(),
+                        has_partial_stdout,
+                        partial_stdout,
+                        partial_stdout_truncated,
+                        stderr,
+                        stderr_truncated,
                     },
                 });
             }
@@ -571,6 +610,274 @@ async fn run_dry(
     }
 
     Ok(LocalRunReport::DryRunAllExhausted { skipped })
+}
+
+fn is_trivial_passthrough_value(value: &str) -> bool {
+    TRIVIAL_PASSTHROUGH_VALUES
+        .iter()
+        .any(|trivial| value.eq_ignore_ascii_case(trivial))
+}
+
+fn collect_redaction_needles(profile: &LocalProfileConfig, env: &dyn EnvLookup) -> Vec<String> {
+    let mut needles = BTreeSet::new();
+    if let Some(key) = profile.api_key_env()
+        && let Some(value) = env.get(key)
+    {
+        let cleaned = strip_terminal_and_control(&value);
+        if !cleaned.is_empty() {
+            needles.insert(cleaned);
+        }
+    }
+    for key in profile.env_passthrough() {
+        if let Some(value) = env.get(key) {
+            let cleaned = strip_terminal_and_control(&value);
+            if !cleaned.is_empty() && !is_trivial_passthrough_value(&cleaned) {
+                needles.insert(cleaned);
+            }
+        }
+    }
+    let mut sorted: Vec<String> = needles.into_iter().collect();
+    sorted.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    sorted
+}
+
+fn sanitize_diagnostic_tail(
+    raw: Option<String>,
+    upstream_truncated: bool,
+    needles: &[String],
+) -> (Option<String>, bool) {
+    let Some(raw) = raw else {
+        return (None, upstream_truncated);
+    };
+    // Strip ANSI/control/bidi characters BEFORE redacting so split secrets
+    // (e.g., `SEC\x1b[0mRET` or `SEC\u{202e}RET`) cannot evade matching and
+    // reassemble afterward.
+    let cleaned = strip_terminal_and_control(&raw);
+    let (tail, tail_trimmed) =
+        redact_and_tail_bounded(&cleaned, needles, MAX_DIAGNOSTIC_SNIPPET_BYTES);
+    let truncated = upstream_truncated || tail_trimmed;
+    (non_empty(tail), truncated)
+}
+
+/// Bounded tail accumulator that never retains more than roughly
+/// `2 * max_bytes` bytes while streaming redacted output, preventing repeated
+/// short secrets in a `10 MiB` stream from expanding memory before truncation.
+struct BoundedTail {
+    buf: String,
+    max_bytes: usize,
+    trimmed: bool,
+}
+
+impl BoundedTail {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            buf: String::with_capacity(max_bytes.saturating_mul(2).min(16 * 1024)),
+            max_bytes,
+            trimmed: false,
+        }
+    }
+
+    fn push_str(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if text.len() > self.max_bytes {
+            self.buf.clear();
+            self.trimmed = true;
+            let start = tail_char_boundary(text, self.max_bytes);
+            self.buf.push_str(&text[start..]);
+            return;
+        }
+        self.buf.push_str(text);
+        if self.buf.len() >= self.max_bytes.saturating_mul(2) {
+            self.compact();
+        }
+    }
+
+    fn compact(&mut self) {
+        if self.buf.len() > self.max_bytes {
+            let start = tail_char_boundary(&self.buf, self.max_bytes);
+            self.buf.drain(..start);
+            self.trimmed = true;
+        }
+    }
+
+    fn finish(mut self) -> (String, bool) {
+        self.compact();
+        (self.buf, self.trimmed)
+    }
+}
+
+fn tail_char_boundary(text: &str, max_bytes: usize) -> usize {
+    let mut start = text.len().saturating_sub(max_bytes);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    start
+}
+
+/// Single-pass left-to-right redaction that merges overlapping secret match
+/// spans into one `[REDACTED]` marker (so overlapping secrets leave no
+/// unmatched suffix), never re-scans inserted `[REDACTED]` markers, and keeps
+/// only the UTF-8-safe trailing `max_bytes` bytes in bounded memory.
+fn redact_and_tail_bounded(input: &str, needles: &[String], max_bytes: usize) -> (String, bool) {
+    if input.is_empty() {
+        return (String::new(), false);
+    }
+    if needles.is_empty() {
+        if input.len() > max_bytes {
+            let start = tail_char_boundary(input, max_bytes);
+            return (input[start..].to_owned(), true);
+        }
+        return (input.to_owned(), false);
+    }
+
+    let mut tail = BoundedTail::new(max_bytes);
+    let mut emitted_up_to = 0usize;
+    let mut active_span: Option<(usize, usize)> = None;
+    let mut idx = 0usize;
+
+    while idx < input.len() {
+        let rest = &input[idx..];
+        let first = rest.as_bytes()[0];
+        let match_len = needles
+            .iter()
+            .find(|n| n.as_bytes()[0] == first && rest.starts_with(n.as_str()))
+            .map(String::len);
+
+        if let Some(len) = match_len {
+            let match_end = idx + len;
+            match &mut active_span {
+                Some((_span_start, span_end)) if idx < *span_end => {
+                    if match_end > *span_end {
+                        *span_end = match_end;
+                    }
+                }
+                Some((span_start, span_end)) => {
+                    tail.push_str(&input[emitted_up_to..*span_start]);
+                    tail.push_str("[REDACTED]");
+                    emitted_up_to = *span_end;
+                    active_span = Some((idx, match_end));
+                }
+                None => {
+                    active_span = Some((idx, match_end));
+                }
+            }
+        } else if let Some((span_start, span_end)) = active_span
+            && idx >= span_end
+        {
+            tail.push_str(&input[emitted_up_to..span_start]);
+            tail.push_str("[REDACTED]");
+            emitted_up_to = span_end;
+            active_span = None;
+        }
+
+        let ch = rest.chars().next().expect("idx < input.len()");
+        idx += ch.len_utf8();
+    }
+
+    if let Some((span_start, span_end)) = active_span {
+        tail.push_str(&input[emitted_up_to..span_start]);
+        tail.push_str("[REDACTED]");
+        emitted_up_to = span_end;
+    }
+    tail.push_str(&input[emitted_up_to..]);
+    tail.finish()
+}
+
+fn strip_terminal_and_control(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    skip_csi(&mut chars);
+                }
+                Some(']') => {
+                    chars.next();
+                    skip_osc(&mut chars);
+                }
+                Some(c) if ('\x20'..='\x2f').contains(&c) => {
+                    chars.next();
+                    while let Some(&next) = chars.peek() {
+                        if ('\x20'..='\x2f').contains(&next) {
+                            chars.next();
+                        } else {
+                            if ('\x30'..='\x7e').contains(&next) {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some(c) if ('\x30'..='\x7e').contains(&c) => {
+                    chars.next();
+                }
+                _ => {}
+            },
+            '\u{9b}' => skip_csi(&mut chars),
+            '\u{9d}' => skip_osc(&mut chars),
+            '\n' | '\t' => out.push(ch),
+            '\x00'..='\x1f'
+            | '\x7f'
+            | '\u{80}'..='\u{9f}'
+            | '\u{061c}'
+            | '\u{200e}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn skip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(&next) = chars.peek() {
+        if ('\x30'..='\x3f').contains(&next) {
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    while let Some(&next) = chars.peek() {
+        if ('\x20'..='\x2f').contains(&next) {
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    if let Some(&next) = chars.peek()
+        && ('\x40'..='\x7e').contains(&next)
+    {
+        chars.next();
+    }
+}
+
+fn skip_osc(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(&next) = chars.peek() {
+        match next {
+            '\x07' | '\u{9c}' => {
+                chars.next();
+                break;
+            }
+            '\x1b' => {
+                // Consume ST (`ESC \`), or leave any other ESC sequence for the outer loop.
+                let mut lookahead = chars.clone();
+                lookahead.next();
+                if lookahead.peek() == Some(&'\\') {
+                    chars.next();
+                    chars.next();
+                }
+                break;
+            }
+            '\n' => break,
+            _ => {
+                chars.next();
+            }
+        }
+    }
 }
 
 fn compute_cooldown_spec(
@@ -699,6 +1006,9 @@ mod tests {
                 outcome: LocalOutcome::FailedTransient {
                     reason: "must not run".to_owned(),
                     partial_stdout: None,
+                    partial_stdout_truncated: false,
+                    stderr: None,
+                    stderr_truncated: false,
                 },
                 calls: Arc::clone(&calls),
             }),
@@ -863,6 +1173,9 @@ mod tests {
                     outcome: LocalOutcome::FailedTransient {
                         reason: "boom".to_owned(),
                         partial_stdout: None,
+                        partial_stdout_truncated: false,
+                        stderr: None,
+                        stderr_truncated: false,
                     },
                     calls: Arc::clone(&calls_a),
                 }),
@@ -875,6 +1188,9 @@ mod tests {
                     outcome: LocalOutcome::FailedTransient {
                         reason: "boom".to_owned(),
                         partial_stdout: None,
+                        partial_stdout_truncated: false,
+                        stderr: None,
+                        stderr_truncated: false,
                     },
                     calls: Arc::clone(&calls_a),
                 }),
@@ -1000,6 +1316,9 @@ mod tests {
                     outcome: LocalOutcome::FailedTransient {
                         reason: "hiccup".to_owned(),
                         partial_stdout: None,
+                        partial_stdout_truncated: false,
+                        stderr: None,
+                        stderr_truncated: false,
                     },
                     calls: Arc::new(AtomicUsize::new(0)),
                 }),
@@ -1143,5 +1462,164 @@ mod tests {
         )
         .unwrap();
         assert_eq!(billing.until, now + TimeDelta::days(31));
+    }
+
+    #[test]
+    fn sanitize_diagnostic_tail_redacts_strips_and_truncates_utf8_safely() {
+        let long_secret = "sk-super-secret-value-1234567890";
+        let short_secret = "ab";
+        let short_flag = "1";
+        let env = MapEnv::from_pairs([
+            ("API_KEY", short_secret),
+            ("PASSTHROUGH_SECRET", long_secret),
+            ("SHORT_FLAG", short_flag),
+            ("ZERO_FLAG", "0"),
+            ("BOOL_TRUE", "TRUE"),
+            ("BOOL_FALSE", "false"),
+            ("EXACT_EIGHT", "12345678"),
+            ("SHORT_CRED", "pw9"),
+        ]);
+        let mut profile = cmd_profile("b", None, None, 1, 60, 300);
+        let LocalProfileConfig::Command(ref mut cmd) = profile else {
+            unreachable!();
+        };
+        cmd.api_key_env = Some("API_KEY".to_owned());
+        cmd.env_passthrough = vec![
+            "PASSTHROUGH_SECRET".to_owned(),
+            "SHORT_FLAG".to_owned(),
+            "ZERO_FLAG".to_owned(),
+            "BOOL_TRUE".to_owned(),
+            "BOOL_FALSE".to_owned(),
+            "EXACT_EIGHT".to_owned(),
+            "SHORT_CRED".to_owned(),
+        ];
+
+        let needles = collect_redaction_needles(&profile, &env);
+        assert_eq!(
+            needles,
+            vec![
+                long_secret.to_owned(),
+                "12345678".to_owned(),
+                "pw9".to_owned(),
+                short_secret.to_owned(),
+            ]
+        );
+
+        // Strip-then-redact-then-truncate with secret and multi-byte UTF-8 straddling the 4 KiB cut.
+        let prefix = "é".repeat(200);
+        let pad = "x".repeat(MAX_DIAGNOSTIC_SNIPPET_BYTES - 10);
+        let raw = format!(
+            "{prefix}{long_secret}{pad}\x1b[31merr\x1b[0m\r\n\x00\x07\x7f\u{85}flag={short_flag}\tzero=0\tbool=TRUE\tcred=pw9\teight=12345678\tab=ok"
+        );
+        let (out, truncated) = sanitize_diagnostic_tail(Some(raw), false, &needles);
+        assert!(truncated);
+        let text = out.unwrap();
+        assert!(text.len() <= MAX_DIAGNOSTIC_SNIPPET_BYTES);
+        assert!(!text.contains(long_secret));
+        assert!(!text.contains("1234567890"));
+        assert!(!text.contains("12345678"));
+        assert!(!text.contains("pw9"));
+        assert!(!text.contains("ab"));
+        assert!(text.contains("flag=1"));
+        assert!(text.contains("zero=0"));
+        assert!(text.contains("bool=TRUE"));
+        assert!(text.contains("cred=[REDACTED]"));
+        assert!(text.contains("eight=[REDACTED]"));
+        assert!(text.contains("[REDACTED]=ok"));
+        assert!(!text.contains('\x1b'));
+        assert!(!text.contains('\r'));
+        assert!(!text.contains('\0'));
+        assert!(!text.contains('\x07'));
+        assert!(!text.contains('\x7f'));
+        assert!(!text.contains('\u{85}'));
+        assert!(text.contains('\n'));
+        assert!(text.contains('\t'));
+
+        // ANSI-split and bidi-split secrets cannot evade redaction, and bidi controls are stripped.
+        let split_secret = "SECRETVALUE";
+        let split_raw = "a=SEC\x1b[0mRETVALUE b=SEC\u{202e}RETVALUE c=\u{061c}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}ok";
+        let (split_out, split_trunc) = sanitize_diagnostic_tail(
+            Some(split_raw.to_owned()),
+            false,
+            &[split_secret.to_owned()],
+        );
+        assert!(!split_trunc);
+        assert_eq!(split_out.as_deref(), Some("a=[REDACTED] b=[REDACTED] c=ok"));
+
+        // Overlapping secrets merge into a single `[REDACTED]` span with zero unmatched suffix.
+        let (overlap_out, overlap_trunc) = sanitize_diagnostic_tail(
+            Some("pre-abcdefgh-post".to_owned()),
+            false,
+            &["abcdef".to_owned(), "defgh".to_owned()],
+        );
+        assert!(!overlap_trunc);
+        assert_eq!(overlap_out.as_deref(), Some("pre-[REDACTED]-post"));
+
+        // Triple chain overlap plus contained secret.
+        let (chain_out, _) = sanitize_diagnostic_tail(
+            Some("x=abcdefgh! y=abcd!".to_owned()),
+            false,
+            &[
+                "abcd".to_owned(),
+                "bc".to_owned(),
+                "cdef".to_owned(),
+                "efgh".to_owned(),
+            ],
+        );
+        assert_eq!(chain_out.as_deref(), Some("x=[REDACTED]! y=[REDACTED]!"));
+
+        // Adjacent non-overlapping secrets stay cleanly redacted.
+        let (adj_out, _) = sanitize_diagnostic_tail(
+            Some("abcdef".to_owned()),
+            false,
+            &["def".to_owned(), "abc".to_owned()],
+        );
+        assert_eq!(adj_out.as_deref(), Some("[REDACTED][REDACTED]"));
+
+        // Repeated 1-byte secret at 10 MiB scale stays bounded in memory and leaves no raw secret.
+        let repeated_raw = "q".repeat(10 * 1024 * 1024);
+        let (rep_out, rep_trunc) =
+            sanitize_diagnostic_tail(Some(repeated_raw), false, &["q".to_owned()]);
+        assert!(rep_trunc);
+        let rep_text = rep_out.unwrap();
+        assert!(rep_text.len() <= MAX_DIAGNOSTIC_SNIPPET_BYTES);
+        assert!(!rep_text.contains('q'));
+        assert!(rep_text.contains("[REDACTED]"));
+
+        // Exact char-boundary advance when cut lands mid-character.
+        let multi = format!("é{}", "a".repeat(MAX_DIAGNOSTIC_SNIPPET_BYTES - 1));
+        let (multi_out, multi_trunc) = sanitize_diagnostic_tail(Some(multi), false, &[]);
+        assert!(multi_trunc);
+        assert_eq!(multi_out.unwrap().len(), MAX_DIAGNOSTIC_SNIPPET_BYTES - 1);
+
+        // Secret straddling the exact 4_096-byte tail boundary leaves zero fragment.
+        let straddle_secret = "SECRETSTRADDLES!";
+        let straddle_pad = "z".repeat(MAX_DIAGNOSTIC_SNIPPET_BYTES - 5);
+        let straddle_raw = format!("lead-{straddle_secret}{straddle_pad}");
+        let (straddle_out, straddle_trunc) =
+            sanitize_diagnostic_tail(Some(straddle_raw), false, &[straddle_secret.to_owned()]);
+        assert!(straddle_trunc);
+        let straddle_text = straddle_out.unwrap();
+        assert!(straddle_text.len() <= MAX_DIAGNOSTIC_SNIPPET_BYTES);
+        assert!(!straddle_text.contains("LES!"));
+        assert!(!straddle_text.contains("SECRET"));
+        assert!(straddle_text.starts_with("CTED]"));
+
+        // Inserted `[REDACTED]` marker is never re-scanned even if `api_key_env` matches a substring of it.
+        let (no_rescan, _) =
+            sanitize_diagnostic_tail(Some("tok=ED".to_owned()), false, &["ED".to_owned()]);
+        assert_eq!(no_rescan.as_deref(), Some("tok=[REDACTED]"));
+
+        // ANSI/OSC sequences stripped (incl. 8-bit CSI/OSC and unclosed OSC before CSI).
+        let ansi = "\x1b]8;;https://example.com\x07link\x1b]8;;\x1b\\\u{9b}1mhi\u{9b}0m\x1b(B\x1b]0;unclosed\x1b[32mok\x1b[0m\u{9d}0;title\u{9c}!";
+        let (ansi_out, ansi_trunc) = sanitize_diagnostic_tail(Some(ansi.to_owned()), false, &[]);
+        assert!(!ansi_trunc);
+        assert_eq!(ansi_out.as_deref(), Some("linkhiok!"));
+
+        // Control-only output becomes None; upstream truncation flag is preserved.
+        let (empty_out, empty_trunc) =
+            sanitize_diagnostic_tail(Some("\x1b[31m\x00\r".to_owned()), true, &[]);
+        assert!(empty_out.is_none());
+        assert!(empty_trunc);
     }
 }
