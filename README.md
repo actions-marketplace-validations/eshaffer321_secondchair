@@ -47,14 +47,17 @@ Running AI reviewers today usually forces an ugly trade-off:
 | **GitHub PR** | CodeRabbit | Posts `@coderabbitai review` comment; detects passing `"Review rate limited"` checks |
 | **GitHub PR** | Greptile | REST API v1 (`POST`/`GET`); settles on `billableCredits` and structured `403` responses |
 | **GitHub PR** | cubic | Comment trigger + check run/review polling *(live fixture verification pending)* |
-| **GitHub PR** | Sourcery | Comment trigger + commit status polling *(live fixture verification pending)* |
+| **GitHub PR** | Sourcery | Comment trigger + check run/review polling *(OSS line-limit skip verified; normal/rate-limit fixtures pending)* |
 
 ## Quickstart (Local CLI)
 
-Works across every repo on your machine with no GitHub setup. Requires Rust `1.89+`.
+Works across every repo on your machine with no GitHub setup.
 
 ```bash
-# Install from source
+# Install via Homebrew (macOS & Linux)
+brew install eshaffer321/tap/secondchair
+
+# Or install from source (requires Rust 1.89+)
 cargo install --git https://github.com/eshaffer321/secondchair.git --locked
 ```
 
@@ -148,7 +151,7 @@ secondchair sync --check     # CI drift check (exits 4 on drift, 3 on hand-edit)
 
 ## Status
 
-Early release (`v0.1.0-alpha.1`). Local CLI routing (`run`, `status`, `reset`) and the unified config compiler (`sync`, `init`) work today. Remote GitHub Actions PR adapters are tested against synthetic mocks and are awaiting live sandbox canary verification (especially `cubic` and `sourcery` response templates).
+Early release (`v0.1.0-alpha.2`). Local CLI routing (`run`, `status`, `reset`) and the unified config compiler (`sync`, `init`) work today. Remote GitHub Actions PR adapters are tested against synthetic mocks and are awaiting live sandbox canary verification (especially `cubic` and `sourcery` response templates).
 
 <details>
 <summary><strong>Exit Codes & Security Boundaries</strong></summary>

@@ -24,6 +24,7 @@ struct RunBlock {
 #[derive(Debug, Default, Clone)]
 struct ActionStep {
     id: Option<String>,
+    name: Option<String>,
     shell: Option<String>,
     working_directory: Option<String>,
     if_expr: Option<String>,
@@ -544,6 +545,7 @@ fn parse_action_steps(yaml: &str) -> Vec<ActionStep> {
         if key_indent > step_dash_indent {
             match key.as_str() {
                 "id" => step.id = Some(unquote_scalar(rhs)),
+                "name" => step.name = Some(unquote_scalar(rhs)),
                 "shell" => step.shell = Some(unquote_scalar(rhs)),
                 "working-directory" => step.working_directory = Some(unquote_scalar(rhs)),
                 "if" => step.if_expr = Some(strip_plain_yaml_comment(rhs).to_owned()),
@@ -587,6 +589,30 @@ fn find_step<'a>(steps: &'a [ActionStep], id: &str) -> &'a ActionStep {
         .iter()
         .find(|s| s.id.as_deref() == Some(id))
         .unwrap_or_else(|| panic!("missing step `{id}` in action.yml"))
+}
+
+fn find_step_by_name<'a>(steps: &'a [ActionStep], name: &str) -> &'a ActionStep {
+    steps
+        .iter()
+        .find(|s| s.name.as_deref() == Some(name))
+        .unwrap_or_else(|| panic!("missing step `{name}`"))
+}
+
+/// Extracts non-comment, whitespace-split command arguments from a shell
+/// command snippet, stripping line-continuation backslashes.
+fn shell_command_args(snippet: &str) -> Vec<String> {
+    snippet
+        .lines()
+        .map(|raw| strip_plain_yaml_comment(raw.trim()))
+        .filter(|line| !line.is_empty())
+        .flat_map(|line| {
+            let trimmed = line.strip_suffix('\\').unwrap_or(line).trim_end();
+            trimmed
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 fn assert_no_expressions_in_run_blocks(label: &str, yaml: &str) -> usize {
@@ -999,14 +1025,93 @@ fn ci_release_and_deny_contracts() {
     let release = fs::read_to_string(repo_root().join(".github/workflows/release.yml")).unwrap();
     assert!(release.contains("permissions: {}"));
     assert!(release.contains("- \"v*\""));
-    assert!(release.contains("x86_64-unknown-linux-musl"));
-    assert!(release.contains("aarch64-unknown-linux-musl"));
-    assert!(release.contains("not a dynamic executable"));
+    let expected_targets = [
+        "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-musl",
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+    ];
+    for target in expected_targets {
+        assert!(
+            release.contains(target),
+            "release.yml missing target `{target}`"
+        );
+    }
+    assert!(release.contains("os: macos-15\n"));
+    assert!(release.contains("os: macos-15-intel\n"));
+    let release_build_steps = parse_action_steps(&release);
+    for (name, expected_if, expected_cmd) in [
+        (
+            "Install musl toolchain",
+            "endsWith(matrix.target, '-linux-musl')",
+            "sudo apt-get install",
+        ),
+        (
+            "Build static musl binary",
+            "endsWith(matrix.target, '-linux-musl')",
+            "cargo build --release --locked --target \"$TARGET\"",
+        ),
+        (
+            "Build native macOS binary",
+            "endsWith(matrix.target, '-apple-darwin')",
+            "cargo build --release --locked --target \"$TARGET\"",
+        ),
+        (
+            "Verify binary is statically linked",
+            "endsWith(matrix.target, '-linux-musl')",
+            "not a dynamic executable",
+        ),
+        (
+            "Verify macOS binary linkage and smoke-run",
+            "endsWith(matrix.target, '-apple-darwin')",
+            "otool -L",
+        ),
+        (
+            "Package release tarball (Linux)",
+            "endsWith(matrix.target, '-linux-musl')",
+            "--sort=name",
+        ),
+        (
+            "Package release tarball (macOS)",
+            "endsWith(matrix.target, '-apple-darwin')",
+            "COPYFILE_DISABLE=1",
+        ),
+    ] {
+        let step = find_step_by_name(&release_build_steps, name);
+        assert_eq!(
+            step.if_expr.as_deref(),
+            Some(expected_if),
+            "release.yml step `{name}` has wrong or missing `if:` guard"
+        );
+        let body = &step
+            .run
+            .as_ref()
+            .unwrap_or_else(|| panic!("release.yml step `{name}` missing `run:`"))
+            .body;
+        assert!(
+            body.contains(expected_cmd),
+            "release.yml step `{name}` missing `{expected_cmd}`"
+        );
+    }
+    let mac_verify = find_step_by_name(
+        &release_build_steps,
+        "Verify macOS binary linkage and smoke-run",
+    );
+    let mac_verify_body = &mac_verify.run.as_ref().unwrap().body;
+    assert!(mac_verify_body.contains("\"$bin\" --version"));
+    assert!(mac_verify_body.contains("(^|/)\\.\\.(/|$)"));
     assert!(release.contains("SHA256SUMS"));
     assert!(release.contains("actions/attest-build-provenance@v4"));
     assert!(release.contains("id-token: write"));
     assert!(release.contains("attestations: write"));
     assert!(release.contains("contents: write"));
+    let sums_pos = release
+        .find("sha256sum \\")
+        .expect("missing sha256sum command");
+    let sums_end = release[sums_pos..]
+        .find("> SHA256SUMS")
+        .expect("missing > SHA256SUMS redirect");
+    let sums_args = shell_command_args(&release[sums_pos..sums_pos + sums_end]);
     let draft_pos = release
         .find("gh release create \"$RELEASE_TAG\"")
         .expect("missing draft gh release create");
@@ -1019,11 +1124,61 @@ fn ci_release_and_deny_contracts() {
     let publish_pos = release
         .find("--draft=false")
         .expect("missing gh release edit --draft=false");
+    let draft_end = release[draft_pos..publish_pos]
+        .find("dist/SHA256SUMS")
+        .map(|off| off + "dist/SHA256SUMS".len())
+        .expect("missing dist/SHA256SUMS argument in gh release create");
+    let draft_args = shell_command_args(&release[draft_pos..draft_pos + draft_end]);
+    for target in expected_targets {
+        let archive = format!("\"secondchair-${{RELEASE_TAG}}-{target}.tar.gz\"");
+        let dist_archive = format!("\"dist/secondchair-${{RELEASE_TAG}}-{target}.tar.gz\"");
+        assert!(
+            sums_args.iter().any(|arg| arg == &archive),
+            "SHA256SUMS command arguments missing {archive}: {sums_args:?}"
+        );
+        assert!(
+            draft_args.iter().any(|arg| arg == &dist_archive),
+            "gh release create command arguments missing {dist_archive}: {draft_args:?}"
+        );
+    }
     assert!(
         attest_pos < publish_pos && draft_pos + draft_flag_pos < publish_pos,
         "release must attest and create draft before publishing immutable release"
     );
     assert!(!release.contains("cargo publish"));
+    let tap_pos = release
+        .find("\n  update-homebrew-tap:")
+        .expect("missing update-homebrew-tap job");
+    let tap_section = &release[tap_pos..];
+    assert!(tap_section.contains("needs: publish"));
+    assert!(tap_section.contains("permissions: {}"));
+    assert!(tap_section.contains("if: steps.check-token.outputs.enabled == 'true'"));
+    assert!(tap_section.contains("repository: eshaffer321/homebrew-tap"));
+    assert!(tap_section.contains("persist-credentials: false"));
+    assert!(tap_section.contains("git -C tap diff --cached --quiet"));
+    assert!(tap_section.contains("[[ -L \"$formula_dir\" || -L \"$formula_path\" ]]"));
+    assert!(tap_section.contains("credential.helper='!gh auth git-credential'"));
+    let tap_steps = parse_action_steps(tap_section);
+    let check_token_step =
+        find_step_by_name(&tap_steps, "Check HOMEBREW_TAP_GITHUB_TOKEN availability");
+    assert_eq!(
+        check_token_step.env.get("HOMEBREW_TAP_GITHUB_TOKEN"),
+        Some(&"${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}".to_owned())
+    );
+    let update_step = find_step_by_name(&tap_steps, "Update Formula/secondchair.rb and push");
+    assert_eq!(
+        update_step.if_expr.as_deref(),
+        Some("steps.check-token.outputs.enabled == 'true'")
+    );
+    let update_body = &update_step.run.as_ref().unwrap().body;
+    assert!(
+        !update_body.contains("  version "),
+        "generated Homebrew formula must omit redundant `version` line"
+    );
+    assert!(
+        update_body.contains("semver_gt \"$current_tag\" \"$RELEASE_TAG\""),
+        "update-homebrew-tap must skip downgrades when existing formula is newer"
+    );
 
     let deny_raw = fs::read_to_string(repo_root().join("deny.toml")).unwrap();
     let deny: toml::Value = toml::from_str(&deny_raw).expect("deny.toml must be valid TOML");

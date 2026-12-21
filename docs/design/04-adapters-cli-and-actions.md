@@ -33,9 +33,9 @@ GitHub REST ISO8601 timestamps truncate to whole seconds (`with_nanosecond(0)`).
 * **Cross-source precedence (no cross-endpoint ID comparison):** Sort matching signals by whole-second `signal_timestamp` descending (`completed_at.or(started_at)` for check runs, `submitted_at` for reviews, `updated_at` for statuses, `created_at` for comments). On exact second ties **across different endpoints**, break ties by disposition precedence: `QuotaDenied` → `Succeeded` → `NoOp` → `Ineligible` → `TransientFailure` → `ConfigError` → `Uncertain` → `InProgress`. Only compare numeric `id` for ties within the **same** endpoint.
 * **Anchored template matching (prompt-injection defense):** Rate-limit matchers inspect **only** check-run `name`/`output_title`, the **first non-empty line** of an issue comment (matching an anchored template from M0 fixtures), or commit-status `description`—never `output_summary` or arbitrary comment bodies.
 
-### 1.3 Human-Duration Parser (`src/pr/duration.rs`)
+### 1.3 Human-Duration Parser (`src/duration.rs`)
 
-Linear ASCII scanner (no `chrono`, no backtracking regexes). Called **only** on text matching an anchored rate-limit template; prefers durations immediately following `"wait"`, `"in"`, `"after"`, `"for"`, `"retry in"`. Rejects `0` seconds and duplicate units; uses checked arithmetic; clamps maximum to **`24 hours` (`86_400` s)**.
+Linear ASCII scanner (no `chrono`, no backtracking regexes), shared by PR adapters and `coderabbit-cli`. Called **only** on text matching an anchored rate-limit template or structured `metadata.waitTime` on a confirmed rate-limit error; prefers durations immediately following `"wait"`, `"in"`, `"after"`, `"for"`, `"retry in"`. Rejects `0` seconds and duplicate units; uses checked arithmetic; clamps maximum to **`24 hours` (`86_400` s)**.
 
 ## 2. Local Adapters (`LocalAdapter` — M1A)
 
@@ -47,18 +47,19 @@ Linear ASCII scanner (no `chrono`, no backtracking regexes). Called **only** on 
 
 ### 2.2 `coderabbit-cli` (Structured NDJSON)
 * Default `argv`: `["coderabbit", "review", "--agent", "--base", "{base}"]`; default `timeout_seconds = 900` (15 min per CodeRabbit CLI guidance).
+* Runtime flags (`--fresh`, `--instructions <PATH>`): spliced via `SubprocessSpec::extra_args` right before the first `"--"` in `profile.argv[1..]` (or appended if absent) **after** placeholder substitution on `profile.argv` (so instruction filenames containing `{base}`/`{repo}`/`{head_sha}`/`{pr}` pass through verbatim, still checking NUL bytes). `--fresh` is deduplicated if already present before `"--"`. `--instructions` emits `-c` followed by validated repo-relative paths in first-seen order (deduplicated), prepending `.coderabbit.yaml` first when present as a regular file (and refusing symlinked/non-regular `.coderabbit.yaml`), and fails with exit `2` (`ValidationError` / `LocalOutcome::FailedConfig`) if `profile.argv[1..]` already specifies `-c`/`--config` before `"--"`. Both flags are ignored by `command` profiles (with a warning appended when falling back).
 * Parses NDJSON events from `stdout`:
   * `type: "heartbeat"` → liveness (ignored for outcome).
   * `type: "complete"`, `status: "review_completed"` → `LocalOutcome::Completed { reused, review_skipped: false, .. }` (if `reused == true`, reservation is released instead of debited).
   * `type: "complete"`, `status: "review_skipped"` → `LocalOutcome::Completed { review_skipped: true, .. }` (no review ran; reservation released).
   * `type: "action_required"` (`status: "awaiting_confirmation"` for paid credits) → `LocalOutcome::RateLimited { scope: RollingWindow, .. }` (never auto-authorizes paid credits).
   * Exit `2` (severity `--gate` triggered with findings) → `LocalOutcome::GateFailed` (counts as completed review; **does NOT cascade**).
-  * Exit `1` or `type: "error"` → check error/stderr against anchored rate-limit templates (M0.4) → `RateLimited`, else `FailedTransient { partial_stdout }` (preserves any findings emitted before failure).
+  * Exit `1` or `type: "error"` (or `type: "complete"` with `status: "error" | "failed"`) → if `errorType` is a non-blank string, `"rate_limit"` maps to `RateLimited` (parsing `metadata.waitTime` via `src/duration.rs`, 24 h clamp) and any other explicit `errorType` maps to `FailedTransient` without text fallback. When `errorType` is absent/blank/non-string, check error/stderr against anchored rate-limit templates (M0.4) → `RateLimited` (passing `metadata.waitTime` except on `BillingCycle`), else `FailedTransient`. On all `FailedTransient` outcomes, `partial_stdout`, `stderr`, and both `*_truncated` flags are preserved (sanitized, redacted, and tail-bounded to `4_096` UTF-8 bytes per stream by `run_local`). `policyGuidance` prose is never parsed for durations.
   * If the user overrides `argv` without `--agent`, warn and fall back to exit-code handling (`0` = `Completed`).
 
 ### 2.3 `command` (Generic User Profile)
 * Generic exit-code contract: **exit `0` → always `LocalOutcome::Completed`** (never scans output for `"rate limit"`).
-* Non-zero exit matching `rate_limit_exit_codes` or `rate_limit_patterns` on `stderr` → `RateLimited`; otherwise `FailedTransient`.
+* Non-zero exit matching `rate_limit_exit_codes` or `rate_limit_patterns` on `stderr` → `RateLimited` (static reason, no vendor text); otherwise `FailedTransient` carrying bounded, sanitized, secret-redacted `stderr` and `partial_stdout` tails (`<= 4_096` UTF-8 bytes per stream, preserving upstream `10 MiB` truncation flags). On timeout, already-captured `stdout`/`stderr` and their truncation flags are retained.
 
 ## 3. Remote PR Adapters (`PrAdapter` — M1B & M2)
 
@@ -106,7 +107,7 @@ v0.1 ships **one proven trigger mode per vendor** (alternate modes are deferred 
 
 ### 3.3 `cubic` & `sourcery` *(M2 / `v0.1.1` — Comment-Only)*
 * **`cubic`:** `@cubic-dev-ai review this PR`; requests `issue_comments`, `pull_reviews`, `check_runs` (`check_name_filter`). Maps anchored quota templates → `QuotaDenied`, `success` → `Succeeded`, `skipped`/`neutral` → `NoOp`, `cancelled` → `TransientFailure`, `failure`/`timed_out`/`action_required` → ignored, PR review (`commit_id == Some(receipt.sha)`) → `Succeeded`.
-* **`sourcery`:** `@sourcery-ai review`; requests `issue_comments`, `pull_reviews`, `commit_statuses` (`check_runs: false`). `Sourcery review` status `pending` → `InProgress`, `success` → `Succeeded`, `failure`/`error` → `QuotaDenied` only on anchored quota template, else `NoOp` on anchored benign-skip template, `TransientFailure` on `error`, or ignored on unrecognized `failure` (safe cascading; confirm in `M0.8`). PR review (`commit_id == Some(receipt.sha)`) → `Succeeded`.
+* **`sourcery`:** `@sourcery-ai review`; requests `issue_comments`, `pull_reviews`, `check_runs` (`check_name_filter: Some(config.check_name)`, `commit_statuses: false`). Reuses `evaluate_comment_bot_check_run` for `app.slug = "sourcery-ai"` / `name = "Sourcery review"` (anchored quota headers → `QuotaDenied`, `success` → `Succeeded`, benign `skipped`/`neutral` headers → `NoOp`, `cancelled` → `TransientFailure`), and solely inside `src/pr/sourcery.rs` classifies the anchored 2,500-line OSS skip on line 1 of `output_summary` (for `completed` `skipped`/`neutral` runs only) or line 1 of a bot issue comment as `Ineligible { reason: "OPEN_SOURCE_LINE_LIMIT_EXCEEDED" }` so failover cascades with no cooldown. Other `failure`/`timed_out`/`action_required`/unrecognized `skipped`/`neutral` outcomes are ignored so a companion PR review (`commit_id == Some(receipt.sha)` → `Succeeded`) or timeout cascade settles cleanly. Normal `success`/`failure`/rate-limit payloads remain `UNVERIFIED` pending `M0.8`.
 
 ## 4. CLI Reference, Exit Codes & `--json` Envelope
 
@@ -114,7 +115,7 @@ Global flags: `--config <path>`, `--user-config <path>`, `--state-file <path>`, 
 
 | Subcommand | Flags | Milestone | Notes |
 | :--- | :--- | :---: | :--- |
-| `run` | `[--base <branch>] [--dry-run]` | M1A | Local cascade over `UserConfig` profiles (optional `[local].profiles` from `.secondchair.toml`). Default `--base`: `origin/HEAD` → `main` → `master` → exit `2`. |
+| `run` | `[--base <branch>] [--dry-run] [--fresh] [--instructions <path>...]` | M1A | Local cascade over `UserConfig` profiles (optional `[local].profiles` from `.secondchair.toml`). Default `--base`: `origin/HEAD` → `main` → `master` → exit `2`. `--fresh` and repeatable repo-relative `--instructions` apply strictly to `coderabbit-cli` (no `-c`/`--config` alias; exit `2` if no `coderabbit-cli` profile resolves, path is invalid/missing/non-regular/starts with `-`, or `profile.argv` already specifies `-c`/`--config`; exit `3` on symlink/escape; warns on fallback). |
 | `status` | *(no `--repo`)* | M1A | Reads `LocalState` (buckets, cooldowns, active reservations, `1h`/`7d`/monthly counts). |
 | `reset` | `[--bucket <id>] [--clear-reservations]` | M1A | Clears local cooldowns (and optionally stuck reservations) in `LocalState`. |
 | `status` | `--repo <owner/repo>` | M1B | Read-only `GET` of `SECONDCHAIR_STATE` + local native auto-review check. |
@@ -126,7 +127,7 @@ Global flags: `--config <path>`, `--user-config <path>`, `--state-file <path>`, 
 
 **Exit codes:** `0` success (including no-op, `AlreadyCompleted`, `Unconfirmed`, `Waiting`, `sync --check` clean, CI `dispatch` `AllExhausted` by default) · `1` runtime/conflict/`BudgetExceeded` · `2` usage/validation/unsupported backend/remote-write-outside-CI/local `GateFailed` · `3` overwrite or symlink refusal · `4` `sync --check` drift · `5` auth/permission (or all providers failed auth) · `6` all providers exhausted (`run`, or `dispatch --fail-on-exhausted`) · `7` all providers failed transiently (`run`).
 
-**`--json` envelope:** `stdout` is strictly a single JSON object `{ schema_version: 1, command, ok, timestamp, data, warnings, error }` (`data` serializes `DispatchReport` / `ReconcileOutcome` / `ReconcileBatchReport` / `LocalRunReport` / `StatusReport` / `ResetReport` / `SyncReport`); all `tracing` logs go to `stderr`.
+**`--json` envelope:** `stdout` is strictly a single JSON object `{ schema_version: 1, command, ok, timestamp, data, warnings, error }` (`data` serializes `DispatchReport` / `ReconcileOutcome` / `ReconcileBatchReport` / `LocalRunReport` / `StatusReport` / `ResetReport` / `SyncReport`); all `tracing` logs go to `stderr`. Under `schema_version = 1`, `LocalAttemptOutcome::FailedTransient` retains `has_partial_stdout` and adds optional `partial_stdout`, `partial_stdout_truncated`, `stderr`, and `stderr_truncated` fields (omitted when `None`/`false`); `RateLimited` never carries snippet fields, and human `stderr` renders indented snippet blocks (with `(truncated)` labels) only on `AllExhausted`/`AllFailed`.
 
 ## 5. Annotated `.github/workflows/secondchair.yml`
 
@@ -243,6 +244,6 @@ jobs:
 ## 6. `action.yml` Distribution & Verification
 
 * Composite action (`shell: bash`), zero `${{ ... }}` inside `run:` (all inputs passed via `env:`).
-* **Initial prebuilt targets (`v0.1.0`):** `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (expand to macOS after canary validation).
+* **Initial prebuilt targets (`v0.1.0`):** `action.yml` selects `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (expand `action.yml` to macOS after canary validation; `.github/workflows/release.yml` also builds `aarch64-apple-darwin` and `x86_64-apple-darwin` tarballs for Homebrew distribution).
 * **Integrity (immutable-release safe):** Because GitHub immutable releases cannot move a tag after adding a checksum commit, `action.yml` verifies downloaded tarballs using **`gh attestation verify`** bound to the expected `--repo`, `--signer-workflow`, and `--source-digest` (matching the pinned action ref). If `gh` is absent, `action.yml` **fails closed** unless `allow-unattested-checksum: "true"` (verifies against `SHA256SUMS` from a separate two-stage wrapper tag/commit) or `build-from-source: "true"` is passed.
 * **Source fallback:** Runs `cargo build --release --locked --target-dir "$RUNNER_TEMP/secondchair-target"` with **`working-directory: ${{ github.action_path }}`** so Cargo never reads `.cargo/config.toml` from `"$GITHUB_WORKSPACE"`.

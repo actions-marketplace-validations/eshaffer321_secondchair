@@ -17,6 +17,7 @@ secondchair/
 │   ├── main.rs                 # Thin entrypoint: tracing stderr init, clap parse, exit-code mapping
 │   ├── types.rs                # Validated newtypes (BucketId, ProviderName, ResetDay, RepoSlug, CommitSha, PrNumber) & enums
 │   ├── quota.rs                # Shared rolling 1h/7d & UTC reset_day math (checked arithmetic)
+│   ├── duration.rs             # Shared linear ASCII human-duration parser (24h clamp, no chrono)
 │   ├── error.rs                # Domain error taxonomy (thiserror) + ExitCode mapping
 │   ├── clock.rs                # Clock trait, SystemClock
 │   ├── env.rs                  # EnvLookup trait, OsEnv
@@ -43,11 +44,10 @@ secondchair/
 │   │   ├── dispatch.rs         # Durable Submitting -> trigger -> Pending/Unconfirmed/cascade
 │   │   ├── reconcile.rs        # Live PR check, declared-evidence fetch, disposition settlement
 │   │   ├── probe_helpers.rs    # Whole-second floor, anchored templates, same-endpoint ID tie-break
-│   │   ├── duration.rs         # Linear ASCII human-duration parser (24h clamp, no chrono)
 │   │   ├── coderabbit.rs       # (M1B) Comment-only trigger (@coderabbitai review)
 │   │   ├── greptile.rs         # (M1B) REST API v1 trigger + polling + billableCredits settlement
 │   │   ├── cubic.rs            # (M2 / v0.1.1) Comment-only trigger
-│   │   └── sourcery.rs         # (M2 / v0.1.1) Comment-only trigger + commit status
+│   │   └── sourcery.rs         # (M2 / v0.1.1) Comment-only trigger + check runs
 │   ├── compiler/               # (M3 / v0.2.0) Unconditional — no Cargo feature flag
 │   │   ├── mod.rs              # VendorConfigKind, vendor_config_kind(), plan_sync(), apply_sync()
 │   │   ├── lockfile.rs         # .secondchair/sync.lock SHA-256 manifest (staged writes, manifest-last, --prune)
@@ -172,7 +172,13 @@ pub enum LocalOutcome {
     /// Counts as a completed review; does NOT cascade to fallback.
     GateFailed { exit_code: i32, stdout: String, stderr: String, duration_ms: u64 },
     RateLimited { retry_after: Option<Duration>, scope: LimitScope, reason: String },
-    FailedTransient { reason: String, partial_stdout: Option<String> },
+    FailedTransient {
+        reason: String,
+        partial_stdout: Option<String>,
+        partial_stdout_truncated: bool,
+        stderr: Option<String>,
+        stderr_truncated: bool,
+    },
     FailedConfig { reason: String },
 }
 
