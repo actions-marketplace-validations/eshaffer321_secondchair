@@ -645,8 +645,66 @@ argv = [{fail}]
     assert_eq!(env["ok"], true);
     assert_eq!(env["data"]["action"], "completed");
     assert_eq!(env["data"]["stdout"], "review-ok base=main\n");
-    assert_eq!(env["data"]["stderr"], "child-stderr-note\n");
+    assert_eq!(env["data"]["stderr"], "");
     assert!(marker.exists());
+
+    // 2b. `--include-stderr` preserves child stderr in `--json` output on success.
+    let state_inc = dir.path().join("state-inc.json");
+    let ok_inc = bin()
+        .current_dir(&work)
+        .env(api_env_name, secret_val)
+        .env(passthrough_name, "pt-sentinel-value")
+        .args([
+            "--json",
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "--state-file",
+            state_inc.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+            "--include-stderr",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&ok_inc), 0);
+    let inc_env = parse_envelope(&ok_inc);
+    assert_eq!(inc_env["data"]["stdout"], "review-ok base=main\n");
+    assert_eq!(inc_env["data"]["stderr"], "child-stderr-note\n");
+
+    // 2c. When a successful run writes only to stderr (empty/whitespace stdout), keep stderr.
+    let stderr_only_script = write_script(
+        dir.path(),
+        "stderr-only.sh",
+        "printf '   \\n'\nprintf 'stderr-only-review\\n' >&2",
+    );
+    let stderr_only_cfg = dir.path().join("user-stderr-only.toml");
+    fs::write(
+        &stderr_only_cfg,
+        format!(
+            "schema_version = 1\ndefault_order = [\"so\"]\n[profiles.so]\nkind = \"command\"\nbucket = \"so\"\nargv = [{}]\n",
+            toml_path(&stderr_only_script)
+        ),
+    )
+    .unwrap();
+    let state_so = dir.path().join("state-so.json");
+    let ok_so = bin()
+        .current_dir(&work)
+        .args([
+            "--json",
+            "--user-config",
+            stderr_only_cfg.to_str().unwrap(),
+            "--state-file",
+            state_so.to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&ok_so), 0);
+    let so_env = parse_envelope(&ok_so);
+    assert_eq!(so_env["data"]["stderr"], "stderr-only-review\n");
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&ok.stdout),
@@ -2710,11 +2768,11 @@ enabled = true
     assert!(!String::from_utf8_lossy(&tone_out.stdout).contains(tone_sentinel));
     assert!(!String::from_utf8_lossy(&tone_out.stderr).contains(tone_sentinel));
 
-    // `coderabbit_schema_version = 3` exits 2.
+    // Unsupported `coderabbit_schema_version = 4` exits 2.
     let ver_dir = tempdir().unwrap();
     fs::write(
         ver_dir.path().join(".secondchair.toml"),
-        "schema_version = 1\n[sync]\ncoderabbit_schema_version = 3\n",
+        "schema_version = 1\n[sync]\ncoderabbit_schema_version = 4\n",
     )
     .unwrap();
     let ver_out = bin()
@@ -2726,6 +2784,24 @@ enabled = true
         exit_status_code(&ver_out),
         i32::from(exit_code::USAGE_OR_VALIDATION)
     );
+
+    // `coderabbit_schema_version = 3` succeeds and emits schema v3 YAML.
+    let v3_dir = tempdir().unwrap();
+    fs::write(
+        v3_dir.path().join(".secondchair.toml"),
+        "schema_version = 1\n[sync]\ncoderabbit_schema_version = 3\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit\"\n",
+    )
+    .unwrap();
+    let v3_out = bin()
+        .current_dir(v3_dir.path())
+        .args(["--json", "sync"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&v3_out), i32::from(exit_code::SUCCESS));
+    let v3_yaml = fs::read_to_string(v3_dir.path().join(".coderabbit.yaml")).unwrap();
+    assert!(v3_yaml.contains("schema.v3.json"));
+    assert!(v3_yaml.contains("version: 3\n"));
+    assert!(v3_yaml.contains("incremental_review: false\n"));
 
     // Symlinked `.secondchair.toml` exits 2; symlinked target exits 3 (even with `--force`/`--dry-run`).
     #[cfg(unix)]

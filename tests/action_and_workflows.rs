@@ -779,7 +779,14 @@ fn zero_expressions_inside_any_run_block_across_action_workflows_and_init() {
         let content = fs::read_to_string(&path).expect("read workflow");
         let label = path.file_name().unwrap().to_string_lossy();
         let count = assert_no_expressions_in_run_blocks(&label, &content);
-        assert!(count >= 1, "expected at least one `run:` block in {label}");
+        if label == "secondchair.yml" {
+            assert_eq!(
+                count, 0,
+                "secondchair.yml should delegate entirely to the composite action with zero `run:` blocks"
+            );
+        } else {
+            assert!(count >= 1, "expected at least one `run:` block in {label}");
+        }
     }
 
     // Check `secondchair init` workflow output for starter and custom configs.
@@ -838,10 +845,15 @@ fn action_yml_structure_and_init_input_contract() {
     .collect();
     assert_eq!(declared_inputs, expected_inputs);
 
-    // Verify the exact `with:` mapping emitted by `init` for `<owner>/secondchair@...`
+    // Verify the exact `with:` mapping emitted by `init` for `eshaffer321/secondchair@v<version>`
     // (both keys and exact token/event expressions) and confirm every key is declared.
     let starter = RepoConfig::from_toml_str(render_starter_repo_config()).unwrap();
     let starter_wf = render_workflow(&starter);
+    assert!(starter_wf.contains(&format!(
+        "uses: eshaffer321/secondchair@v{}",
+        env!("CARGO_PKG_VERSION")
+    )));
+    assert!(!starter_wf.contains("<owner>"));
     let mut in_action_with = false;
     let mut with_indent = 0usize;
     let mut seen_with = BTreeMap::new();
