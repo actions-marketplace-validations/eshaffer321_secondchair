@@ -8,37 +8,54 @@
 //!
 //! # Verified transport vs. provisional templates (M0.8)
 //!
-//! Live capture from `eshaffer321/itemize` PR #342 (`a23dc9a`, `2e8b7bc`;
-//! sanitized under `tests/fixtures/sourcery/`) verified that Sourcery reports
-//! on `check_runs` (`app.slug = "sourcery-ai"`, `name = "Sourcery review"`)
-//! with empty `commit_statuses`, and emits its 2,500-line OSS skip as
-//! `conclusion = "skipped"` with `output.title = "⏭️ Skipped"` and the skip
-//! template on line 1 of `output.summary` (and on line 1 of a one-time issue
-//! comment on `a23dc9a`, not re-posted on `2e8b7bc`).
+//! Live captures verified that Sourcery reports on `check_runs`
+//! (`app.slug = "sourcery-ai"`, `name = "Sourcery review"`) with empty
+//! `commit_statuses`, and emits both OSS skips as `conclusion = "skipped"` with
+//! `output.title = "⏭️ Skipped"` and the anchored skip template on line 1 of
+//! `output.summary`:
+//! - `eshaffer321/itemize` PR #342 (`a23dc9a`, `2e8b7bc`): per-PR 2,500-line OSS
+//!   limit (comment posted only on `a23dc9a`, not re-posted on `2e8b7bc`).
+//! - `eshaffer321/secondchair` PR #10 (`20587f4`): monthly 10,000-line OSS
+//!   allowance exhausted (check run + issue comment).
 //!
-//! Other `M0.8` outcomes (normal `success`, `failure`, and rate-limit / quota
-//! templates) remain `UNVERIFIED` in
+//! Other `M0.8` outcomes (normal `success`, `failure`, and rolling-window
+//! rate-limit templates) remain `UNVERIFIED` in
 //! `docs/design/05-adrs-and-open-questions.md` §3 and
-//! `docs/design/06-roadmap-and-verification.md` §1. All provisional quota
+//! `docs/design/06-roadmap-and-verification.md` §1. All provisional rate-limit
 //! templates emit [`LimitScope::RollingWindow`] with reason
 //! `"review_rate_limited"` to avoid risking a multi-week false
-//! [`LimitScope::BillingCycle`] lockout before exact monthly-limit wording is
+//! [`LimitScope::BillingCycle`] lockout before exact rolling-limit wording is
 //! captured.
 //!
-//! # Scoped OSS line-limit skip classification (ADR-013)
+//! # Scoped OSS skip classification (ADR-013, amended)
 //!
 //! Shared `probe_helpers::check_run_matched_header` never inspects
 //! `output_summary`. Solely inside this adapter, when
 //! `evaluate_comment_bot_check_run` returns `None`, `matches_check_run` passes,
 //! `status` is `"completed"`, and `conclusion` is `"skipped"` or `"neutral"`,
-//! line 1 of `output_summary` (or line 1 of a matching bot issue comment) is
-//! matched with a linear ASCII parser (no regex) strictly to emit
-//! [`AttemptDisposition::Ineligible`] with reason
-//! `"OPEN_SOURCE_LINE_LIMIT_EXCEEDED"` — never `QuotaDenied` or `Succeeded`.
+//! line 1 of `output_summary` (or line 1 of a matching bot issue comment when
+//! no Sourcery check run exists for `receipt.sha`) is matched with linear
+//! ASCII parsers (no regex) strictly for two verified templates:
+//! - Per-PR OSS line-limit skip → [`AttemptDisposition::Ineligible`] with
+//!   reason `"OPEN_SOURCE_LINE_LIMIT_EXCEEDED"` (no cooldown).
+//! - Monthly OSS allowance skip → anchored to the 1st of the next calendar
+//!   month UTC (`monthly_window_bounds(signal_ts, ResetDay::default())`) to
+//!   avoid both `reset_day != 1` overshoot and delayed-reconcile lockout into
+//!   the next fresh month. If `reset_at > truncate_seconds(evidence.captured_at)`,
+//!   emits [`AttemptDisposition::QuotaDenied`] with `scope: LimitScope::BillingCycle`,
+//!   `retry_after: Some(reset_at - captured_sec)`, and reason
+//!   `"OPEN_SOURCE_LIMIT_REACHED"`. If delayed reconciliation crosses
+//!   `reset_at`, emits [`AttemptDisposition::Ineligible`] with reason
+//!   `"OPEN_SOURCE_LIMIT_REACHED"` so the skipped PR cascades without setting a
+//!   stale billing-cycle breaker into the fresh month. (The captured `"or wait
+//!   until 1 January 2027."` string carries no timezone and is not parsed.)
+//!
+//! `output_summary` never emits `Succeeded` or `RollingWindow` rate limits.
 
 use std::fmt;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 
 use crate::duration::parse_human_duration;
 use crate::error::ValidationError;
@@ -53,7 +70,8 @@ use crate::pr::{
     ProbeVerdict, TriggerResult, evaluate_comment_bot_check_run, trigger_mention_comment,
     validate_single_line_field,
 };
-use crate::types::{LimitScope, ProviderKind, ProviderName, TriggerMode};
+use crate::quota::{monthly_window_bounds, truncate_seconds};
+use crate::types::{LimitScope, ProviderKind, ProviderName, ResetDay, TriggerMode};
 
 /// Default Sourcery manual-review mention command (`02 §4`, `04 §3.3`;
 /// provisional/`UNVERIFIED` pending `M0.8`).
@@ -73,6 +91,9 @@ pub const DEFAULT_SOURCERY_STATUS_CONTEXT: &str = "Sourcery review";
 
 /// Allowlisted `Ineligible` reason emitted for Sourcery's per-PR OSS line-limit skip.
 const OSS_LINE_LIMIT_EXCEEDED_REASON: &str = "OPEN_SOURCE_LINE_LIMIT_EXCEEDED";
+
+/// Allowlisted `BillingCycle` reason emitted for Sourcery's monthly OSS allowance skip.
+const OSS_LIMIT_REACHED_REASON: &str = "OPEN_SOURCE_LIMIT_REACHED";
 
 /// Provisional anchored check-run `name` / `output_title` prefixes for
 /// rate-limited or quota-exhausted Sourcery runs (`UNVERIFIED` pending `M0.8`).
@@ -121,30 +142,33 @@ fn is_ascii_grouped_number(s: &str) -> bool {
         && s.bytes().any(|b| b.is_ascii_digit())
 }
 
-/// Linear, regex-free matcher for Sourcery's anchored OSS line-limit skip line:
-/// `"Sorry @<handle>, your pull request changes <N> lines, which is over the Open Source limit of <M> lines."`
+/// Strips a leading `"Sorry @<handle>"` mention from `first_non_empty_line(text)`,
+/// validating that `<handle>` is non-empty and strictly ASCII graphic characters.
 ///
 /// Inspects only `first_non_empty_line(text)` trimmed of `\r`/whitespace so
 /// trailing links and subsequent `<!-- <agent_instructions> ... -->` lines are
 /// ignored and cannot spoof the verdict.
-fn matches_oss_line_limit_skip(text: &str) -> bool {
+fn strip_sorry_mention(text: &str) -> Option<&str> {
     const PREFIX: &str = "Sorry @";
-    const AFTER_HANDLE: &str = ", your pull request changes ";
+    let line = first_non_empty_line(text)?;
+    let rest = line.strip_prefix(PREFIX)?;
+    let (handle, after_handle) = rest.split_once(',')?;
+    if handle.is_empty() || !handle.bytes().all(|b| b.is_ascii_graphic()) {
+        return None;
+    }
+    Some(after_handle)
+}
+
+/// Linear, regex-free matcher for Sourcery's anchored per-PR OSS line-limit skip line:
+/// `"Sorry @<handle>, your pull request changes <N> lines, which is over the Open Source limit of <M> lines."`
+fn matches_oss_line_limit_skip(text: &str) -> bool {
+    const AFTER_HANDLE: &str = " your pull request changes ";
     const BETWEEN_COUNTS: &str = " lines, which is over the Open Source limit of ";
     const SUFFIX: &str = " lines.";
 
-    let Some(line) = first_non_empty_line(text) else {
+    let Some(rest) = strip_sorry_mention(text).and_then(|s| s.strip_prefix(AFTER_HANDLE)) else {
         return false;
     };
-    let Some(rest) = line.strip_prefix(PREFIX) else {
-        return false;
-    };
-    let Some((handle, rest)) = rest.split_once(AFTER_HANDLE) else {
-        return false;
-    };
-    if handle.is_empty() || !handle.bytes().all(|b| b.is_ascii_graphic()) {
-        return false;
-    }
     let Some((changed, rest)) = rest.split_once(BETWEEN_COUNTS) else {
         return false;
     };
@@ -155,6 +179,75 @@ fn matches_oss_line_limit_skip(text: &str) -> bool {
         return false;
     };
     is_ascii_grouped_number(limit)
+}
+
+/// Linear, regex-free matcher for Sourcery's anchored monthly OSS allowance skip line:
+/// `"Sorry @<handle>, Sourcery didn't review this pull request. You've used all <M> of your free open source reviewed lines for this month."`
+fn matches_oss_monthly_allowance_skip(text: &str) -> bool {
+    const AFTER_HANDLE: &str = " Sourcery didn't review this pull request. You've used all ";
+    const SUFFIX: &str = " of your free open source reviewed lines for this month.";
+
+    let Some(rest) = strip_sorry_mention(text).and_then(|s| s.strip_prefix(AFTER_HANDLE)) else {
+        return false;
+    };
+    let Some((allowance, _trailing)) = rest.split_once(SUFFIX) else {
+        return false;
+    };
+    is_ascii_grouped_number(allowance)
+}
+
+/// Computes the disposition for Sourcery's verified monthly OSS allowance skip
+/// anchored to the signal's calendar month (`1st of next month 00:00:00Z`).
+///
+/// Computing `retry_after` relative to `captured_at` avoids two failure modes
+/// that `retry_after: None` would hit:
+/// 1. A non-`1` operator `reset_day` (e.g. `15`) extending the breaker past the
+///    1st of the next month when Sourcery's free OSS allowance resets.
+/// 2. A delayed reconcile crossing `00:00:00Z` on the 1st computing next
+///    month's cycle from `now_sec` and falsely locking Sourcery out for an
+///    entire fresh month.
+fn monthly_allowance_disposition(
+    signal_ts: DateTime<Utc>,
+    captured_at: DateTime<Utc>,
+) -> AttemptDisposition {
+    let captured_sec = truncate_seconds(captured_at);
+    let Some((_, reset_at)) = monthly_window_bounds(signal_ts, ResetDay::default()) else {
+        return AttemptDisposition::QuotaDenied {
+            retry_after: None,
+            scope: LimitScope::BillingCycle,
+            reason: OSS_LIMIT_REACHED_REASON.to_owned(),
+        };
+    };
+    if reset_at > captured_sec {
+        AttemptDisposition::QuotaDenied {
+            retry_after: (reset_at - captured_sec).to_std().ok(),
+            scope: LimitScope::BillingCycle,
+            reason: OSS_LIMIT_REACHED_REASON.to_owned(),
+        }
+    } else {
+        // Delayed reconcile crossed the reset boundary: release the reservation
+        // and cascade the skipped PR without locking out the fresh month.
+        AttemptDisposition::Ineligible {
+            reason: OSS_LIMIT_REACHED_REASON.to_owned(),
+        }
+    }
+}
+
+/// Classifies Sourcery's two verified line-1 OSS skip templates.
+fn classify_oss_skip(
+    text: &str,
+    signal_ts: DateTime<Utc>,
+    captured_at: DateTime<Utc>,
+) -> Option<AttemptDisposition> {
+    if matches_oss_line_limit_skip(text) {
+        Some(AttemptDisposition::Ineligible {
+            reason: OSS_LINE_LIMIT_EXCEEDED_REASON.to_owned(),
+        })
+    } else if matches_oss_monthly_allowance_skip(text) {
+        Some(monthly_allowance_disposition(signal_ts, captured_at))
+    } else {
+        None
+    }
 }
 
 /// Struct-driven configuration for [`SourceryAdapter`] (`02 §4`, `04 §3.3`).
@@ -313,20 +406,23 @@ impl PrAdapter for SourceryAdapter {
                         && run.conclusion.as_deref().is_some_and(|c| {
                             c.eq_ignore_ascii_case("skipped") || c.eq_ignore_ascii_case("neutral")
                         })
-                        && run
-                            .output_summary
-                            .as_deref()
-                            .is_some_and(matches_oss_line_limit_skip)
+                        && let Some(signal_ts) = Some(check_run_signal_timestamp(run))
+                        && let Some(disposition) = run.output_summary.as_deref().and_then(|s| {
+                            classify_oss_skip(
+                                s,
+                                signal_ts.unwrap_or(receipt.dispatched_at),
+                                evidence.captured_at,
+                            )
+                        })
                     {
                         // Scoped strictly to Sourcery `completed` `skipped`/`neutral`
-                        // runs: never emits `QuotaDenied` or `Succeeded` from `output_summary`.
+                        // runs and the two verified OSS templates: never emits
+                        // `Succeeded` or `RollingWindow` rate limits from `output_summary`.
                         signals.push(RankedSignal {
                             source: SignalSource::CheckRun,
                             id: run.id,
-                            timestamp: check_run_signal_timestamp(run),
-                            verdict: ProbeVerdict::Resolved(AttemptDisposition::Ineligible {
-                                reason: OSS_LINE_LIMIT_EXCEEDED_REASON.to_owned(),
-                            }),
+                            timestamp: signal_ts,
+                            verdict: ProbeVerdict::Resolved(disposition),
                         });
                     }
                 }
@@ -352,7 +448,11 @@ impl PrAdapter for SourceryAdapter {
                             reason: "review_rate_limited".to_owned(),
                         }),
                     });
-                } else if !has_matching_check_run && matches_oss_line_limit_skip(&comment.body) {
+                } else if !has_matching_check_run
+                    && let Some(comment_ts) = Some(comment_signal_timestamp(comment))
+                    && let Some(disposition) =
+                        classify_oss_skip(&comment.body, comment_ts, evidence.captured_at)
+                {
                     // Fallback only when no Sourcery check run exists for `receipt.sha`
                     // (issue comments carry no SHA, so SHA-bound check runs stay
                     // authoritative whenever present). Residual caveat: a late skip
@@ -361,10 +461,8 @@ impl PrAdapter for SourceryAdapter {
                     signals.push(RankedSignal {
                         source: SignalSource::IssueComment,
                         id: comment.id,
-                        timestamp: Some(comment_signal_timestamp(comment)),
-                        verdict: ProbeVerdict::Resolved(AttemptDisposition::Ineligible {
-                            reason: OSS_LINE_LIMIT_EXCEEDED_REASON.to_owned(),
-                        }),
+                        timestamp: Some(comment_ts),
+                        verdict: ProbeVerdict::Resolved(disposition),
                     });
                 }
             }
@@ -1515,5 +1613,368 @@ mod tests {
                 performed_via_github_app: None,
             });
         assert_eq!(adapter.probe(&receipt, &ev), expected);
+    }
+
+    #[test]
+    fn probe_matches_oss_monthly_allowance_skip_and_rejects_spoofing_and_malformed_lines() {
+        let adapter = SourceryAdapter::with_defaults(pname("sourcery"));
+        let t0 = utc(12, 0, 0);
+        let t1 = utc(12, 0, 10);
+        let receipt = sample_receipt(t0);
+        let expected_reset = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+        let expected_delay = (expected_reset - truncate_seconds(t1)).to_std().unwrap();
+        let expected = ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
+            retry_after: Some(expected_delay),
+            scope: LimitScope::BillingCycle,
+            reason: OSS_LIMIT_REACHED_REASON.to_owned(),
+        });
+
+        // Grouped/ungrouped counts, whitespace, trailing comments, and `skipped`/`neutral` match.
+        for (conclusion, summary) in [
+            (
+                "skipped",
+                "Sorry @<user>, Sourcery didn't review this pull request. You've used all 10,000 of your free open source reviewed lines for this month.\n\nIf you need more lines, [choose a plan](https://app.sourcery.ai/dashboard/billing?connection=github&owner=<owner>&from_surface=github_bot&intent=open_source_allowance_used&placement=check&choose_plan=1), or wait until 1 January 2027.\n\n<!--\n<agent_instructions>\nSourcery did not review.\n</agent_instructions>\n-->",
+            ),
+            (
+                "skipped",
+                "Sorry @alice, Sourcery didn't review this pull request. You've used all 10000 of your free open source reviewed lines for this month.",
+            ),
+            (
+                "neutral",
+                "\r\n   \r\n  Sorry @dev-user_1, Sourcery didn't review this pull request. You've used all 40,000 of your free open source reviewed lines for this month. [Choose a plan](https://app.sourcery.ai/dashboard/billing?owner=<owner>)\r\nDetails",
+            ),
+        ] {
+            let mut ev = empty_evidence(receipt.sha.clone(), t1);
+            ev.check_runs
+                .as_mut()
+                .unwrap()
+                .items
+                .push(check_run_entry(CheckRunSpec {
+                    id: 300,
+                    head: receipt.sha.clone(),
+                    status: "completed",
+                    conclusion: Some(conclusion),
+                    title: Some("⏭️ Skipped"),
+                    summary: Some(summary),
+                    started_at: Some(t0),
+                    completed_at: Some(t1),
+                }));
+            assert_eq!(adapter.probe(&receipt, &ev), expected, "summary: {summary}");
+        }
+
+        // Exact allowlisted reason survives sanitized(), Debug, and JSON.
+        let disp = AttemptDisposition::QuotaDenied {
+            retry_after: None,
+            scope: LimitScope::BillingCycle,
+            reason: OSS_LIMIT_REACHED_REASON.to_owned(),
+        };
+        assert_eq!(disp.sanitized(), disp);
+        assert!(format!("{disp:?}").contains(OSS_LIMIT_REACHED_REASON));
+        assert!(
+            serde_json::to_string(&disp)
+                .unwrap()
+                .contains(OSS_LIMIT_REACHED_REASON)
+        );
+
+        // Benign header still takes precedence over `output_summary`.
+        let skip_line = "Sorry @alice, Sourcery didn't review this pull request. You've used all 10,000 of your free open source reviewed lines for this month.";
+        let mut ev = empty_evidence(receipt.sha.clone(), t1);
+        ev.check_runs
+            .as_mut()
+            .unwrap()
+            .items
+            .push(check_run_entry(CheckRunSpec {
+                id: 301,
+                head: receipt.sha.clone(),
+                status: "completed",
+                conclusion: Some("skipped"),
+                title: Some("Review skipped: no reviewable files"),
+                summary: Some(skip_line),
+                started_at: Some(t0),
+                completed_at: Some(t1),
+            }));
+        assert_eq!(
+            adapter.probe(&receipt, &ev),
+            ProbeVerdict::Resolved(AttemptDisposition::NoOp {
+                reason: "no_op".to_owned(),
+            })
+        );
+
+        // `success` and `failure` never classify `output_summary` as `QuotaDenied`.
+        let mut ev = empty_evidence(receipt.sha.clone(), t1);
+        ev.check_runs
+            .as_mut()
+            .unwrap()
+            .items
+            .push(check_run_entry(CheckRunSpec {
+                id: 302,
+                head: receipt.sha.clone(),
+                status: "completed",
+                conclusion: Some("success"),
+                title: Some("Review completed"),
+                summary: Some(skip_line),
+                started_at: Some(t0),
+                completed_at: Some(t1),
+            }));
+        assert_eq!(
+            adapter.probe(&receipt, &ev),
+            ProbeVerdict::Resolved(AttemptDisposition::Succeeded {
+                evidence: "check_run_success".to_owned(),
+                billable_credits: None,
+            })
+        );
+
+        let mut ev = empty_evidence(receipt.sha.clone(), t1);
+        ev.check_runs
+            .as_mut()
+            .unwrap()
+            .items
+            .push(check_run_entry(CheckRunSpec {
+                id: 303,
+                head: receipt.sha.clone(),
+                status: "completed",
+                conclusion: Some("failure"),
+                title: Some("⏭️ Skipped"),
+                summary: Some(skip_line),
+                started_at: Some(t0),
+                completed_at: Some(t1),
+            }));
+        assert_eq!(adapter.probe(&receipt, &ev), ProbeVerdict::Waiting);
+
+        // Wrong app.slug, app: None, wrong name, and wrong SHA are rejected.
+        for bad_run in [
+            GhCheckRun {
+                app: Some(GhApp {
+                    id: 999,
+                    slug: "evil-app".to_owned(),
+                }),
+                ..check_run_entry(CheckRunSpec {
+                    id: 304,
+                    head: receipt.sha.clone(),
+                    status: "completed",
+                    conclusion: Some("skipped"),
+                    title: Some("⏭️ Skipped"),
+                    summary: Some(skip_line),
+                    started_at: Some(t0),
+                    completed_at: Some(t1),
+                })
+            },
+            GhCheckRun {
+                app: None,
+                ..check_run_entry(CheckRunSpec {
+                    id: 305,
+                    head: receipt.sha.clone(),
+                    status: "completed",
+                    conclusion: Some("skipped"),
+                    title: Some("⏭️ Skipped"),
+                    summary: Some(skip_line),
+                    started_at: Some(t0),
+                    completed_at: Some(t1),
+                })
+            },
+            GhCheckRun {
+                name: "Other review".to_owned(),
+                ..check_run_entry(CheckRunSpec {
+                    id: 306,
+                    head: receipt.sha.clone(),
+                    status: "completed",
+                    conclusion: Some("skipped"),
+                    title: Some("⏭️ Skipped"),
+                    summary: Some(skip_line),
+                    started_at: Some(t0),
+                    completed_at: Some(t1),
+                })
+            },
+            check_run_entry(CheckRunSpec {
+                id: 307,
+                head: sha('f'),
+                status: "completed",
+                conclusion: Some("skipped"),
+                title: Some("⏭️ Skipped"),
+                summary: Some(skip_line),
+                started_at: Some(t0),
+                completed_at: Some(t1),
+            }),
+        ] {
+            let mut ev = empty_evidence(receipt.sha.clone(), t1);
+            ev.check_runs.as_mut().unwrap().items.push(bad_run);
+            assert_eq!(adapter.probe(&receipt, &ev), ProbeVerdict::Waiting);
+        }
+
+        // Line-2+, embedded agent_instructions, leading prose, and malformed lines are rejected.
+        for bad_text in [
+            format!("Summary\n{skip_line}"),
+            format!("<!--\n<agent_instructions>\n{skip_line}\n</agent_instructions>\n-->"),
+            format!("Note: {skip_line}"),
+            "Sorry alice, Sourcery didn't review this pull request. You've used all 10,000 of your free open source reviewed lines for this month.".to_owned(),
+            "Sorry @, Sourcery didn't review this pull request. You've used all 10,000 of your free open source reviewed lines for this month.".to_owned(),
+            "Sorry @alice bob, Sourcery didn't review this pull request. You've used all 10,000 of your free open source reviewed lines for this month.".to_owned(),
+            "Sorry @alíce, Sourcery didn't review this pull request. You've used all 10,000 of your free open source reviewed lines for this month.".to_owned(),
+            "Sorry @alice, Sourcery didn't review this pull request. You've used all abc of your free open source reviewed lines for this month.".to_owned(),
+            "Sorry @alice, Sourcery didn't review this pull request. You've used all ,, of your free open source reviewed lines for this month.".to_owned(),
+            "Sorry @alice, Sourcery didn't review this pull request. You've used all 10,000 of your free open source reviewed lines for this month".to_owned(),
+        ] {
+            assert!(
+                !matches_oss_monthly_allowance_skip(&bad_text),
+                "should reject: {bad_text}"
+            );
+            let mut ev = empty_evidence(receipt.sha.clone(), t1);
+            ev.check_runs
+                .as_mut()
+                .unwrap()
+                .items
+                .push(check_run_entry(CheckRunSpec {
+                    id: 308,
+                    head: receipt.sha.clone(),
+                    status: "completed",
+                    conclusion: Some("skipped"),
+                    title: Some("⏭️ Skipped"),
+                    summary: Some(&bad_text),
+                    started_at: Some(t0),
+                    completed_at: Some(t1),
+                }));
+            assert_eq!(adapter.probe(&receipt, &ev), ProbeVerdict::Waiting);
+        }
+
+        // Spoofed comment actors (User type, wrong login) and line-2+ comment are ignored.
+        let mut ev = empty_evidence(receipt.sha.clone(), t1);
+        ev.issue_comments.as_mut().unwrap().items.extend([
+            GhIssueComment {
+                id: 401,
+                body: skip_line.to_owned(),
+                created_at: t1,
+                updated_at: t1,
+                user: Some(GhActor {
+                    id: 1,
+                    login: DEFAULT_SOURCERY_BOT_LOGIN.to_owned(),
+                    user_type: "User".to_owned(),
+                }),
+                performed_via_github_app: None,
+            },
+            GhIssueComment {
+                id: 402,
+                body: skip_line.to_owned(),
+                created_at: t1,
+                updated_at: t1,
+                user: Some(bot_actor("evil[bot]")),
+                performed_via_github_app: None,
+            },
+            GhIssueComment {
+                id: 403,
+                body: format!("Intro\n{skip_line}"),
+                created_at: t1,
+                updated_at: t1,
+                user: Some(bot_actor(DEFAULT_SOURCERY_BOT_LOGIN)),
+                performed_via_github_app: None,
+            },
+        ]);
+        assert_eq!(adapter.probe(&receipt, &ev), ProbeVerdict::Waiting);
+
+        // Authentic bot comment matches when no check run exists for `receipt.sha`.
+        let mut ev = empty_evidence(receipt.sha.clone(), t1);
+        ev.issue_comments
+            .as_mut()
+            .unwrap()
+            .items
+            .push(GhIssueComment {
+                id: 404,
+                body: skip_line.to_owned(),
+                created_at: t1,
+                updated_at: t1,
+                user: Some(bot_actor(DEFAULT_SOURCERY_BOT_LOGIN)),
+                performed_via_github_app: None,
+            });
+        assert_eq!(adapter.probe(&receipt, &ev), expected);
+
+        // Same authentic comment is ignored when a matching check run exists for `receipt.sha`.
+        ev.check_runs
+            .as_mut()
+            .unwrap()
+            .items
+            .push(check_run_entry(CheckRunSpec {
+                id: 405,
+                head: receipt.sha.clone(),
+                status: "in_progress",
+                conclusion: None,
+                title: Some("Reviewing"),
+                summary: None,
+                started_at: Some(t1),
+                completed_at: None,
+            }));
+        assert_eq!(
+            adapter.probe(&receipt, &ev),
+            ProbeVerdict::InProgress {
+                evidence: "check_run_in_progress".to_owned(),
+            }
+        );
+
+        // Delayed reconcile crossing the 1st-of-month boundary returns Ineligible
+        // with the exact allowlisted reason (no stale February lockout).
+        let dec_31_2356 = Utc.with_ymd_and_hms(2026, 12, 31, 23, 56, 0).unwrap();
+        let jan_01_0000 = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+        let jan_01_0005 = Utc.with_ymd_and_hms(2027, 1, 1, 0, 5, 0).unwrap();
+        let dec_31_2359 = Utc.with_ymd_and_hms(2026, 12, 31, 23, 59, 59).unwrap();
+        let expected_ineligible = ProbeVerdict::Resolved(AttemptDisposition::Ineligible {
+            reason: OSS_LIMIT_REACHED_REASON.to_owned(),
+        });
+        let delayed_disp = AttemptDisposition::Ineligible {
+            reason: OSS_LIMIT_REACHED_REASON.to_owned(),
+        };
+        assert_eq!(delayed_disp.sanitized(), delayed_disp);
+        assert!(format!("{delayed_disp:?}").contains(OSS_LIMIT_REACHED_REASON));
+        assert!(
+            serde_json::to_string(&delayed_disp)
+                .unwrap()
+                .contains(OSS_LIMIT_REACHED_REASON)
+        );
+
+        for (signal_ts, captured_at, want) in [
+            (
+                dec_31_2356,
+                dec_31_2359,
+                ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
+                    retry_after: Some(Duration::from_secs(1)),
+                    scope: LimitScope::BillingCycle,
+                    reason: OSS_LIMIT_REACHED_REASON.to_owned(),
+                }),
+            ),
+            (dec_31_2356, jan_01_0000, expected_ineligible.clone()),
+            (dec_31_2356, jan_01_0005, expected_ineligible.clone()),
+        ] {
+            let dec_receipt =
+                sample_receipt(Utc.with_ymd_and_hms(2026, 12, 31, 23, 55, 0).unwrap());
+            let mut ev = empty_evidence(dec_receipt.sha.clone(), captured_at);
+            ev.check_runs
+                .as_mut()
+                .unwrap()
+                .items
+                .push(check_run_entry(CheckRunSpec {
+                    id: 406,
+                    head: dec_receipt.sha.clone(),
+                    status: "completed",
+                    conclusion: Some("skipped"),
+                    title: Some("⏭️ Skipped"),
+                    summary: Some(skip_line),
+                    started_at: Some(signal_ts),
+                    completed_at: Some(signal_ts),
+                }));
+            assert_eq!(adapter.probe(&dec_receipt, &ev), want);
+        }
+
+        let dec_receipt = sample_receipt(Utc.with_ymd_and_hms(2026, 12, 31, 23, 55, 0).unwrap());
+        let mut ev = empty_evidence(dec_receipt.sha.clone(), jan_01_0005);
+        ev.issue_comments
+            .as_mut()
+            .unwrap()
+            .items
+            .push(GhIssueComment {
+                id: 407,
+                body: skip_line.to_owned(),
+                created_at: dec_31_2356,
+                updated_at: dec_31_2356,
+                user: Some(bot_actor(DEFAULT_SOURCERY_BOT_LOGIN)),
+                performed_via_github_app: None,
+            });
+        assert_eq!(adapter.probe(&dec_receipt, &ev), expected_ineligible);
     }
 }
