@@ -12,6 +12,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `se
 - Capture remaining live `M0.8` `cubic` and Sourcery (`success`/`failure`/rolling-window rate-limit) fixtures (before tagging `v0.1.1`), calibrate defaults and anchored rate-limit / benign-noop templates in `src/pr/cubic.rs` and `src/pr/sourcery.rs`, verify whether Sourcery ever reports rolling rate limits via `conclusion = "success"` or under a distinct check `name`, add `cubic.yaml` native auto-review detection (`reviews.enabled: false`) and the Sourcery dashboard auto-review reminder in `src/config/detect.rs`, and keep `.sourcery.yaml` config compilation in Milestone 3. *(Per-PR 2,500-line OSS skip verified via PR #342 / issue #1; monthly 10,000-line OSS allowance skip verified via PR #10 / issue #11.)*
 - Optional follow-up: wire automated `eshaffer321/homebrew-tap` formula updates in `.github/workflows/release.yml` using a user-created fine-grained PAT (`HOMEBREW_TAP_GITHUB_TOKEN` with `Contents: read and write` on that tap).
 
+## [0.1.0-alpha.5] - 2026-12-23
+
+### Fixed
+- **CodeRabbit live in-place rate-limit comment parsing (`M0.2`, PR #17):** Captured the sanitized live rate-limit payload (`tests/fixtures/coderabbit/pr17_a6cd368_issue_comments.json`) showing `coderabbitai[bot]` edits its placeholder comment in place (`created_at < dispatched_at < updated_at`) with `<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->`, `> [!WARNING]` / `> ## Review limit reached`, and `> **Next included review available in <duration>.**` while leaving the `CodeRabbit` check run at `skipped`. Added anchored top-block parsing and wait-duration extraction in `src/pr/coderabbit.rs`, requiring a matching `Run configuration` commit SHA when accepting in-place edits (`created_at < dispatched_at`).
+- **Reconcile cascade exhaustion diagnostics (`src/cli/output.rs`):** Printed sanitized per-provider skip/rejection reasons under `cascade -> all exhausted` and `cascade -> dry-run all exhausted` (reusing `write_skipped_providers`).
+
 ## [0.1.0-alpha.4] - 2026-12-22
 
 ### Fixed

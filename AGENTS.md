@@ -15,7 +15,7 @@ Cargo.toml                  # edition = "2024", rust-version = "1.89", [lints]; 
 clippy.toml                 # disallows std::collections::{HashMap,HashSet}
 deny.toml                   # (1B.6) Minimal cargo-deny policy (advisories, SPDX license allowlist, private.ignore = true, wildcards/sources)
 action.yml                  # (1B.6) Composite GitHub Action (`shell: bash`, zero `${{` in `run:`, musl download + `gh attestation verify`, archive safety, `github.action_path` source fallback, event routing)
-CHANGELOG.md                # (1B.6) Release changelog (`[Unreleased]` draft `v0.1.0` pending canary; `v0.1.0-alpha.4`, `v0.1.0-alpha.3`, `v0.1.0-alpha.2`, `v0.1.0-alpha.1`)
+CHANGELOG.md                # (1B.6) Release changelog (`[Unreleased]` draft `v0.1.0` pending canary; `v0.1.0-alpha.5`, `v0.1.0-alpha.4`, `v0.1.0-alpha.3`, `v0.1.0-alpha.2`, `v0.1.0-alpha.1`)
 .github/workflows/
   ci.yml                    # (1B.6) CI gates (push main, all PRs, workflow_dispatch): fmt, clippy, test, MSRV 1.89 check, cargo deny --locked check
   release.yml               # (1B.6) `v*` tag workflow: static Linux x86_64/aarch64 musl (`ldd` check) + native macOS aarch64/x86_64 (`otool -L` + `--version` smoke-run), SHA256SUMS, `actions/attest-build-provenance@v4`, draft-then-publish immutable GitHub Release, optional `HOMEBREW_TAP_GITHUB_TOKEN`-gated `update-homebrew-tap` job
@@ -48,7 +48,7 @@ src/
     transitions.rs          # Pure, deterministic transition functions covering all 01 §4 rows, resets, adoption, & dry_run
     github_var.rs           # (1B.2) `GithubActionsVarStore` (REST-only, AtomicBool existence tracking, pre-write `PrState::validate`) & `GITHUB_ACTIONS=true` exclusive-CI-writer guard
     probe_helpers.rs        # (1B.2) Whole-second truncation, authenticity/temporal/baseline filters, two-phase same-endpoint ID then cross-endpoint precedence, anchored template matchers
-    coderabbit.rs           # (1B.3) Comment-only CodeRabbit `PrAdapter` (provisional M0.3 anchored templates, passing rate-limited check precedence)
+    coderabbit.rs           # (1B.3) Comment-only CodeRabbit `PrAdapter` (verified PR #17 M0.2 in-place rate-limit comment + fixture; other M0.1–M0.3 templates provisional)
     cubic.rs                # (2.1) Comment-only cubic `PrAdapter` (provisional/`UNVERIFIED` M0.8 defaults & anchored templates, passing rate-limited check precedence, redacted `Debug`)
     sourcery.rs             # (2.2) Comment-only sourcery `PrAdapter` (`check_runs` without `commit_statuses`, verified PR #342 per-PR `Ineligible` & PR #10 monthly `BillingCycle` OSS skips, normal/rolling rate-limit M0.8 templates provisional, redacted `Debug`)
     greptile.rs             # (1B.4) REST API v1 Greptile `PrAdapter` (provisional M0.3 repo lookup, structured 403 decoding, & FAILED quota templates; `billableCredits` & `headCommitKey`)
