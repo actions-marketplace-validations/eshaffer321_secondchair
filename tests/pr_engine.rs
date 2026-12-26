@@ -25,7 +25,7 @@ use secondchair::github::client::{
     GitHubClientConfig, GitHubReadHttpClient, GitHubWriteHttpClient, build_default_http_client,
 };
 use secondchair::github::{
-    GhActor, GhAuthenticatedUser, GhIssueComment, GhPullRequest, MAX_MARKER_ATTEMPT,
+    GhActor, GhApp, GhAuthenticatedUser, GhIssueComment, GhPullRequest, MAX_MARKER_ATTEMPT,
     MarkerTrustPolicy, append_marker,
 };
 use secondchair::pr::coderabbit::{CodeRabbitAdapter, CodeRabbitConfig};
