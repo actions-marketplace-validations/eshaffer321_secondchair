@@ -761,7 +761,7 @@ reset_day = 1
                 ..
             },
             ..
-        } if provider == &pname("coderabbit") && d == Duration::from_secs(900)
+        } if provider == &pname("coderabbit") && d == Duration::from_secs(895)
     ));
     assert!(matches!(
         r1.cascade,
@@ -2521,5 +2521,281 @@ reset_day = 1
     assert_eq!(
         sourcery_state.exhausted_reason.as_deref(),
         Some(OSS_LIMIT_REACHED_REASON)
+    );
+}
+
+#[test]
+fn sourcery_probe_subtracts_elapsed_retry_after_for_comments_and_check_runs() {
+    let adapter = SourceryAdapter::with_defaults(pname("sourcery"));
+    let t0 = utc(14, 0, 0);
+    let signal_ts = utc(14, 0, 10);
+    let after_5m = utc(14, 5, 10);
+    let after_42m = utc(14, 42, 10);
+    let head = sha('e');
+    let receipt = secondchair::pr::state::PendingReceipt {
+        attempt_id: format_attempt_id(pr(21), &head, 1),
+        pr_number: pr(21),
+        sha: head.clone(),
+        provider: pname("sourcery"),
+        provider_kind: ProviderKind::Sourcery,
+        trigger_mode: TriggerMode::Comment,
+        attempt: 1,
+        status: AttemptStatus::Pending,
+        pr_author: "dev".to_owned(),
+        dispatched_at: t0,
+        first_in_progress_at: None,
+        trigger_comment_id: Some(10),
+        baseline_check_run_id: None,
+        baseline_status_id: None,
+        baseline_review_id: None,
+        remote_review_id: None,
+        charged_window_start: None,
+        charged_credits: 0,
+        reservation_settled: false,
+    };
+
+    let make_comment_ev = |captured_at| secondchair::pr::PrEvidence {
+        repo: repo(),
+        pr_number: pr(21),
+        head_sha: head.clone(),
+        captured_at,
+        issue_comments: Some(secondchair::pr::PagedResult {
+            items: vec![secondchair::github::GhIssueComment {
+                id: 50,
+                body: "Review rate limited — retry in 12 minutes.".to_owned(),
+                created_at: signal_ts,
+                updated_at: signal_ts,
+                user: Some(secondchair::github::GhActor {
+                    id: 58_596_630,
+                    login: DEFAULT_SOURCERY_BOT_LOGIN.to_owned(),
+                    user_type: "Bot".to_owned(),
+                }),
+                performed_via_github_app: None,
+            }],
+            truncated: false,
+        }),
+        reviews: Some(secondchair::pr::PagedResult {
+            items: Vec::new(),
+            truncated: false,
+        }),
+        check_runs: Some(secondchair::pr::PagedResult {
+            items: Vec::new(),
+            truncated: false,
+        }),
+        commit_statuses: None,
+        remote_poll: secondchair::pr::RemotePollState::NotRequested,
+    };
+
+    let make_check_ev = |captured_at| secondchair::pr::PrEvidence {
+        repo: repo(),
+        pr_number: pr(21),
+        head_sha: head.clone(),
+        captured_at,
+        issue_comments: Some(secondchair::pr::PagedResult {
+            items: Vec::new(),
+            truncated: false,
+        }),
+        reviews: Some(secondchair::pr::PagedResult {
+            items: Vec::new(),
+            truncated: false,
+        }),
+        check_runs: Some(secondchair::pr::PagedResult {
+            items: vec![secondchair::github::GhCheckRun {
+                id: 60,
+                name: DEFAULT_SOURCERY_CHECK_NAME.to_owned(),
+                head_sha: head.clone(),
+                status: "completed".to_owned(),
+                conclusion: Some("success".to_owned()),
+                started_at: Some(t0),
+                completed_at: Some(signal_ts),
+                output_title: Some("Review rate limited — retry in 12 minutes".to_owned()),
+                output_summary: None,
+                app: Some(secondchair::github::GhApp {
+                    id: 48_477,
+                    slug: DEFAULT_SOURCERY_APP_SLUG.to_owned(),
+                }),
+            }],
+            truncated: false,
+        }),
+        commit_statuses: None,
+        remote_poll: secondchair::pr::RemotePollState::NotRequested,
+    };
+
+    for (label, ev_5m, ev_42m) in [
+        (
+            "comment",
+            make_comment_ev(after_5m),
+            make_comment_ev(after_42m),
+        ),
+        (
+            "check_run",
+            make_check_ev(after_5m),
+            make_check_ev(after_42m),
+        ),
+    ] {
+        assert_eq!(
+            adapter.probe(&receipt, &ev_5m),
+            ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
+                retry_after: Some(Duration::from_secs(7 * 60)),
+                scope: LimitScope::RollingWindow,
+                reason: "review_rate_limited".to_owned(),
+            }),
+            "{label} at +5m"
+        );
+        assert_eq!(
+            adapter.probe(&receipt, &ev_42m),
+            ProbeVerdict::Resolved(AttemptDisposition::Ineligible {
+                reason: "review_rate_limited".to_owned(),
+            }),
+            "{label} at +42m"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sourcery_monthly_skip_dec31_dispatch_jan1_check_run_does_not_lock_january() {
+    let head_pr10: CommitSha = PR10_SHA_205.parse().unwrap();
+    let dec_31_2345 = parse_ts("2026-12-31T23:45:00Z");
+    let jan_01_0005 = parse_ts("2027-01-01T00:05:00Z");
+    let clock = StepClock::new(jan_01_0005);
+
+    let mut initial = PrState::empty_for_repo(REPO_ID, dec_31_2345);
+    initial.revision = 1;
+    initial.pending_dispatches.insert(
+        pr(10),
+        PendingReceipt {
+            attempt_id: format_attempt_id(pr(10), &head_pr10, 1),
+            pr_number: pr(10),
+            sha: head_pr10.clone(),
+            provider: pname("sourcery"),
+            provider_kind: ProviderKind::Sourcery,
+            trigger_mode: TriggerMode::Comment,
+            attempt: 1,
+            status: AttemptStatus::Pending,
+            pr_author: "octocat".to_owned(),
+            dispatched_at: dec_31_2345,
+            first_in_progress_at: None,
+            trigger_comment_id: Some(600),
+            baseline_check_run_id: None,
+            baseline_status_id: None,
+            baseline_review_id: None,
+            remote_review_id: None,
+            charged_window_start: None,
+            charged_credits: 0,
+            reservation_settled: false,
+        },
+    );
+    initial.attempt_ledger.push(AttemptLedgerEntry {
+        pr_number: pr(10),
+        sha: head_pr10.clone(),
+        last_attempt: 1,
+        attempted_providers: vec![pname("sourcery")],
+        completed_provider: None,
+        terminal_state: None,
+        exhausted_notified: false,
+        updated_at: dec_31_2345,
+    });
+
+    let gh = MockServer::start().await;
+    let vars = VarBackend::new(Some(&initial));
+    vars.mount(&gh).await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/secondchair/pulls/10"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pr_json(10, &head_pr10, "octocat")))
+        .mount(&gh)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 1,
+            "login": "secondchair-bot",
+            "type": "User"
+        })))
+        .expect(1)
+        .mount(&gh)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/secondchair/issues/10/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        // 1: reconcile evidence, 2: post-settlement cascade marker scan.
+        .expect(2)
+        .mount(&gh)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/secondchair/pulls/10/reviews"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(1)
+        .mount(&gh)
+        .await;
+
+    // Check run started/completed after UTC midnight on Jan 1 even though the
+    // request was dispatched Dec 31 23:45Z.
+    let mut fixture: Value = serde_json::from_str(PR10_CHECK_RUNS_205).unwrap();
+    fixture["check_runs"][0]["started_at"] = json!("2027-01-01T00:02:00Z");
+    fixture["check_runs"][0]["completed_at"] = json!("2027-01-01T00:03:00Z");
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/repos/acme/secondchair/commits/{head_pr10}/check-runs"
+        )))
+        .and(query_param("filter", "all"))
+        .and(query_param("check_name", DEFAULT_SOURCERY_CHECK_NAME))
+        .respond_with(ResponseTemplate::new(200).set_body_json(fixture))
+        .expect(1)
+        .mount(&gh)
+        .await;
+
+    let repo_cfg = RepoConfig::from_toml_str(
+        r#"
+schema_version = 1
+
+[[providers]]
+name = "sourcery"
+kind = "sourcery"
+enabled = true
+monthly_cap = 20
+reset_day = 1
+"#,
+    )
+    .unwrap();
+    let engine_cfg = repo_cfg
+        .build_pr_engine_config_with_loopback_for_tests(None, Arc::new(clock.clone()))
+        .unwrap();
+    let (rt, store) = build_harness(&gh.uri(), &clock, TestEnv::empty());
+
+    let out = reconcile_pr(
+        &repo(),
+        pr(10),
+        &engine_cfg,
+        &store,
+        &rt,
+        &clock,
+        ReconcileOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        out.settlement,
+        ReconcileSettlement::Resolved {
+            pr_number: pr(10),
+            sha: head_pr10,
+            provider: pname("sourcery"),
+            disposition: AttemptDisposition::Ineligible {
+                reason: OSS_LIMIT_REACHED_REASON.to_owned(),
+            },
+        }
+    );
+
+    let state = vars.state().unwrap();
+    assert!(state.pending_dispatches.is_empty());
+    let sourcery_state = state.providers.get(&pname("sourcery"));
+    assert_eq!(
+        sourcery_state.and_then(|p| p.exhausted_until),
+        None,
+        "Dec 31 dispatch with Jan 1 check run must not lock out January until Feb 1"
+    );
+    assert_eq!(
+        sourcery_state.and_then(|p| p.exhausted_reason.as_deref()),
+        None
     );
 }

@@ -326,10 +326,12 @@ pub struct SyncDryRunReport {
 }
 
 /// Summary produced when `secondchair sync --check` succeeds (clean or disabled).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct SyncCheckReport {
     pub enabled: bool,
     pub clean: bool,
+    pub obsolete_kept: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
 /// Compiles `repo_cfg` (plus any resolved `local_profiles`) into a deterministic
@@ -447,17 +449,29 @@ pub(crate) fn apply_sync_tracking(
 
 /// Checks `plan` read-only against `repo_root` and `.secondchair/sync.lock`.
 ///
-/// When either `sync_cfg.enabled` or `plan.enabled` is `false`, returns
-/// `Ok(())` without touching disk.
+/// When either `sync_cfg.enabled` or `plan.enabled` is `false`, returns a clean
+/// disabled [`SyncCheckReport`] without touching disk.
 pub fn check_sync(
     repo_root: &Path,
     plan: &SyncPlan,
     sync_cfg: &RepoSyncConfig,
-) -> Result<(), SyncError> {
+    fail_on_obsolete: bool,
+) -> Result<SyncCheckReport, SyncError> {
     if !sync_cfg.enabled || !plan.enabled {
-        return Ok(());
+        return Ok(SyncCheckReport {
+            enabled: false,
+            clean: true,
+            obsolete_kept: Vec::new(),
+            warnings: Vec::new(),
+        });
     }
-    lockfile::check_targets(repo_root, &plan.targets)
+    let mut report = lockfile::check_targets(repo_root, &plan.targets, fail_on_obsolete)?;
+    if !plan.warnings.is_empty() {
+        let mut combined = plan.warnings.clone();
+        combined.extend(report.warnings);
+        report.warnings = combined;
+    }
+    Ok(report)
 }
 
 #[cfg(test)]

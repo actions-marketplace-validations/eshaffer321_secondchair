@@ -1,4 +1,4 @@
-//! Read-only v0.1 detector for active native auto-review settings (`02 §5`).
+//! Read-only detector for active native auto-review settings (`02 §5`).
 //!
 //! Inspects repository-root vendor configuration files without ever mutating
 //! files, following symlinks, pulling in a YAML parser, or embedding raw file
@@ -6,6 +6,9 @@
 //! - `.coderabbit.yaml`: lightweight line/key scan for `reviews.auto_review.enabled: false`.
 //! - `.greptile/config.json` (and legacy `greptile.json`): JSON check via
 //!   `serde_json` for `"autoReview": []`.
+//! - `cubic.yaml`: lightweight line/key scan for `reviews.enabled: false`.
+//! - `sourcery` (only when explicitly enabled in `[[providers]]`): reminds
+//!   operators to disable auto-review in the Sourcery dashboard.
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -15,7 +18,7 @@ use std::path::{Component, Path};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::config::RepoConfig;
+use crate::config::{REPO_CONFIG_FILENAME, RepoConfig};
 use crate::types::ProviderKind;
 
 /// Relative path to CodeRabbit's repository config file.
@@ -30,11 +33,15 @@ pub const GREPTILE_CONFIG_PATH: &str = ".greptile/config.json";
 /// Relative path to Greptile's legacy root repository config file.
 pub const GREPTILE_LEGACY_CONFIG_PATH: &str = "greptile.json";
 
+/// Relative path to cubic's repository config file.
+pub const CUBIC_CONFIG_PATH: &str = "cubic.yaml";
+
 /// Upper bound on any vendor config file read by the detector (1 MiB).
 pub const MAX_VENDOR_CONFIG_BYTES: u64 = 1024 * 1024;
 
 const CODERABBIT_DISABLE_HINT: &str = "reviews.auto_review.enabled: false";
 const GREPTILE_DISABLE_HINT: &str = "\"autoReview\": []";
+const CUBIC_DISABLE_HINT: &str = "reviews.enabled: false";
 const SEQ_SENTINEL: &str = "\0seq";
 
 /// Classification of a read-only native auto-review detector finding.
@@ -43,6 +50,7 @@ const SEQ_SENTINEL: &str = "\0seq";
 pub enum AutoReviewFindingKind {
     AutoReviewActive,
     AutoReviewKeyMissing,
+    DashboardCheckRequired,
     LegacyConfigPresent,
     ConfigUnparseable,
     ConfigTooLarge,
@@ -70,10 +78,12 @@ pub fn warning_messages(findings: &[AutoReviewFinding]) -> Vec<String> {
 /// Inspects vendor configs under `repo_root` scoped to the enabled PR providers
 /// in `config`.
 ///
-/// When `config` is `None` or declares no `[[providers]]` entries, checks both
-/// v0.1 PR providers (`coderabbit` and `greptile`). When `config` declares at
-/// least one `[[providers]]` entry, checks strictly the enabled kinds (so
-/// explicitly disabled providers produce zero warnings).
+/// When `config` is `None` or declares no `[[providers]]` entries, checks
+/// file-based PR providers (`coderabbit`, `greptile`, and `cubic`) only — never
+/// `sourcery`, which emits a dashboard reminder strictly when explicitly
+/// enabled in `[[providers]]`. When `config` declares at least one
+/// `[[providers]]` entry, checks strictly the enabled kinds (so explicitly
+/// disabled providers produce zero warnings).
 #[must_use]
 pub fn detect_native_auto_review_for_config(
     repo_root: &Path,
@@ -81,9 +91,13 @@ pub fn detect_native_auto_review_for_config(
 ) -> Vec<AutoReviewFinding> {
     let enabled_kinds: BTreeSet<ProviderKind> = match config {
         Some(cfg) if !cfg.providers.is_empty() => cfg.enabled_provider_kinds(),
-        _ => [ProviderKind::CodeRabbit, ProviderKind::Greptile]
-            .into_iter()
-            .collect(),
+        _ => [
+            ProviderKind::CodeRabbit,
+            ProviderKind::Greptile,
+            ProviderKind::Cubic,
+        ]
+        .into_iter()
+        .collect(),
     };
     detect_native_auto_review(repo_root, &enabled_kinds)
 }
@@ -91,7 +105,8 @@ pub fn detect_native_auto_review_for_config(
 /// Inspects vendor configs under `repo_root` (read-only) for every provider
 /// kind present in `enabled_kinds`.
 ///
-/// Results are emitted in deterministic order (`CodeRabbit` before `Greptile`).
+/// Results are emitted in deterministic order (`CodeRabbit`, `Greptile`,
+/// `Cubic`, `Sourcery`).
 #[must_use]
 pub fn detect_native_auto_review(
     repo_root: &Path,
@@ -104,11 +119,17 @@ pub fn detect_native_auto_review(
     if enabled_kinds.contains(&ProviderKind::Greptile) {
         inspect_greptile(repo_root, &mut findings);
     }
+    if enabled_kinds.contains(&ProviderKind::Cubic) {
+        inspect_cubic(repo_root, &mut findings);
+    }
+    if enabled_kinds.contains(&ProviderKind::Sourcery) {
+        inspect_sourcery(&mut findings);
+    }
     findings
 }
 
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt as _;
+use crate::fs_guard::{FileId, file_id};
 
 enum BoundedRead {
     Missing,
@@ -118,21 +139,6 @@ enum BoundedRead {
     TooLarge,
     InvalidUtf8,
     Unreadable,
-}
-
-#[cfg(unix)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileId {
-    dev: u64,
-    ino: u64,
-}
-
-#[cfg(unix)]
-fn file_id(meta: &fs::Metadata) -> FileId {
-    FileId {
-        dev: meta.dev(),
-        ino: meta.ino(),
-    }
 }
 
 /// Result of reading a regular repository-relative file without following
@@ -200,7 +206,10 @@ fn read_bounded_regular_file_with_hook(
     // its identity so a post-check parent swap cannot silently redirect reads.
     let rel = Path::new(rel_path);
     let mut current = repo_root.to_path_buf();
-    let mut parent_ids: Vec<(std::path::PathBuf, Option<FileId>)> = Vec::new();
+    #[cfg(unix)]
+    let mut parent_ids: Vec<(std::path::PathBuf, FileId)> = Vec::new();
+    #[cfg(not(unix))]
+    let mut parent_ids: Vec<std::path::PathBuf> = Vec::new();
     let mut components = rel.components().peekable();
     while let Some(comp) = components.next() {
         current.push(comp);
@@ -217,10 +226,9 @@ fn read_bounded_regular_file_with_hook(
                 return BoundedFileRead::NotRegularFile;
             }
             #[cfg(unix)]
-            let id = Some(file_id(&meta));
+            parent_ids.push((current.clone(), file_id(&meta)));
             #[cfg(not(unix))]
-            let id = None;
-            parent_ids.push((current.clone(), id));
+            parent_ids.push(current.clone());
         }
     }
 
@@ -268,7 +276,11 @@ fn read_bounded_regular_file_with_hook(
     if opened_meta.len() > max_bytes {
         return BoundedFileRead::TooLarge;
     }
-    for (dir_path, expected_id) in &parent_ids {
+    for entry in &parent_ids {
+        #[cfg(unix)]
+        let (dir_path, expected_id) = (&entry.0, entry.1);
+        #[cfg(not(unix))]
+        let dir_path = entry;
         let Ok(after_meta) = fs::symlink_metadata(dir_path) else {
             return BoundedFileRead::Symlink;
         };
@@ -276,11 +288,9 @@ fn read_bounded_regular_file_with_hook(
             return BoundedFileRead::Symlink;
         }
         #[cfg(unix)]
-        if expected_id.is_some_and(|id| file_id(&after_meta) != id) {
+        if file_id(&after_meta) != expected_id {
             return BoundedFileRead::Symlink;
         }
-        #[cfg(not(unix))]
-        let _ = expected_id;
     }
     let Ok(after_file_meta) = fs::symlink_metadata(&path) else {
         return BoundedFileRead::Symlink;
@@ -348,10 +358,6 @@ fn read_bounded_no_symlink_with_hook(
     }
 }
 
-#[cfg(not(unix))]
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileId;
-
 fn push_read_error_finding(
     findings: &mut Vec<AutoReviewFinding>,
     provider: ProviderKind,
@@ -391,52 +397,89 @@ fn push_read_error_finding(
     });
 }
 
-fn inspect_coderabbit(repo_root: &Path, findings: &mut Vec<AutoReviewFinding>) {
-    let content = match read_bounded_no_symlink(repo_root, CODERABBIT_CONFIG_PATH) {
+fn inspect_yaml_auto_review(
+    repo_root: &Path,
+    provider: ProviderKind,
+    rel_path: &str,
+    key_path: &[&str],
+    disable_hint: &'static str,
+    vendor_label: &str,
+    findings: &mut Vec<AutoReviewFinding>,
+) {
+    let content = match read_bounded_no_symlink(repo_root, rel_path) {
         BoundedRead::Missing => return,
         BoundedRead::Content(text) => text,
         other => {
-            push_read_error_finding(
-                findings,
-                ProviderKind::CodeRabbit,
-                CODERABBIT_CONFIG_PATH,
-                CODERABBIT_DISABLE_HINT,
-                other,
-            );
+            push_read_error_finding(findings, provider, rel_path, disable_hint, other);
             return;
         }
     };
 
-    match scan_coderabbit_auto_review(&content) {
+    let joined_key = key_path.join(".");
+    match scan_yaml_enabled_flag(&content, key_path) {
         EnabledScan::False => {}
         EnabledScan::Missing => findings.push(AutoReviewFinding {
-            provider: ProviderKind::CodeRabbit,
-            path: CODERABBIT_CONFIG_PATH.to_owned(),
+            provider,
+            path: rel_path.to_owned(),
             kind: AutoReviewFindingKind::AutoReviewKeyMissing,
-            disable_hint: Some(CODERABBIT_DISABLE_HINT),
+            disable_hint: Some(disable_hint),
             message: format!(
-                "`{CODERABBIT_CONFIG_PATH}` does not set `{CODERABBIT_DISABLE_HINT}`; CodeRabbit native auto-review may double-trigger alongside secondchair"
+                "`{rel_path}` does not set `{disable_hint}`; {vendor_label} native auto-review may double-trigger alongside secondchair"
             ),
         }),
         EnabledScan::Active => findings.push(AutoReviewFinding {
-            provider: ProviderKind::CodeRabbit,
-            path: CODERABBIT_CONFIG_PATH.to_owned(),
+            provider,
+            path: rel_path.to_owned(),
             kind: AutoReviewFindingKind::AutoReviewActive,
-            disable_hint: Some(CODERABBIT_DISABLE_HINT),
+            disable_hint: Some(disable_hint),
             message: format!(
-                "`{CODERABBIT_CONFIG_PATH}` has native auto-review active; set `{CODERABBIT_DISABLE_HINT}` to prevent double-triggering"
+                "`{rel_path}` has native auto-review active; set `{disable_hint}` to prevent double-triggering"
             ),
         }),
         EnabledScan::Ambiguous => findings.push(AutoReviewFinding {
-            provider: ProviderKind::CodeRabbit,
-            path: CODERABBIT_CONFIG_PATH.to_owned(),
+            provider,
+            path: rel_path.to_owned(),
             kind: AutoReviewFindingKind::ConfigUnparseable,
-            disable_hint: Some(CODERABBIT_DISABLE_HINT),
+            disable_hint: Some(disable_hint),
             message: format!(
-                "could not unambiguously determine `reviews.auto_review.enabled` in `{CODERABBIT_CONFIG_PATH}`; ensure `{CODERABBIT_DISABLE_HINT}` is set in block YAML form"
+                "could not unambiguously determine `{joined_key}` in `{rel_path}`; ensure `{disable_hint}` is set in block YAML form"
             ),
         }),
     }
+}
+
+fn inspect_coderabbit(repo_root: &Path, findings: &mut Vec<AutoReviewFinding>) {
+    inspect_yaml_auto_review(
+        repo_root,
+        ProviderKind::CodeRabbit,
+        CODERABBIT_CONFIG_PATH,
+        &["reviews", "auto_review", "enabled"],
+        CODERABBIT_DISABLE_HINT,
+        "CodeRabbit",
+        findings,
+    );
+}
+
+fn inspect_cubic(repo_root: &Path, findings: &mut Vec<AutoReviewFinding>) {
+    inspect_yaml_auto_review(
+        repo_root,
+        ProviderKind::Cubic,
+        CUBIC_CONFIG_PATH,
+        &["reviews", "enabled"],
+        CUBIC_DISABLE_HINT,
+        "cubic",
+        findings,
+    );
+}
+
+fn inspect_sourcery(findings: &mut Vec<AutoReviewFinding>) {
+    findings.push(AutoReviewFinding {
+        provider: ProviderKind::Sourcery,
+        path: REPO_CONFIG_FILENAME.to_owned(),
+        kind: AutoReviewFindingKind::DashboardCheckRequired,
+        disable_hint: None,
+        message: "Sourcery native auto-review cannot be disabled in `.sourcery.yaml`; disable auto-review in the Sourcery dashboard to prevent double-triggering alongside secondchair".to_owned(),
+    });
 }
 
 fn inspect_greptile(repo_root: &Path, findings: &mut Vec<AutoReviewFinding>) {
@@ -556,13 +599,19 @@ enum EnabledScan {
     Ambiguous,
 }
 
-/// Lightweight, non-backtracking line/key scanner for `reviews.auto_review.enabled`
-/// in `.coderabbit.yaml` (no YAML crate per ADR-002).
+/// Lightweight, non-backtracking line/key scanner for a boolean `enabled` leaf
+/// along `key_path` (e.g. `["reviews", "auto_review", "enabled"]` in
+/// `.coderabbit.yaml` or `["reviews", "enabled"]` in `cubic.yaml`; no YAML
+/// crate per ADR-002).
 ///
 /// Fails closed ([`EnabledScan::Ambiguous`]) on anchors, aliases, tags, merge
 /// keys, flow mappings, unclosed quotes/brackets, multiple documents, root
-/// sequences, or stray non-mapping root lines.
-fn scan_coderabbit_auto_review(input: &str) -> EnabledScan {
+/// sequences, duplicate keys along `key_path`, or stray non-mapping root lines.
+fn scan_yaml_enabled_flag(input: &str, key_path: &[&str]) -> EnabledScan {
+    debug_assert!(key_path.len() >= 2);
+    let Some((&leaf_key, parent_path)) = key_path.split_last() else {
+        return EnabledScan::Ambiguous;
+    };
     let text = input.strip_prefix('\u{FEFF}').unwrap_or(input);
     let mut stack: Vec<(usize, String)> = Vec::new();
     let mut block_scalar_indent: Option<usize> = None;
@@ -570,8 +619,7 @@ fn scan_coderabbit_auto_review(input: &str) -> EnabledScan {
     let mut saw_content = false;
     let mut saw_doc_start = false;
     let mut saw_root_mapping = false;
-    let mut saw_reviews = false;
-    let mut saw_auto_review = false;
+    let mut seen_parents = vec![false; parent_path.len()];
     let mut enabled_state = EnabledScan::Missing;
 
     for raw_line in text.lines() {
@@ -658,7 +706,7 @@ fn scan_coderabbit_auto_review(input: &str) -> EnabledScan {
         let Some((raw_key, raw_value)) = split_yaml_mapping(content) else {
             // Reject stray non-mapping lines at root or anywhere outside an
             // unrelated nested key / sequence so multiline plain scalars cannot
-            // spoof `reviews.auto_review.enabled: false`.
+            // spoof `reviews.auto_review.enabled: false` / `reviews.enabled: false`.
             if indent == 0 || stack.is_empty() {
                 return EnabledScan::Ambiguous;
             }
@@ -686,44 +734,39 @@ fn scan_coderabbit_auto_review(input: &str) -> EnabledScan {
             return EnabledScan::Ambiguous;
         }
 
-        let at_root = stack.is_empty();
-        let in_reviews = stack.len() == 1 && stack[0].1 == "reviews";
-        let in_auto_review =
-            stack.len() == 2 && stack[0].1 == "reviews" && stack[1].1 == "auto_review";
+        let on_target_prefix = stack.len() <= parent_path.len()
+            && stack
+                .iter()
+                .zip(parent_path.iter())
+                .all(|((_, active), &expected)| active == expected);
 
-        if key == "<<" && (at_root || in_reviews || in_auto_review) {
+        if on_target_prefix && key == "<<" {
             return EnabledScan::Ambiguous;
         }
 
-        if at_root && key == "reviews" {
-            if saw_reviews || !value.is_empty() {
-                return EnabledScan::Ambiguous;
+        if on_target_prefix {
+            let depth = stack.len();
+            if depth < parent_path.len() && key == parent_path[depth] {
+                if seen_parents[depth] || !value.is_empty() {
+                    return EnabledScan::Ambiguous;
+                }
+                seen_parents[depth] = true;
+                stack.push((indent, parent_path[depth].to_owned()));
+                continue;
             }
-            saw_reviews = true;
-            stack.push((indent, "reviews".to_owned()));
-            continue;
-        }
 
-        if in_reviews && key == "auto_review" {
-            if saw_auto_review || !value.is_empty() {
-                return EnabledScan::Ambiguous;
+            if depth == parent_path.len() && key == leaf_key {
+                if enabled_state != EnabledScan::Missing {
+                    return EnabledScan::Ambiguous;
+                }
+                enabled_state = match value {
+                    "false" => EnabledScan::False,
+                    "true" => EnabledScan::Active,
+                    _ => EnabledScan::Ambiguous,
+                };
+                enabled_scalar_indent = Some(indent);
+                continue;
             }
-            saw_auto_review = true;
-            stack.push((indent, "auto_review".to_owned()));
-            continue;
-        }
-
-        if in_auto_review && key == "enabled" {
-            if enabled_state != EnabledScan::Missing {
-                return EnabledScan::Ambiguous;
-            }
-            enabled_state = match value {
-                "false" => EnabledScan::False,
-                "true" => EnabledScan::Active,
-                _ => EnabledScan::Ambiguous,
-            };
-            enabled_scalar_indent = Some(indent);
-            continue;
         }
 
         if is_block_scalar_header(value) {
@@ -737,6 +780,16 @@ fn scan_coderabbit_auto_review(input: &str) -> EnabledScan {
         return EnabledScan::Ambiguous;
     }
     enabled_state
+}
+
+#[cfg(test)]
+fn scan_coderabbit_auto_review(input: &str) -> EnabledScan {
+    scan_yaml_enabled_flag(input, &["reviews", "auto_review", "enabled"])
+}
+
+#[cfg(test)]
+fn scan_cubic_auto_review(input: &str) -> EnabledScan {
+    scan_yaml_enabled_flag(input, &["reviews", "enabled"])
 }
 
 /// Returns `true` when `value` uses YAML anchors (`&`), aliases (`*`), tags
@@ -1247,5 +1300,190 @@ mod tests {
                 "path={bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn cubic_yaml_scan_handles_disabled_active_missing_ambiguous_and_symlinks() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(CUBIC_CONFIG_PATH);
+        let cubic_only: BTreeSet<ProviderKind> = [ProviderKind::Cubic].into_iter().collect();
+
+        // Missing file -> clean.
+        assert!(detect_native_auto_review(dir.path(), &cubic_only).is_empty());
+
+        // Disabled -> clean (including BOM, leading doc marker, and unrelated custom_rules).
+        fs::write(
+            &path,
+            "\u{FEFF}---\nversion: 1\nreviews:\n  custom_rules:\n    - name: r1\n      description: ok\n  enabled: false # disabled for secondchair\n",
+        )
+        .unwrap();
+        assert!(detect_native_auto_review(dir.path(), &cubic_only).is_empty());
+        assert_eq!(
+            scan_cubic_auto_review("reviews:\n  enabled: false\n"),
+            EnabledScan::False
+        );
+
+        // Active `reviews.enabled: true` warns with exact hint.
+        fs::write(&path, "version: 1\nreviews:\n  enabled: true\n").unwrap();
+        let active = detect_native_auto_review(dir.path(), &cubic_only);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].provider, ProviderKind::Cubic);
+        assert_eq!(active[0].path, CUBIC_CONFIG_PATH);
+        assert_eq!(active[0].kind, AutoReviewFindingKind::AutoReviewActive);
+        assert_eq!(active[0].disable_hint, Some(CUBIC_DISABLE_HINT));
+        assert!(active[0].message.contains(CUBIC_DISABLE_HINT));
+
+        // Missing `enabled`, commented-out `enabled: false`, and block-scalar spoof warn as missing.
+        for yaml in [
+            "version: 1\nreviews:\n  sensitivity: medium\n",
+            "reviews:\n  # enabled: false\n  check_drafts: false\n",
+            "notes: |\n  reviews:\n    enabled: false\nreviews:\n  sensitivity: low\n",
+        ] {
+            fs::write(&path, yaml).unwrap();
+            let findings = detect_native_auto_review(dir.path(), &cubic_only);
+            assert_eq!(findings.len(), 1, "yaml={yaml:?}");
+            assert_eq!(
+                findings[0].kind,
+                AutoReviewFindingKind::AutoReviewKeyMissing,
+                "yaml={yaml:?}"
+            );
+            assert!(findings[0].message.contains(CUBIC_DISABLE_HINT));
+        }
+
+        // Fail-closed ambiguous inputs (anchors, aliases, merge keys, flow mapping, tabs,
+        // multi-doc markers, duplicate keys, quoted non-bool) without leaking sentinel content.
+        let sentinel = "sk-cubic-yaml-secret-321";
+        for bad in [
+            format!("base: &defaults |\n  reviews:\n    enabled: false\n# {sentinel}\n"),
+            "reviews:\n  enabled: false\n  alias: *defaults\n".to_owned(),
+            "reviews:\n  <<: *defaults\n  enabled: false\n".to_owned(),
+            format!("reviews: {{ enabled: false }} # {sentinel}\n"),
+            "\treviews:\n\t\tenabled: false\n".to_owned(),
+            "reviews:\n  enabled: false\n---\nreviews:\n  enabled: true\n".to_owned(),
+            "reviews:\n  enabled: false\n...\n".to_owned(),
+            "reviews:\n  enabled: false\n  enabled: true\n".to_owned(),
+            "reviews:\n  enabled: false\nreviews:\n  enabled: true\n".to_owned(),
+            format!("reviews:\n  enabled: \"{sentinel}\"\n"),
+        ] {
+            fs::write(&path, &bad).unwrap();
+            let findings = detect_native_auto_review(dir.path(), &cubic_only);
+            assert_eq!(findings.len(), 1, "bad={bad:?}");
+            assert_eq!(
+                findings[0].kind,
+                AutoReviewFindingKind::ConfigUnparseable,
+                "bad={bad:?}, findings={findings:?}"
+            );
+            assert!(findings[0].message.contains("reviews.enabled"));
+            assert!(!findings[0].message.contains(sentinel));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let sym_dir = tempdir().unwrap();
+            let outside = tempdir().unwrap();
+            let target = outside.path().join("cubic.yaml");
+            fs::write(&target, format!("reviews: {sentinel}")).unwrap();
+            symlink(&target, sym_dir.path().join(CUBIC_CONFIG_PATH)).unwrap();
+            let sym_findings = detect_native_auto_review(sym_dir.path(), &cubic_only);
+            assert_eq!(sym_findings.len(), 1);
+            assert_eq!(
+                sym_findings[0].kind,
+                AutoReviewFindingKind::ConfigSymlinkRefused
+            );
+            assert!(!sym_findings[0].message.contains(sentinel));
+        }
+    }
+
+    #[test]
+    fn sourcery_reminder_and_default_fallback_scope_and_provider_ordering() {
+        let dir = tempdir().unwrap();
+
+        // Write active configs for CodeRabbit, Greptile, and Cubic.
+        fs::write(
+            dir.path().join(CODERABBIT_CONFIG_PATH),
+            "reviews:\n  auto_review:\n    enabled: true\n",
+        )
+        .unwrap();
+        fs::create_dir(dir.path().join(GREPTILE_CONFIG_DIR)).unwrap();
+        fs::write(
+            dir.path().join(GREPTILE_CONFIG_PATH),
+            r#"{"autoReview": ["open"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join(CUBIC_CONFIG_PATH),
+            "reviews:\n  enabled: true\n",
+        )
+        .unwrap();
+
+        // `config = None` checks CodeRabbit, Greptile, and Cubic only — never Sourcery.
+        let none_findings = detect_native_auto_review_for_config(dir.path(), None);
+        assert_eq!(
+            none_findings.iter().map(|f| f.provider).collect::<Vec<_>>(),
+            vec![
+                ProviderKind::CodeRabbit,
+                ProviderKind::Greptile,
+                ProviderKind::Cubic,
+            ]
+        );
+
+        // Empty `[[providers]]` also checks CodeRabbit, Greptile, and Cubic only — never Sourcery.
+        let empty_cfg = RepoConfig::from_toml_str("schema_version = 1\n").unwrap();
+        let empty_findings = detect_native_auto_review_for_config(dir.path(), Some(&empty_cfg));
+        assert_eq!(empty_findings, none_findings);
+
+        // Explicitly disabled Sourcery produces zero findings.
+        let disabled_sourcery = RepoConfig::from_toml_str(
+            "schema_version = 1\n[[providers]]\nname = \"s\"\nkind = \"sourcery\"\nenabled = false\n",
+        )
+        .unwrap();
+        assert!(
+            detect_native_auto_review_for_config(dir.path(), Some(&disabled_sourcery)).is_empty()
+        );
+
+        // Enabled Sourcery emits one `DashboardCheckRequired` finding in deterministic order.
+        let all_cfg = RepoConfig::from_toml_str(
+            r#"
+schema_version = 1
+[[providers]]
+name = "s"
+kind = "sourcery"
+enabled = true
+[[providers]]
+name = "c"
+kind = "cubic"
+enabled = true
+[[providers]]
+name = "g"
+kind = "greptile"
+enabled = true
+[[providers]]
+name = "cr"
+kind = "coderabbit"
+enabled = true
+"#,
+        )
+        .unwrap();
+        let all_findings = detect_native_auto_review_for_config(dir.path(), Some(&all_cfg));
+        assert_eq!(
+            all_findings.iter().map(|f| f.provider).collect::<Vec<_>>(),
+            vec![
+                ProviderKind::CodeRabbit,
+                ProviderKind::Greptile,
+                ProviderKind::Cubic,
+                ProviderKind::Sourcery,
+            ]
+        );
+        let sourcery = &all_findings[3];
+        assert_eq!(sourcery.kind, AutoReviewFindingKind::DashboardCheckRequired);
+        assert_eq!(sourcery.path, REPO_CONFIG_FILENAME);
+        assert_eq!(sourcery.disable_hint, None);
+        assert!(sourcery.message.contains("Sourcery dashboard"));
+        assert_eq!(
+            serde_json::to_string(&sourcery.kind).unwrap(),
+            "\"dashboard_check_required\""
+        );
     }
 }

@@ -530,17 +530,15 @@ fn step3_prune_ledger(
     let mut current_bytes = encoded_len(state)?;
     if current_bytes > limit && cursor < candidates.len() {
         // Re-index remaining candidates so indices stay exact after cap removal.
+        // Watermark-bearing ledger entries are already inserted into `referenced`
+        // above before eviction candidates are built, so no candidate in
+        // `remaining_candidates` carries a `cleared_before_attempt` watermark.
         let remaining_candidates = sorted_ledger_eviction_candidates(
             &state.attempt_ledger,
             &referenced,
             &newest_completed,
         );
 
-        let mut remaining_watermarks: BTreeMap<ProviderName, usize> = state
-            .providers
-            .iter()
-            .map(|(name, p)| (name.clone(), p.cleared_before_attempt.len()))
-            .collect();
         let mut remaining_entries = state.attempt_ledger.len();
 
         for (_, _, pr, sha, idx) in remaining_candidates {
@@ -548,19 +546,8 @@ fn step3_prune_ledger(
                 break;
             }
             let entry_len = json_encoded_len(&state.attempt_ledger[idx]);
-            let mut delta = entry_len + usize::from(remaining_entries > 1);
+            let delta = entry_len + usize::from(remaining_entries > 1);
             let key = ledger_key(pr, &sha);
-            for (name, provider) in &state.providers {
-                if let Some(&watermark) = provider.cleared_before_attempt.get(&key)
-                    && let Some(wm_rem) = remaining_watermarks.get_mut(name)
-                {
-                    delta += json_encoded_len(&key)
-                        + 1
-                        + json_encoded_len(&watermark)
-                        + usize::from(*wm_rem > 1);
-                    *wm_rem -= 1;
-                }
-            }
             remaining_entries -= 1;
             current_bytes = current_bytes.saturating_sub(delta);
             drop_indices.insert(idx);

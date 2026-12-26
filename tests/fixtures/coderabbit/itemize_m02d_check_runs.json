@@ -1,0 +1,39 @@
+{
+  "total_count": 2,
+  "check_runs": [
+    {
+      "id": 900000000101,
+      "name": "CodeRabbit",
+      "head_sha": "0123456789abcdef0123456789abcdef01234567",
+      "status": "completed",
+      "conclusion": "success",
+      "started_at": "2026-12-26T05:11:30Z",
+      "completed_at": "2026-12-26T05:11:30Z",
+      "output": {
+        "title": "Finished",
+        "summary": "Review completed."
+      },
+      "app": {
+        "id": 347564,
+        "slug": "coderabbitai"
+      }
+    },
+    {
+      "id": 900000000102,
+      "name": "CodeRabbit",
+      "head_sha": "0123456789abcdef0123456789abcdef01234567",
+      "status": "completed",
+      "conclusion": "skipped",
+      "started_at": "2026-12-26T05:11:30Z",
+      "completed_at": "2026-12-26T05:11:32Z",
+      "output": {
+        "title": "Review skipped: automatic reviews are disabled",
+        "summary": "Result: Skipped"
+      },
+      "app": {
+        "id": 347564,
+        "slug": "coderabbitai"
+      }
+    }
+  ]
+}

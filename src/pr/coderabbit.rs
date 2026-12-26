@@ -32,10 +32,10 @@ use crate::pr::probe_helpers::{
 use crate::pr::state::PendingReceipt;
 use crate::pr::{
     AttemptDisposition, EvidenceRequirements, PrAdapter, PrDispatchContext, PrEvidence, PrRuntime,
-    ProbeVerdict, TriggerResult, evaluate_comment_bot_check_run, trigger_mention_comment,
-    validate_single_line_field,
+    ProbeVerdict, TriggerResult, evaluate_comment_bot_check_run, remaining_retry_after,
+    trigger_mention_comment, validate_single_line_field,
 };
-use crate::types::{LimitScope, ProviderKind, ProviderName, TriggerMode};
+use crate::types::{ProviderKind, ProviderName, TriggerMode};
 
 /// Default CodeRabbit manual-review mention command (`04 §3.1`).
 pub const DEFAULT_CODERABBIT_MENTION_COMMAND: &str = "@coderabbitai review";
@@ -59,12 +59,17 @@ const PROVISIONAL_RATE_LIMIT_CHECK_HEADERS: &[&str] =
 
 /// Provisional anchored check-run `name` / `output_title` prefixes for benign
 /// `skipped` / `neutral` CodeRabbit runs (M0.3 calibration pending; `05 §3`).
+///
+/// Excludes `"Review skipped"` and bare `"Skipped"` per `eshaffer321/itemize`
+/// `M0.2(d)` (`tests/fixtures/coderabbit/itemize_m02d_check_runs.json`): with
+/// native auto-review disabled, CodeRabbit emits a same-named `skipped` run
+/// (`"Review skipped: automatic reviews are disabled"`) alongside the real
+/// `"Finished"` review check run, so matching those headers as `NoOp` can
+/// permanently wedge a SHA as terminal `NoOp`.
 const PROVISIONAL_BENIGN_NOOP_CHECK_HEADERS: &[&str] = &[
-    "Review skipped",
     "No reviewable changes",
     "No reviewable files",
     "No review needed",
-    "Skipped",
 ];
 
 /// Provisional anchored first-non-empty-line prefixes for CodeRabbit
@@ -354,6 +359,7 @@ impl PrAdapter for CodeRabbitAdapter {
                 if let Some(sig) = evaluate_comment_bot_check_run(
                     run,
                     receipt,
+                    evidence.captured_at,
                     &self.config.app_slug,
                     &self.config.check_name,
                     PROVISIONAL_RATE_LIMIT_CHECK_HEADERS,
@@ -365,36 +371,16 @@ impl PrAdapter for CodeRabbitAdapter {
         }
 
         if let Some(page) = &evidence.issue_comments {
-            let captured_sec = floor_second(evidence.captured_at);
             for comment in &page.items {
                 if let Some((timestamp, retry_after)) =
                     match_rate_limit_comment(comment, receipt, &self.config.bot_login)
                 {
-                    let verdict = match retry_after {
-                        None => ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
-                            retry_after: None,
-                            scope: LimitScope::RollingWindow,
-                            reason: "review_rate_limited".to_owned(),
-                        }),
-                        Some(wait) => {
-                            let elapsed = (captured_sec - timestamp)
-                                .to_std()
-                                .unwrap_or(Duration::ZERO);
-                            if wait > elapsed {
-                                ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
-                                    retry_after: Some(wait - elapsed),
-                                    scope: LimitScope::RollingWindow,
-                                    reason: "review_rate_limited".to_owned(),
-                                })
-                            } else {
-                                // Delayed reconcile crossed the advertised reset:
-                                // cascade without tripping a fallback cooldown.
-                                ProbeVerdict::Resolved(AttemptDisposition::Ineligible {
-                                    reason: "review_rate_limited".to_owned(),
-                                })
-                            }
-                        }
-                    };
+                    let verdict = ProbeVerdict::Resolved(remaining_retry_after(
+                        retry_after,
+                        Some(timestamp),
+                        evidence.captured_at,
+                        "review_rate_limited",
+                    ));
                     signals.push(RankedSignal {
                         source: SignalSource::IssueComment,
                         id: comment.id,
@@ -447,7 +433,7 @@ mod tests {
     };
     use crate::pr::state::format_attempt_id;
     use crate::pr::{PagedResult, RemotePollState};
-    use crate::types::{AttemptStatus, CommitSha, PrNumber, RepoSlug};
+    use crate::types::{AttemptStatus, CommitSha, LimitScope, PrNumber, RepoSlug};
 
     fn utc(h: u32, m: u32, s: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 12, 18, h, m, s).unwrap()
@@ -1021,12 +1007,26 @@ mod tests {
             ),
             (
                 make_run("completed", Some("skipped"), Some("Review skipped")),
+                ProbeVerdict::Waiting,
+            ),
+            (
+                make_run("completed", Some("skipped"), Some("Skipped")),
+                ProbeVerdict::Waiting,
+            ),
+            (
+                make_run("completed", Some("skipped"), Some("No reviewable changes")),
                 ProbeVerdict::Resolved(AttemptDisposition::NoOp {
                     reason: "no_op".to_owned(),
                 }),
             ),
             (
                 make_run("completed", Some("neutral"), Some("No reviewable files")),
+                ProbeVerdict::Resolved(AttemptDisposition::NoOp {
+                    reason: "no_op".to_owned(),
+                }),
+            ),
+            (
+                make_run("completed", Some("skipped"), Some("No review needed")),
                 ProbeVerdict::Resolved(AttemptDisposition::NoOp {
                     reason: "no_op".to_owned(),
                 }),
@@ -1296,8 +1296,8 @@ mod tests {
             })
         );
 
-        // Post-dispatch placeholder edited after a skipped check run beats the
-        // earlier NoOp check because the alert is timestamped at updated_at.
+        // Post-dispatch placeholder edited after an auto-review-disabled
+        // skipped check run still resolves to the rate-limit alert.
         let mut ev_edited_after_check = empty_evidence(
             sha_pr17.clone(),
             Utc.with_ymd_and_hms(2026, 12, 22, 23, 6, 0).unwrap(),

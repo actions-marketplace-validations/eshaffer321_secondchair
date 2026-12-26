@@ -4,7 +4,7 @@ Local CLI state and remote PR routing state are **completely separate schemas an
 
 ## 1. Command & Backend Compatibility Matrix
 
-In v0.1, **GitHub Actions is the exclusive writer of remote routing state** (`SECONDCHAIR_STATE`). Local `--repo` mutations are rejected with exit `2` and a hint to invoke `gh workflow run secondchair.yml -f mode=...` instead.
+**GitHub Actions is the exclusive writer of remote routing state** (`SECONDCHAIR_STATE`). Local `--repo` mutations are rejected with exit `2` and a hint to invoke `gh workflow run secondchair.yml -f mode=...` instead.
 
 | Command | Outside CI (`!GITHUB_ACTIONS`) | Inside CI (`GITHUB_ACTIONS=true`) |
 | :--- | :--- | :--- |
@@ -15,6 +15,7 @@ In v0.1, **GitHub Actions is the exclusive writer of remote routing state** (`SE
 | `dispatch --repo <r>` | `--dry-run` only (read-only); otherwise `RemoteWriteRequiresCi` (exit `2`). | `GithubActionsVarStore` (read/write). |
 | `reconcile --repo <r>` | `--dry-run` only (read-only); otherwise `RemoteWriteRequiresCi` (exit `2`). | `GithubActionsVarStore` (read/write). |
 | `reset --repo <r>` | `RemoteWriteRequiresCi` (exit `2`, run via `workflow_dispatch`). | `GithubActionsVarStore` (read/write). |
+| `init` / `sync` | Repository files only (no state store required). | Repository files only (no state store required). |
 
 ## 2. Local State (`src/local/state.rs` — M1A)
 
@@ -216,9 +217,9 @@ GitHub Actions limits each variable to **48 KB** (and **256 KB** combined per wo
 ### Deterministic 4-Step Compaction Ladder
 **Compaction never deletes `pending_dispatches`** (no time-based zombie eviction — only `reconcile` owns pending lifecycle transitions, so an unrelated PR dispatch can never delete another PR's recoverable receipt).
 
-1. **Routine prune (always):** Prune `dispatch_timestamps <= now - 7d`; clear expired `cooldown_until`, `exhausted_until`, `author_cooldowns`; prune `cleared_before_attempt` entries whose `"<pr>:<sha>"` is no longer in `attempt_ledger`; advance `monthly_window_start` if `monthly_cap.is_some()` (keep `None`/`0` if uncapped); drop orphan `providers[name]` not in config **only** when it has no active breakers/`author_cooldowns`, no active `pending_dispatches`, empty `dispatch_timestamps`, and no unexpired non-zero `monthly_count` (`monthly_window_start` within 31 days).
+1. **Routine prune (always):** Prune `dispatch_timestamps <= now - 7d`; clear expired `cooldown_until`, `exhausted_until`, `author_cooldowns`; prune `cleared_before_attempt` entries whose `"<pr>:<sha>"` is no longer in `attempt_ledger`; advance `monthly_window_start` if `monthly_cap.is_some()` (keep `None`/`0` if uncapped); drop orphan `providers[name]` not in config **only** when it has no active breakers/`author_cooldowns`, no active `pending_dispatches`, empty `dispatch_timestamps`, empty `cleared_before_attempt`, and no unexpired non-zero `monthly_count` (`monthly_window_start` within 31 days).
 2. **Trim unenforced `> 1h` timestamps FIRST (only if `compact_len > limit`):** Trim oldest `dispatch_timestamps > 1h` **only** for providers with `rolling_7d_cap == None`. For providers with `rolling_7d_cap == Some(cap)`, preserve each active unsettled pending receipt's matching timestamp plus at least the `cap` newest non-pending (consumed) timestamps within 7 days (and all `<= 1h`). *(Trimming disposable timestamps before ledger entries preserves completed-SHA deduplication longer, and keeping unsettled pending timestamps outside the `cap` count prevents a subsequent refund from undercounting consumed quota.)*
-3. **Ledger TTL & size cap:** Drop `attempt_ledger` entries with `updated_at < now - ledger_ttl_days` (unless referenced by active `pending_dispatches`). While `attempt_ledger.len() > max_ledger_entries` or `compact_len > limit`, drop oldest unreferenced entries (dropping older SHAs for a PR before its newest completed entry to preserve derived stickiness). *(Deduplication horizon is explicitly bounded by `ledger_ttl_days` and compaction pressure.)*
+3. **Ledger TTL & size cap:** Drop `attempt_ledger` entries with `updated_at < now - ledger_ttl_days` (unless referenced by active `pending_dispatches`, and prune their stale `cleared_before_attempt` watermarks). While `attempt_ledger.len() > max_ledger_entries` or `compact_len > limit`, drop oldest unreferenced entries (also protecting non-expired entries that back any provider's `cleared_before_attempt` watermark, and dropping older SHAs for a PR before its newest completed entry to preserve derived stickiness). *(Deduplication horizon is explicitly bounded by `ledger_ttl_days` and compaction pressure.)*
 4. **Hard fail:** If still `> limit`, return `StateError::BudgetExceeded` without writing corrupt state.
 
 *(Here `limit = max_bytes - reserve_headroom_bytes` when saving a new `Submitting` receipt, and `max_bytes` otherwise.)*
@@ -252,5 +253,5 @@ GitHub Actions limits each variable to **48 KB** (and **256 KB** combined per wo
 | **Marker & bot spoofing** | Markers require authenticated PAT login (`GET /user`, `user.type == "User"`) or `routing.trusted_marker_authors` (required for GitHub App tokens since `GET /user` returns `403`). `probe()` checks exact `user.type == "Bot"`, `login`, `app.slug`, `check_name`, or status `creator`. |
 | **`Variables: write` blast radius** | `SECONDCHAIR_GITHUB_TOKEN` can overwrite *any* repo Actions variable (including deploy variables). Scope to the single repo; never put secrets or security gates in Actions variables; prefer a GitHub App token once M0.1 confirms bot `@mention` acceptance. |
 | **Cross-host token leak / path traversal / YAML** | Cross-host redirects disabled; all `Link` URLs checked for matching `(scheme, host, port)`; `RepoSlug` rejects `.`/`..`; TOML-only input (no YAML parser in v1). |
-| **Cargo config hijacking in `action.yml` fallback** | Source fallback sets `working-directory` to `$GITHUB_ACTION_PATH` so Cargo never reads `.cargo/config.toml` from `$GITHUB_WORKSPACE`. |
+| **Cargo config hijacking in `action.yml` fallback** | Prebuilt step binds `ACTION_PATH` from `github.action_path` (`action.yml:63`). Source fallback sets `working-directory: ${{ github.action_path }}`, stages only `Cargo.toml`, `Cargo.lock`, and `src/` (rejecting symlinks) under `$RUNNER_TEMP` when `github.action_path` resolves inside `$GITHUB_WORKSPACE`, redirects relative or in-workspace `CARGO_HOME` to `$RUNNER_TEMP/secondchair-cargo-home`, and unsets caller `CARGO_BUILD_*`/`CARGO_ENCODED_RUSTFLAGS`/`RUSTC*`/`RUSTFLAGS` overrides (`action.yml:425-480`). |
 | **Supply-chain tampering** | GitHub immutable releases + `gh attestation verify` (bound to repo, workflow, source digest) — fail closed if `gh` is missing unless explicitly opted into two-stage `SHA256SUMS` or source fallback. |

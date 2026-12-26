@@ -38,7 +38,7 @@ use crate::github::{
 use crate::pr::compact::{CompactionConfig, MAX_MAX_BYTES, MIN_MAX_BYTES};
 use crate::pr::probe_helpers::{
     RankedSignal, SignalSource, check_run_header_matches_any, check_run_signal_timestamp,
-    matches_any_anchored_prefix, matches_check_run, parse_retry_after_from_check_run,
+    floor_second, matches_any_anchored_prefix, matches_check_run, parse_retry_after_from_check_run,
 };
 use crate::pr::state::{
     PendingReceipt, classify_billing_inactive_reason, classify_config_error_reason,
@@ -1264,6 +1264,47 @@ pub(crate) async fn trigger_mention_comment(
     }
 }
 
+/// Adjusts a parsed rolling-window `retry_after` wait against elapsed time
+/// between `signal_ts` and `captured_at` (`floor_second` granularity).
+///
+/// When `signal_ts` is present and the advertised wait has already elapsed by
+/// `captured_at` (`wait <= elapsed`), returns [`AttemptDisposition::Ineligible`]
+/// so delayed reconciliation cascades without installing a fresh cooldown.
+pub(crate) fn remaining_retry_after(
+    retry_after: Option<Duration>,
+    signal_ts: Option<DateTime<Utc>>,
+    captured_at: DateTime<Utc>,
+    reason: &str,
+) -> AttemptDisposition {
+    match retry_after {
+        None => AttemptDisposition::QuotaDenied {
+            retry_after: None,
+            scope: LimitScope::RollingWindow,
+            reason: reason.to_owned(),
+        },
+        Some(wait) => {
+            let elapsed = signal_ts.map_or(Duration::ZERO, |ts| {
+                (floor_second(captured_at) - floor_second(ts))
+                    .to_std()
+                    .unwrap_or(Duration::ZERO)
+            });
+            if wait > elapsed {
+                AttemptDisposition::QuotaDenied {
+                    retry_after: Some(wait - elapsed),
+                    scope: LimitScope::RollingWindow,
+                    reason: reason.to_owned(),
+                }
+            } else {
+                // Delayed reconcile crossed the advertised reset:
+                // cascade without tripping a fallback cooldown.
+                AttemptDisposition::Ineligible {
+                    reason: reason.to_owned(),
+                }
+            }
+        }
+    }
+}
+
 /// Evaluates one check run for a comment-only PR bot (`coderabbit`, `cubic`, `sourcery`).
 ///
 /// Checks anchored `rate_limit_headers` against `name`/`output_title` **before**
@@ -1274,6 +1315,7 @@ pub(crate) async fn trigger_mention_comment(
 pub(crate) fn evaluate_comment_bot_check_run(
     run: &GhCheckRun,
     receipt: &PendingReceipt,
+    captured_at: DateTime<Utc>,
     app_slug: &str,
     check_name: &str,
     rate_limit_headers: &[&str],
@@ -1289,11 +1331,12 @@ pub(crate) fn evaluate_comment_bot_check_run(
     }
 
     let verdict = if check_run_header_matches_any(run, rate_limit_headers) {
-        ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
-            retry_after: parse_check_run_retry_after(run, rate_limit_headers),
-            scope: LimitScope::RollingWindow,
-            reason: "review_rate_limited".to_owned(),
-        })
+        ProbeVerdict::Resolved(remaining_retry_after(
+            parse_check_run_retry_after(run, rate_limit_headers),
+            check_run_signal_timestamp(run),
+            captured_at,
+            "review_rate_limited",
+        ))
     } else if run.status.eq_ignore_ascii_case("queued") {
         ProbeVerdict::InProgress {
             evidence: "check_run_queued".to_owned(),

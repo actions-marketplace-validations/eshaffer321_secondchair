@@ -8,10 +8,12 @@ Local execution (`LocalAdapter`) and remote PR orchestration (`PrAdapter`) are *
 
 ```text
 secondchair/
-├── Cargo.toml                  # rust-version = "1.89", edition = "2024"
-├── clippy.toml                 # disallowed-types: HashMap/HashSet in state & compiler
-├── action.yml                  # Composite GitHub Action (Linux musl binary + attestation + source fallback)
+├── Cargo.toml                  # rust-version = "1.89", edition = "2024", license = "MIT"
+├── LICENSE                     # MIT license
+├── clippy.toml                 # disallowed-types: HashMap/HashSet (mandatory in state & compiler; enforced crate-wide)
+├── action.yml                  # Composite GitHub Action (Linux musl prebuilt + attestation + source fallback; macOS tarballs also released)
 ├── docs/design/                # This design suite (00..06)
+├── skills/                     # Bundled agent skills (`secondchair`, `secondchair-setup`)
 ├── src/
 │   ├── lib.rs                  # Internal module exports for bin & integration tests
 │   ├── main.rs                 # Thin entrypoint: tracing stderr init, clap parse, exit-code mapping
@@ -30,6 +32,8 @@ secondchair/
 │   │   ├── state.rs            # LocalState, LocalReservation, FileLocalStore (spawn_blocking File::lock + atomic rename)
 │   │   ├── subprocess.rs       # env_clear() allowlist, process-group killpg, 10 MiB cap, stdin_mode
 │   │   ├── coderabbit_cli.rs   # Structured `coderabbit review --agent` NDJSON adapter (15m default timeout)
+│   │   ├── greptile_cli.rs     # Structured `greptile review` adapter (inline `--instructions`, v4.1.0 classification)
+│   │   ├── agy_cli.rs          # Google Antigravity CLI (`agy`) adapter (`usage --json` preflight, `stream-json` review)
 │   │   └── command.rs          # Generic user-profile command adapter
 │   ├── github/                 # (M1B) Dual-token GitHub REST client
 │   │   ├── mod.rs              # GitHubReadClient, GitHubWriteClient, typed DTOs, marker format/parse
@@ -74,7 +78,7 @@ secondchair/
 | `serde` | `1` | `1.31` | `["derive"]` | M1A | Serialization |
 | `serde_json` | `1` | `1.56` | default (`BTreeMap` backing; **no** `preserve_order`) | M1A | State JSON, NDJSON, REST, `--json` |
 | `toml` | `1.2` | `1.85` | `["parse", "display", "serde"]` | M1A | TOML-only config parsing |
-| `tokio` | `1.54` | `1.85` | `["rt-multi-thread", "macros", "process", "time", "io-util", "fs", "sync"]` | M1A | Async runtime, subprocesses, `spawn_blocking` |
+| `tokio` | `1.54` | `1.85` | `["rt", "rt-multi-thread", "macros", "signal", "process", "time", "io-util"]` | M1A | Async runtime, signals, subprocesses, `spawn_blocking` |
 | `clap` | `4.6` | `1.85` | `["derive", "env", "wrap_help"]` | M1A | CLI parsing (exit `2` on usage error) |
 | `chrono` | `0.4` | `1.62` | `default-features = false, features = ["clock", "serde", "std"]` | M1A | UTC timestamps, RFC 3339 |
 | `thiserror` | `2` | `1.68` | default | M1A | Typed error enums |
@@ -105,6 +109,10 @@ pub enum ProviderKind {
     CodeRabbit,
     #[serde(rename = "coderabbit-cli")]
     CodeRabbitCli,
+    #[serde(rename = "agy-cli")]
+    AgyCli,
+    #[serde(rename = "greptile-cli")]
+    GreptileCli,
     Greptile,
     Cubic,
     Sourcery,
@@ -154,6 +162,10 @@ pub struct LocalRuntime {
     pub head_sha: Option<CommitSha>,
     pub repo: Option<RepoSlug>,
     pub env: Arc<dyn EnvLookup>,
+    pub fresh: bool,
+    pub instructions: Vec<String>,
+    pub prepend_coderabbit_yaml: bool,
+    pub greptile_instructions: Option<GreptileInstructionsPlan>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -404,11 +416,11 @@ All transitions below are implemented as **pure functions** in `src/pr/transitio
 | `ConfigError` | `NotFound`, `Io`, `TomlParse`, `Validation(ValidationError)` | `2` |
 | `StateError` | `Io`, `Lock`, `Serialize`, `Conflict`, `RepositoryMismatch { expected, actual }`, `BudgetExceeded { bytes, max_bytes }`, `UnsupportedSchemaVersion(u32)`, `GitHub(GitHubError)` | `1` (or `5` if auth) |
 | `GitHubError` | `Unauthorized`, `Forbidden { hint }`, `NotFound`, `RateLimited { reset_at }`, `HttpStatus`, `Transport`, `CrossHostRedirect` | `5` (auth), `1` (other) |
-| `SyncError` *(M3)* | `OverwriteRefused { path }`, `SymlinkRefused { path }`, `DriftDetected { paths }`, `Io`, `Render`, `Lockfile` | `3` (overwrite/symlink), `4` (drift), `1` (other) |
+| `SyncError` *(M3)* | `Validation`, `OverwriteRefused { path }`, `SymlinkRefused { path }`, `DriftDetected { paths }`, `Io`, `Render`, `Lockfile` | `2` (`Validation`), `3` (overwrite/symlink), `4` (drift), `1` (other) |
 | `EngineError` | `Config`, `State`, `GitHub`, `AllExhausted`, `AllProvidersFailed`, `AuthFailed` | `6` (`AllExhausted` in `run` or `--fail-on-exhausted`), `7` (`AllProvidersFailed`), `5` (`AuthFailed`), else delegated |
 
 ## 7. Executable Intent & Conventions
 
 * **Compiler-enforced:** `RepoSlug`/`CommitSha`/`PrNumber`/`ProviderName`/`BucketId`/`ResetDay`/`NonZeroU32` newtypes; `#[serde(tag = "kind")]` + `#[serde(deny_unknown_fields)]` (no `#[serde(flatten)]`); `#![forbid(unsafe_code)]` (via `rustix` for `killpg`); `serde-saphyr` `serialize`-only in M3; TOML-only input; `LocalAdapter` vs `PrAdapter` separation (M1A has no `reqwest` dep).
-* **Lint-enforced:** `clippy::disallowed_types` forbids `HashMap`/`HashSet` in `state` and `compiler`; `serde_json` without `preserve_order`.
+* **Lint-enforced:** `clippy::disallowed_types` forbids `HashMap`/`HashSet` crate-wide as a fail-closed guardrail (mandatory in `state` and `compiler`); `serde_json` without `preserve_order`.
 * **Convention & test-enforced:** `PrAdapter::probe()` performs no blocking I/O and holds no state store (synchronous signature + code review + unit tests); secrets never leak into `Debug`, `tracing`, `--json`, or `PrState`; property tests enforce the 3 state-machine invariants ([06 §5](06-roadmap-and-verification.md#5-release-blocking-scenarios--property-invariants)).

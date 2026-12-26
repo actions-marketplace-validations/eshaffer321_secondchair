@@ -1455,6 +1455,8 @@ proptest! {
         let routing = RoutingPolicy::default();
         let comp = CompactionConfig::default();
         let mut state = PrState::empty_for_repo(REPO_ID, now);
+        let mut seen_receipts: Vec<PendingReceipt> = Vec::new();
+        let mut comment_seq = 1u64;
 
         for op in ops {
             let dry_c = TransitionContext {
@@ -1491,7 +1493,102 @@ proptest! {
                     prop_assert_eq!(&state, &snapshot);
                     let live = begin_submit(&state, &req, pol, &live_c).unwrap();
                     if commit_save && let Some(next) = live.next_state {
+                        if let BeginSubmitOutcome::Submitting { receipt, .. } = live.outcome {
+                            seen_receipts.push(receipt);
+                        }
                         state = next;
+                    }
+                }
+                Op::TriggerAccepted { pr_num, override_offset_secs, commit_save } => {
+                    if let Some(cur) = state.pending_dispatches.get(&pr(pr_num)).cloned() {
+                        let pol = policies.iter().find(|p| p.name == cur.provider).unwrap();
+                        comment_seq += 1;
+                        let result = TriggerResult::Accepted {
+                            trigger_comment_id: Some(comment_seq),
+                            dispatched_at_override: Some(now + TimeDelta::seconds(override_offset_secs)),
+                            remote_review_id: Some(format!("rev-{comment_seq}")),
+                        };
+                        let dry = apply_trigger_result(&state, pr(pr_num), cur.target(), &result, pol, &dry_c).unwrap();
+                        prop_assert_eq!(dry.next_state, None);
+                        prop_assert_eq!(&state, &snapshot);
+                        let live = apply_trigger_result(&state, pr(pr_num), cur.target(), &result, pol, &live_c).unwrap();
+                        prop_assert_eq!(dry.outcome, live.outcome);
+                        if commit_save && let Some(next) = live.next_state {
+                            state = next;
+                        }
+                    }
+                }
+                Op::TriggerAmbiguous { pr_num, commit_save } => {
+                    if let Some(cur) = state.pending_dispatches.get(&pr(pr_num)).cloned() {
+                        let pol = policies.iter().find(|p| p.name == cur.provider).unwrap();
+                        let result = TriggerResult::Ambiguous {
+                            reason: "transient_failure".to_owned(),
+                        };
+                        let dry = apply_trigger_result(&state, pr(pr_num), cur.target(), &result, pol, &dry_c).unwrap();
+                        prop_assert_eq!(dry.next_state, None);
+                        prop_assert_eq!(&state, &snapshot);
+                        let live = apply_trigger_result(&state, pr(pr_num), cur.target(), &result, pol, &live_c).unwrap();
+                        prop_assert_eq!(dry.outcome, live.outcome);
+                        if commit_save && let Some(next) = live.next_state {
+                            state = next;
+                        }
+                    }
+                }
+                Op::TriggerRejected { pr_num, disp, commit_save } => {
+                    if let Some(cur) = state.pending_dispatches.get(&pr(pr_num)).cloned() {
+                        let pol = policies.iter().find(|p| p.name == cur.provider).unwrap();
+                        let result = TriggerResult::Rejected(disp.into_disposition());
+                        let dry = apply_trigger_result(&state, pr(pr_num), cur.target(), &result, pol, &dry_c).unwrap();
+                        prop_assert_eq!(dry.next_state, None);
+                        prop_assert_eq!(&state, &snapshot);
+                        let live = apply_trigger_result(&state, pr(pr_num), cur.target(), &result, pol, &live_c).unwrap();
+                        prop_assert_eq!(dry.outcome, live.outcome);
+                        if commit_save && let Some(next) = live.next_state {
+                            state = next;
+                        }
+                    }
+                }
+                Op::ReplayStaleTrigger { seen_idx, disp } => {
+                    if !seen_receipts.is_empty() {
+                        let old = &seen_receipts[seen_idx % seen_receipts.len()];
+                        let is_live_submitting = state
+                            .pending_dispatches
+                            .get(&old.pr_number)
+                            .is_some_and(|r| r.target() == old.target() && r.status == AttemptStatus::Submitting);
+                        if !is_live_submitting {
+                            let pol = policies.iter().find(|p| p.name == old.provider).unwrap();
+                            let result = TriggerResult::Rejected(disp.into_disposition());
+                            let dry = apply_trigger_result(&state, old.pr_number, old.target(), &result, pol, &dry_c).unwrap();
+                            prop_assert_eq!(dry.next_state, None);
+                            prop_assert_eq!(&state, &snapshot);
+                            let live = apply_trigger_result(&state, old.pr_number, old.target(), &result, pol, &live_c).unwrap();
+                            prop_assert_eq!(&dry.outcome, &live.outcome);
+                            prop_assert_eq!(live.next_state, None);
+                            prop_assert_eq!(live.outcome, TriggerTransition::NoOpStaleReceipt);
+                        }
+                    }
+                }
+                Op::ReplayStaleReconcile { seen_idx, disp } => {
+                    if !seen_receipts.is_empty() {
+                        let old = &seen_receipts[seen_idx % seen_receipts.len()];
+                        let is_live_same = state
+                            .pending_dispatches
+                            .get(&old.pr_number)
+                            .is_some_and(|r| r.target() == old.target());
+                        if !is_live_same {
+                            let pol = policies.iter().find(|p| p.name == old.provider);
+                            let ev = ReconcileEvent::Probed {
+                                verdict: ProbeVerdict::Resolved(disp.into_disposition()),
+                                incomplete_evidence_reason: None,
+                            };
+                            let dry = reconcile_pending(&state, old.pr_number, old.target(), &ev, pol, &dry_c).unwrap();
+                            prop_assert_eq!(dry.next_state, None);
+                            prop_assert_eq!(&state, &snapshot);
+                            let live = reconcile_pending(&state, old.pr_number, old.target(), &ev, pol, &live_c).unwrap();
+                            prop_assert_eq!(&dry.outcome, &live.outcome);
+                            prop_assert_eq!(live.next_state, None);
+                            prop_assert_eq!(live.outcome.settlement, ReconcileSettlement::NoPending);
+                        }
                     }
                 }
                 Op::ReconcileWaiting { pr_num, incomplete, commit_save } => {
@@ -1500,6 +1597,74 @@ proptest! {
                         let ev = ReconcileEvent::Probed {
                             verdict: ProbeVerdict::Waiting,
                             incomplete_evidence_reason: incomplete.then(|| "issue_comments_truncated".to_owned()),
+                        };
+                        let dry = reconcile_pending(&state, pr(pr_num), cur.target(), &ev, pol, &dry_c).unwrap();
+                        prop_assert_eq!(dry.next_state, None);
+                        prop_assert_eq!(&state, &snapshot);
+                        let live = reconcile_pending(&state, pr(pr_num), cur.target(), &ev, pol, &live_c).unwrap();
+                        prop_assert_eq!(dry.outcome, live.outcome);
+                        if commit_save && let Some(next) = live.next_state {
+                            state = next;
+                        }
+                    }
+                }
+                Op::ReconcileInProgress { pr_num, commit_save } => {
+                    if let Some(cur) = state.pending_dispatches.get(&pr(pr_num)).cloned() {
+                        let pol = policies.iter().find(|p| p.name == cur.provider);
+                        let ev = ReconcileEvent::Probed {
+                            verdict: ProbeVerdict::InProgress { evidence: "in_progress".to_owned() },
+                            incomplete_evidence_reason: None,
+                        };
+                        let dry = reconcile_pending(&state, pr(pr_num), cur.target(), &ev, pol, &dry_c).unwrap();
+                        prop_assert_eq!(dry.next_state, None);
+                        prop_assert_eq!(&state, &snapshot);
+                        let live = reconcile_pending(&state, pr(pr_num), cur.target(), &ev, pol, &live_c).unwrap();
+                        prop_assert_eq!(dry.outcome, live.outcome);
+                        if commit_save && let Some(next) = live.next_state {
+                            state = next;
+                        }
+                    }
+                }
+                Op::ReconcileMarker { pr_num, commit_save } => {
+                    if let Some(cur) = state.pending_dispatches.get(&pr(pr_num)).cloned() {
+                        let pol = policies.iter().find(|p| p.name == cur.provider);
+                        comment_seq += 1;
+                        let ev = ReconcileEvent::TrustedMarkerFound {
+                            comment_id: comment_seq,
+                            created_at: now,
+                        };
+                        let dry = reconcile_pending(&state, pr(pr_num), cur.target(), &ev, pol, &dry_c).unwrap();
+                        prop_assert_eq!(dry.next_state, None);
+                        prop_assert_eq!(&state, &snapshot);
+                        let live = reconcile_pending(&state, pr(pr_num), cur.target(), &ev, pol, &live_c).unwrap();
+                        prop_assert_eq!(dry.outcome, live.outcome);
+                        if commit_save && let Some(next) = live.next_state {
+                            state = next;
+                        }
+                    }
+                }
+                Op::ReconcileResolved { pr_num, disp, commit_save } => {
+                    if let Some(cur) = state.pending_dispatches.get(&pr(pr_num)).cloned() {
+                        let pol = policies.iter().find(|p| p.name == cur.provider);
+                        let ev = ReconcileEvent::Probed {
+                            verdict: ProbeVerdict::Resolved(disp.into_disposition()),
+                            incomplete_evidence_reason: None,
+                        };
+                        let dry = reconcile_pending(&state, pr(pr_num), cur.target(), &ev, pol, &dry_c).unwrap();
+                        prop_assert_eq!(dry.next_state, None);
+                        prop_assert_eq!(&state, &snapshot);
+                        let live = reconcile_pending(&state, pr(pr_num), cur.target(), &ev, pol, &live_c).unwrap();
+                        prop_assert_eq!(dry.outcome, live.outcome);
+                        if commit_save && let Some(next) = live.next_state {
+                            state = next;
+                        }
+                    }
+                }
+                Op::ReconcileEvict { pr_num, commit_save } => {
+                    if let Some(cur) = state.pending_dispatches.get(&pr(pr_num)).cloned() {
+                        let pol = policies.iter().find(|p| p.name == cur.provider);
+                        let ev = ReconcileEvent::Evict {
+                            reason: EvictionReason::HeadShaChanged,
                         };
                         let dry = reconcile_pending(&state, pr(pr_num), cur.target(), &ev, pol, &dry_c).unwrap();
                         prop_assert_eq!(dry.next_state, None);
@@ -1520,11 +1685,33 @@ proptest! {
                     prop_assert_eq!(dry.next_state, None);
                     prop_assert_eq!(&state, &snapshot);
                     let live = reset_providers(&state, &opts, &live_c).unwrap();
+                    prop_assert_eq!(dry.outcome, live.outcome);
                     if let Some(next) = live.next_state {
                         state = next;
                     }
                 }
-                _ => {}
+                Op::AdoptOrphan { pr_num, sha_id, provider_idx, attempt } => {
+                    let pol = &policies[(provider_idx % 2) as usize];
+                    comment_seq += 1;
+                    let marker = OrphanedMarker {
+                        repository_id: REPO_ID,
+                        pr_number: pr(pr_num),
+                        sha: sha(sha_id),
+                        provider: Some(pol.name.clone()),
+                        attempt,
+                        comment_id: comment_seq,
+                        created_at: now,
+                        pr_author: "alice".to_owned(),
+                    };
+                    let dry = adopt_orphaned_marker(&state, &marker, Some(pol), &dry_c).unwrap();
+                    prop_assert_eq!(dry.next_state, None);
+                    prop_assert_eq!(&state, &snapshot);
+                    let live = adopt_orphaned_marker(&state, &marker, Some(pol), &live_c).unwrap();
+                    prop_assert_eq!(dry.outcome, live.outcome);
+                    if let Some(next) = live.next_state {
+                        state = next;
+                    }
+                }
             }
         }
 
@@ -1547,19 +1734,27 @@ proptest! {
             ledger_ttl_days: 30,
             max_ledger_entries: 10,
         };
-        let mut a = state.clone();
-        let mut b = state.clone();
-        let ra = compact_pr_state(&mut a, &cfg, &test_comp, CompactionMode::Standard, now);
-        let rb = compact_pr_state(&mut b, &cfg, &test_comp, CompactionMode::Standard, now);
-        prop_assert_eq!(ra.is_ok(), rb.is_ok());
-        prop_assert_eq!(a.to_json_bytes().unwrap(), b.to_json_bytes().unwrap());
-        let pending_after: BTreeSet<PrNumber> = a.pending_dispatches.keys().copied().collect();
-        prop_assert_eq!(pending_before, pending_after);
-        if ra.is_ok() {
-            let bytes_1 = a.to_json_bytes().unwrap();
-            prop_assert!(bytes_1.len() <= budget);
-            compact_pr_state(&mut a, &cfg, &test_comp, CompactionMode::Standard, now).unwrap();
-            prop_assert_eq!(a.to_json_bytes().unwrap(), bytes_1);
+        for mode in [CompactionMode::Standard, CompactionMode::ReserveSubmitting] {
+            let mut a = state.clone();
+            let mut b = state.clone();
+            let ra = compact_pr_state(&mut a, &cfg, &test_comp, mode, now);
+            let rb = compact_pr_state(&mut b, &cfg, &test_comp, mode, now);
+            prop_assert_eq!(ra.is_ok(), rb.is_ok());
+            prop_assert_eq!(a.to_json_bytes().unwrap(), b.to_json_bytes().unwrap());
+            let pending_after: BTreeSet<PrNumber> = a.pending_dispatches.keys().copied().collect();
+            prop_assert_eq!(&pending_before, &pending_after);
+            if ra.is_ok() {
+                let bytes_1 = a.to_json_bytes().unwrap();
+                let expected_limit = match mode {
+                    CompactionMode::Standard => budget,
+                    CompactionMode::ReserveSubmitting => {
+                        budget.saturating_sub(test_comp.reserve_headroom_bytes)
+                    }
+                };
+                prop_assert!(bytes_1.len() <= expected_limit);
+                compact_pr_state(&mut a, &cfg, &test_comp, mode, now).unwrap();
+                prop_assert_eq!(a.to_json_bytes().unwrap(), bytes_1);
+            }
         }
     }
 }

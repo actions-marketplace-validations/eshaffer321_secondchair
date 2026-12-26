@@ -606,7 +606,7 @@ fn clean_write_creates_0644_files_deterministic_lockfile_and_idempotent_rerun() 
     ];
 
     // Before first write, check_targets reports DriftDetected (exit 4) without creating files.
-    let missing_err = check_targets(dir.path(), &targets).unwrap_err();
+    let missing_err = check_targets(dir.path(), &targets, false).unwrap_err();
     assert_eq!(missing_err.exit_code(), exit_code::SYNC_DRIFT);
     assert!(matches!(
         missing_err,
@@ -640,14 +640,14 @@ fn clean_write_creates_0644_files_deterministic_lockfile_and_idempotent_rerun() 
     assert_eq!(parsed.schema_version, SYNC_LOCK_SCHEMA_VERSION);
     assert_eq!(
         parsed.files.get(".coderabbit.yaml").map(String::as_str),
-        Some(sha256_digest(targets[1].contents.as_bytes()).as_str())
+        Some("sha256:042a4b5943d84bcd4c897759b8e1d9ad2f87640adac4fd98d45557902c15da8b")
     );
     assert_eq!(
         parsed
             .files
             .get(".greptile/config.json")
             .map(String::as_str),
-        Some(sha256_digest(targets[0].contents.as_bytes()).as_str())
+        Some("sha256:77f1b95c09656e46094f4f3a4d7b11775c96b1b943bcaab8759345754c0294f3")
     );
     for digest in parsed.files.values() {
         assert!(is_valid_sha256_digest(digest));
@@ -668,7 +668,11 @@ fn clean_write_creates_0644_files_deterministic_lockfile_and_idempotent_rerun() 
     }
 
     // Read-only check is clean.
-    check_targets(dir.path(), &targets).unwrap();
+    let check_report = check_targets(dir.path(), &targets, false).unwrap();
+    assert!(check_report.enabled);
+    assert!(check_report.clean);
+    assert!(check_report.obsolete_kept.is_empty());
+    assert!(check_report.warnings.is_empty());
 
     // Second apply is a no-op (`unchanged`).
     let second = apply_targets(dir.path(), &targets, SyncApplyOptions::default(), &clock).unwrap();
@@ -705,7 +709,7 @@ fn hand_edit_below_header_and_inside_json_refused_before_any_write() {
         ),
         target(VendorConfigKind::Greptile, "{\n  \"strictness\": 1\n}\n"),
     ];
-    let check_err = check_targets(dir.path(), &updated).unwrap_err();
+    let check_err = check_targets(dir.path(), &updated, false).unwrap_err();
     assert_eq!(check_err.exit_code(), exit_code::OVERWRITE_OR_SYMLINK);
     assert!(matches!(check_err, SyncError::OverwriteRefused { .. }));
 
@@ -730,7 +734,7 @@ fn hand_edit_below_header_and_inside_json_refused_before_any_write() {
         "{\n  \"strictness\": 3\n}\n",
     )
     .unwrap();
-    let json_check_err = check_targets(dir.path(), &initial).unwrap_err();
+    let json_check_err = check_targets(dir.path(), &initial, false).unwrap_err();
     assert_eq!(json_check_err.exit_code(), exit_code::OVERWRITE_OR_SYMLINK);
     assert!(matches!(json_check_err, SyncError::OverwriteRefused { .. }));
     let json_apply_err =
@@ -745,20 +749,20 @@ fn hand_edit_below_header_and_inside_json_refused_before_any_write() {
         &initial[1].contents,
     )
     .unwrap();
-    let drift_err = check_targets(dir.path(), &updated).unwrap_err();
+    let drift_err = check_targets(dir.path(), &updated, false).unwrap_err();
     assert_eq!(drift_err.exit_code(), exit_code::SYNC_DRIFT);
     assert!(matches!(drift_err, SyncError::DriftDetected { ref paths } if paths.len() == 3));
 
     let applied = apply_targets(dir.path(), &updated, SyncApplyOptions::default(), &clock).unwrap();
     assert_eq!(applied.written.len(), 3);
-    check_targets(dir.path(), &updated).unwrap();
+    check_targets(dir.path(), &updated, false).unwrap();
 
     // 4. Unmanaged file (even with byte-identical content) is refused without `--force`.
     let unmanaged_dir = tempdir().unwrap();
     fs::write(unmanaged_dir.path().join("cubic.yaml"), "version: 1\n").unwrap();
     let one = vec![target(VendorConfigKind::Cubic, "version: 1\n")];
     assert!(matches!(
-        check_targets(unmanaged_dir.path(), &one),
+        check_targets(unmanaged_dir.path(), &one, false),
         Err(SyncError::OverwriteRefused { .. })
     ));
     assert!(matches!(
@@ -796,7 +800,7 @@ fn symlinks_are_refused_without_touching_outside_victims() {
         target(VendorConfigKind::Cubic, "version: 1\n"),
     ];
     for res in [
-        check_targets(r1.path(), &t1),
+        check_targets(r1.path(), &t1, false).map(|_| ()),
         apply_targets(r1.path(), &t1, force_opts, &clock).map(|_| ()),
     ] {
         let err = res.unwrap_err();
@@ -822,7 +826,7 @@ fn symlinks_are_refused_without_touching_outside_victims() {
     symlink(&outside_dir, r3.path().join(".greptile")).unwrap();
     let t3 = vec![target(VendorConfigKind::Greptile, "{}\n")];
     assert!(matches!(
-        check_targets(r3.path(), &t3),
+        check_targets(r3.path(), &t3, false),
         Err(SyncError::SymlinkRefused { .. })
     ));
     assert!(matches!(
@@ -836,7 +840,7 @@ fn symlinks_are_refused_without_touching_outside_victims() {
     symlink(&outside_dir, r4.path().join(".secondchair")).unwrap();
     let t4 = vec![target(VendorConfigKind::Cubic, "version: 1\n")];
     assert!(matches!(
-        check_targets(r4.path(), &t4),
+        check_targets(r4.path(), &t4, false),
         Err(SyncError::SymlinkRefused { .. })
     ));
     assert!(matches!(
@@ -851,7 +855,7 @@ fn symlinks_are_refused_without_touching_outside_victims() {
     fs::create_dir(r5.path().join(".secondchair")).unwrap();
     symlink(&victim_file, r5.path().join(SYNC_LOCK_RELATIVE_PATH)).unwrap();
     assert!(matches!(
-        check_targets(r5.path(), &t4),
+        check_targets(r5.path(), &t4, false),
         Err(SyncError::SymlinkRefused { .. })
     ));
     assert!(matches!(
@@ -1022,7 +1026,7 @@ fn interrupted_write_after_two_of_five_targets_recovers_cleanly_with_force() {
     )
     .unwrap();
     assert_eq!(lock.files.len(), 5);
-    check_targets(dir.path(), &targets).unwrap();
+    check_targets(dir.path(), &targets, false).unwrap();
 }
 
 #[test]
@@ -1163,7 +1167,7 @@ fn lockfile_on_disk_rejects_malformed_manifests_and_disabled_sync_is_noop() {
     .unwrap();
 
     let targets = vec![target(VendorConfigKind::Cubic, "version: 1\n")];
-    let err = check_targets(dir.path(), &targets).unwrap_err();
+    let err = check_targets(dir.path(), &targets, false).unwrap_err();
     assert_eq!(err.exit_code(), exit_code::RUNTIME);
     assert!(matches!(err, SyncError::Lockfile { .. }));
     assert!(err.source().is_none());
@@ -1184,7 +1188,11 @@ fn lockfile_on_disk_rejects_malformed_manifests_and_disabled_sync_is_noop() {
         targets: targets.clone(),
         warnings: Vec::new(),
     };
-    check_sync(dir.path(), &plan, &disabled_cfg).unwrap();
+    let disabled_check = check_sync(dir.path(), &plan, &disabled_cfg, true).unwrap();
+    assert!(!disabled_check.enabled);
+    assert!(disabled_check.clean);
+    assert!(disabled_check.obsolete_kept.is_empty());
+    assert!(disabled_check.warnings.is_empty());
     let report = apply_sync(
         dir.path(),
         &plan,
@@ -1287,7 +1295,7 @@ fn review_regressions_unmanaged_prune_duplicate_keys_caps_backup_mode_and_collis
         ("oversized", vec![b' '; 1024 * 1024 + 1]),
     ] {
         fs::write(prune_dir.path().join(SYNC_LOCK_RELATIVE_PATH), &raw).unwrap();
-        let err = check_targets(prune_dir.path(), &[]).unwrap_err();
+        let err = check_targets(prune_dir.path(), &[], false).unwrap_err();
         assert_eq!(err.exit_code(), exit_code::RUNTIME, "label={label}");
         assert!(matches!(err, SyncError::Lockfile { .. }), "label={label}");
     }
@@ -1299,6 +1307,7 @@ fn review_regressions_unmanaged_prune_duplicate_keys_caps_backup_mode_and_collis
     let big_err = check_targets(
         big_dir.path(),
         &[target(VendorConfigKind::CodeRabbit, "a\n")],
+        false,
     )
     .unwrap_err();
     assert_eq!(big_err.exit_code(), exit_code::RUNTIME);
@@ -1410,4 +1419,88 @@ fn review_regressions_unmanaged_prune_duplicate_keys_caps_backup_mode_and_collis
     assert_eq!(ids[3], "dup-3");
     let unique: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
     assert_eq!(unique.len(), 1_000);
+}
+
+#[test]
+fn check_targets_reports_obsolete_entries_and_enforces_precedence() {
+    let dir = tempdir().unwrap();
+    let clock = FixedClock(1_700_004_000);
+    let initial = vec![
+        target(VendorConfigKind::CodeRabbit, "cr: 1\n"),
+        target(VendorConfigKind::Cubic, "version: 1\n"),
+    ];
+    apply_targets(dir.path(), &initial, SyncApplyOptions::default(), &clock).unwrap();
+
+    // Disable cubic -> clean obsolete entry reported with warning on fail_on_obsolete = false.
+    let active_only = vec![target(VendorConfigKind::CodeRabbit, "cr: 1\n")];
+    let report = check_targets(dir.path(), &active_only, false).unwrap();
+    assert!(report.enabled);
+    assert!(report.clean);
+    assert_eq!(report.obsolete_kept, vec!["cubic.yaml"]);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("cubic.yaml") && w.contains("--prune"))
+    );
+
+    // With `fail_on_obsolete = true`, returns `DriftDetected` (exit 4) with zero writes.
+    let lock_before = fs::read_to_string(dir.path().join(SYNC_LOCK_RELATIVE_PATH)).unwrap();
+    let obs_err = check_targets(dir.path(), &active_only, true).unwrap_err();
+    assert_eq!(obs_err.exit_code(), exit_code::SYNC_DRIFT);
+    assert!(matches!(
+        obs_err,
+        SyncError::DriftDetected { ref paths } if paths == &vec![PathBuf::from("cubic.yaml")]
+    ));
+    assert!(dir.path().join("cubic.yaml").exists());
+    assert_eq!(
+        fs::read_to_string(dir.path().join(SYNC_LOCK_RELATIVE_PATH)).unwrap(),
+        lock_before
+    );
+
+    // Already-absent obsolete target is still listed in `obsolete_kept` with a stale-lock warning.
+    fs::remove_file(dir.path().join("cubic.yaml")).unwrap();
+    let absent_report = check_targets(dir.path(), &active_only, false).unwrap();
+    assert_eq!(absent_report.obsolete_kept, vec!["cubic.yaml"]);
+    assert!(
+        absent_report
+            .warnings
+            .iter()
+            .any(|w| w.contains("cubic.yaml") && w.contains("already absent"))
+    );
+    let absent_err = check_targets(dir.path(), &active_only, true).unwrap_err();
+    assert_eq!(absent_err.exit_code(), exit_code::SYNC_DRIFT);
+    assert!(matches!(
+        absent_err,
+        SyncError::DriftDetected { ref paths } if paths == &vec![PathBuf::from("cubic.yaml")]
+    ));
+
+    // Hand-edited obsolete target returns `OverwriteRefused` (exit 3), even with `fail_on_obsolete = true`.
+    fs::write(dir.path().join("cubic.yaml"), "hand-edited: true\n").unwrap();
+    let edited_err = check_targets(dir.path(), &active_only, true).unwrap_err();
+    assert_eq!(edited_err.exit_code(), exit_code::OVERWRITE_OR_SYMLINK);
+    assert!(matches!(edited_err, SyncError::OverwriteRefused { .. }));
+
+    // Non-regular obsolete target (directory) returns `OverwriteRefused` (exit 3).
+    fs::remove_file(dir.path().join("cubic.yaml")).unwrap();
+    fs::create_dir(dir.path().join("cubic.yaml")).unwrap();
+    let dir_err = check_targets(dir.path(), &active_only, true).unwrap_err();
+    assert_eq!(dir_err.exit_code(), exit_code::OVERWRITE_OR_SYMLINK);
+    assert!(matches!(dir_err, SyncError::OverwriteRefused { .. }));
+
+    // Symlinked obsolete target returns `SymlinkRefused` (exit 3), taking precedence even over
+    // a drifted active target and `fail_on_obsolete = true`.
+    #[cfg(unix)]
+    {
+        let outside = tempdir().unwrap();
+        let victim = outside.path().join("victim.yaml");
+        fs::write(&victim, "secret\n").unwrap();
+        fs::remove_dir(dir.path().join("cubic.yaml")).unwrap();
+        symlink(&victim, dir.path().join("cubic.yaml")).unwrap();
+
+        let drifted_active = vec![target(VendorConfigKind::CodeRabbit, "cr: 2\n")];
+        let sym_err = check_targets(dir.path(), &drifted_active, true).unwrap_err();
+        assert_eq!(sym_err.exit_code(), exit_code::OVERWRITE_OR_SYMLINK);
+        assert!(matches!(sym_err, SyncError::SymlinkRefused { .. }));
+    }
 }

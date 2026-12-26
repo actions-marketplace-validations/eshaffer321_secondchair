@@ -56,7 +56,7 @@ use crate::github::client::{
     build_default_http_client,
 };
 use crate::local::agy_cli::MAX_INSTRUCTIONS_BYTES;
-use crate::local::coderabbit_cli::has_config_flag;
+use crate::local::coderabbit_cli::{has_config_flag, strip_heartbeat_lines};
 use crate::local::greptile_cli::{
     GreptileInstructionsLoadError, GreptileInstructionsPlan, has_instructions_flag,
     load_greptile_instructions,
@@ -87,13 +87,27 @@ const GITHUB_VAR_BACKEND_NAME: &str = "github_actions_var";
 const GITHUB_READ_TOKEN_ENV: &str = "GITHUB_TOKEN";
 const GITHUB_WRITE_TOKEN_ENV: &str = "SECONDCHAIR_GITHUB_TOKEN";
 
+const EXIT_CODES_HELP: &str = "\
+Exit codes:
+  0    Success (including no-op, AlreadyCompleted, Unconfirmed, Waiting, sync --check clean, CI dispatch AllExhausted by default)
+  1    Runtime, I/O, state conflict, or BudgetExceeded error
+  2    Usage/validation error, unsupported backend, remote write outside CI, or local coderabbit-cli --gate failure
+  3    Overwrite or symlink refusal (run/init/sync)
+  4    Sync drift detected (sync --check)
+  5    Authentication or missing token error
+  6    All profiles/providers exhausted (run, or dispatch --fail-on-exhausted)
+  7    All attempted providers failed (run; FailedTransient or FailedConfig)
+  130  Interrupted by SIGINT
+  143  Terminated by SIGTERM";
+
 /// Stateful, quota-aware failover router for local and GitHub AI code reviewers.
 #[derive(Debug, Parser)]
 #[command(
     name = "secondchair",
     version,
     about = "Stateful, quota-aware failover router for local and GitHub AI code reviewers",
-    arg_required_else_help = true
+    arg_required_else_help = true,
+    after_long_help = EXIT_CODES_HELP
 )]
 pub struct Cli {
     /// Path to repository configuration (defaults to `<repo-root>/.secondchair.toml`).
@@ -243,6 +257,8 @@ pub struct RunArgs {
     /// For `coderabbit-cli`, prepends `.coderabbit.yaml` first when present as a regular file.
     /// For `greptile-cli`, `.coderabbit.yaml` is excluded and combined contents exceeding
     /// 2,000 UTF-16 code units (or failing content checks) are omitted with a warning.
+    /// Inline `--instructions=<TEXT>` is visible to local process inspection (`ps` /
+    /// `/proc/<pid>/cmdline`); never pass secret-bearing files.
     /// For `agy-cli`, `.coderabbit.yaml` is excluded and combined contents must be valid
     /// UTF-8 within 256 KiB.
     /// Never accepts `-c`/`--config` aliases (which collide with global `--config <PATH>`).
@@ -257,6 +273,11 @@ pub struct RunArgs {
     /// Include raw child `stderr` in `--json` output on successful runs when `stdout` is non-empty.
     #[arg(long)]
     pub include_stderr: bool,
+
+    /// Preserve raw `coderabbit-cli` `"type": "heartbeat"` NDJSON frames in `--json` `data.stdout`
+    /// on successful runs.
+    #[arg(long)]
+    pub raw_stdout: bool,
 }
 
 /// Arguments for `secondchair reset`.
@@ -358,6 +379,10 @@ pub struct SyncArgs {
     /// Delete obsolete managed vendor config files whose digests still match `.secondchair/sync.lock`.
     #[arg(long, conflicts_with = "check")]
     pub prune: bool,
+
+    /// With `--check`, exit with code `4` if obsolete managed targets remain in `.secondchair/sync.lock`.
+    #[arg(long, requires = "check", conflicts_with_all = ["dry_run", "force", "backup", "prune"])]
+    pub fail_on_obsolete: bool,
 }
 
 /// Sanitized error returned by [`execute`].
@@ -1129,7 +1154,6 @@ async fn execute_inner(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn execute_run(
     paths: &ResolvedPathFlags,
     args: &RunArgs,
@@ -1291,6 +1315,23 @@ async fn execute_run(
         },
     )
     .await?;
+
+    // Strip `coderabbit-cli` liveness heartbeat frames from `--json` output on
+    // successful runs before checking whether `stdout` is non-empty for
+    // `--include-stderr`, unless `--raw-stdout` opts back in. Check `profiles`
+    // directly because `profile_kinds` is only populated when `--fresh` or
+    // `--instructions` is passed.
+    if json
+        && !args.raw_stdout
+        && let LocalRunReport::Completed {
+            profile, stdout, ..
+        } = &mut report
+        && profiles
+            .iter()
+            .any(|(id, cfg)| *id == profile && cfg.kind() == ProviderKind::CodeRabbitCli)
+    {
+        *stdout = strip_heartbeat_lines(stdout);
+    }
 
     // Keep calling agents' context windows clean: omit verbose child `stderr`
     // traces (e.g. Codex tool-call logs) in `--json` mode when a successful run
@@ -1732,14 +1773,12 @@ async fn execute_sync(
     };
 
     if args.check {
-        check_sync(&repo_root, &plan, &repo_cfg.sync)?;
+        let report = check_sync(&repo_root, &plan, &repo_cfg.sync, args.fail_on_obsolete)?;
+        let warnings = report.warnings.clone();
         return Ok(CommandExecution {
             command: "sync",
-            report: CommandReport::SyncCheck(SyncCheckReport {
-                enabled: plan.enabled,
-                clean: true,
-            }),
-            warnings: plan.warnings,
+            report: CommandReport::SyncCheck(report),
+            warnings,
         });
     }
     if args.dry_run {
@@ -3166,6 +3205,7 @@ mod tests {
             fresh: false,
             instructions: Vec::new(),
             include_stderr: false,
+            raw_stdout: false,
         });
         let status_cmd = Commands::Status(StatusArgs { repo: None });
         let repo: RepoSlug = "acme/secondchair".parse().unwrap();

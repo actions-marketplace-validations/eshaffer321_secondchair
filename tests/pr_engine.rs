@@ -1258,10 +1258,6 @@ async fn scenario_3_cascade_crash_marker_recovery_trust_and_watermarks() {
         Vec::<String>::new(),
     );
     assert!(!bot_trust.is_trusted_comment(&sample_comment));
-    let _ = GhApp {
-        id: 1,
-        slug: "my-app".to_owned(),
-    };
 }
 
 #[tokio::test]
@@ -1369,7 +1365,7 @@ async fn scenario_4_coderabbit_passing_rate_limited_check_cascades_via_reconcile
                 ref reason,
             },
             ..
-        } if d == Duration::from_secs(600) && reason == "review_rate_limited"
+        } if d == Duration::from_secs(585) && reason == "review_rate_limited"
     ));
     assert!(matches!(
         outcome.cascade,
@@ -1592,11 +1588,22 @@ async fn scenario_5_reconcile_evicts_invalidated_prs_and_providers_without_break
         )),
     )
     .unwrap();
+    let trigger_mode_changed = ConfiguredPrProvider::new(
+        policy("coderabbit", ProviderKind::CodeRabbit, TriggerMode::Api),
+        Arc::new(StubAdapter::new(
+            "coderabbit",
+            ProviderKind::CodeRabbit,
+            TriggerMode::Api,
+            EvidenceRequirements::default(),
+        )),
+    )
+    .unwrap();
 
     for (expected_reason, providers) in [
         ("provider_removed", vec![]),
         ("provider_disabled", vec![disabled_provider]),
         ("provider_kind_changed", vec![kind_changed]),
+        ("provider_kind_changed", vec![trigger_mode_changed]),
     ] {
         let srv = MockServer::start().await;
         let initial = make_pending_state(
@@ -4629,5 +4636,821 @@ async fn review_regressions_medium_and_low_findings() {
             ))
         ));
         assert_eq!(err.exit_code(), exit_code::USAGE_OR_VALIDATION);
+    }
+}
+
+#[tokio::test]
+async fn issue_38_coderabbit_auto_review_disabled_skip_waits_and_settles_cleanly() {
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 26, 5, 11, 30).unwrap();
+    let t_skip = Utc.with_ymd_and_hms(2026, 12, 26, 5, 11, 32).unwrap();
+    let t_done = Utc.with_ymd_and_hms(2026, 12, 26, 5, 11, 40).unwrap();
+    let head: CommitSha = "0123456789abcdef0123456789abcdef01234567".parse().unwrap();
+    let skipped_only = || {
+        json!({
+            "total_count": 1,
+            "check_runs": [{
+                "id": 900_000_000_102u64,
+                "name": "CodeRabbit",
+                "head_sha": head.as_str(),
+                "status": "completed",
+                "conclusion": "skipped",
+                "started_at": t0.to_rfc3339(),
+                "completed_at": t_skip.to_rfc3339(),
+                "output": {
+                    "title": "Review skipped: automatic reviews are disabled",
+                    "summary": "Result: Skipped"
+                },
+                "app": {"id": 347_564, "slug": "coderabbitai"}
+            }]
+        })
+    };
+    let finished_plus_skipped = || {
+        json!({
+            "total_count": 2,
+            "check_runs": [
+                {
+                    "id": 900_000_000_101u64,
+                    "name": "CodeRabbit",
+                    "head_sha": head.as_str(),
+                    "status": "completed",
+                    "conclusion": "success",
+                    "started_at": t0.to_rfc3339(),
+                    "completed_at": t_done.to_rfc3339(),
+                    "output": {
+                        "title": "Finished",
+                        "summary": "Review completed."
+                    },
+                    "app": {"id": 347_564, "slug": "coderabbitai"}
+                },
+                {
+                    "id": 900_000_000_102u64,
+                    "name": "CodeRabbit",
+                    "head_sha": head.as_str(),
+                    "status": "completed",
+                    "conclusion": "skipped",
+                    "started_at": t0.to_rfc3339(),
+                    "completed_at": t_skip.to_rfc3339(),
+                    "output": {
+                        "title": "Review skipped: automatic reviews are disabled",
+                        "summary": "Result: Skipped"
+                    },
+                    "app": {"id": 347_564, "slug": "coderabbitai"}
+                }
+            ]
+        })
+    };
+
+    // Direct probe check: attempt == 1 with only auto-review-disabled skipped run returns Waiting.
+    let adapter = CodeRabbitAdapter::with_defaults(pname("coderabbit"));
+    let receipt = make_pending_state(
+        38,
+        &head,
+        "coderabbit",
+        ProviderKind::CodeRabbit,
+        TriggerMode::Comment,
+        AttemptStatus::Pending,
+        1,
+        "octocat",
+        t0,
+    )
+    .pending_dispatches
+    .remove(&pr(38))
+    .unwrap();
+    let skip_only_ev = PrEvidence {
+        repo: repo(),
+        pr_number: pr(38),
+        head_sha: head.clone(),
+        captured_at: t_skip,
+        issue_comments: Some(secondchair::pr::PagedResult {
+            items: Vec::new(),
+            truncated: false,
+        }),
+        reviews: Some(secondchair::pr::PagedResult {
+            items: Vec::new(),
+            truncated: false,
+        }),
+        check_runs: Some(secondchair::pr::PagedResult {
+            items: vec![secondchair::github::GhCheckRun {
+                id: 900_000_000_102,
+                name: "CodeRabbit".to_owned(),
+                head_sha: head.clone(),
+                status: "completed".to_owned(),
+                conclusion: Some("skipped".to_owned()),
+                started_at: Some(t0),
+                completed_at: Some(t_skip),
+                output_title: Some("Review skipped: automatic reviews are disabled".to_owned()),
+                output_summary: Some("Result: Skipped".to_owned()),
+                app: Some(GhApp {
+                    id: 347_564,
+                    slug: "coderabbitai".to_owned(),
+                }),
+            }],
+            truncated: false,
+        }),
+        commit_statuses: None,
+        remote_poll: RemotePollState::NotRequested,
+    };
+    assert_eq!(
+        adapter.probe(&receipt, &skip_only_ev),
+        ProbeVerdict::Waiting
+    );
+
+    // 1a. Fresh dispatch (attempt == 1, no pre-dispatch check-runs baseline call) -> Waiting on
+    // skipped-only run -> settles cleanly as Succeeded when companion Finished run arrives.
+    let srv_finish = MockServer::start().await;
+    let clock = StepClock::new(t0);
+    let vars = VarBackend::new(None);
+    vars.mount(&srv_finish).await;
+    mount_open_pr(&srv_finish, 38, &head, "octocat").await;
+    mount_user(&srv_finish, "pat-bot").await;
+    mount_comments(&srv_finish, 38, json!([])).await;
+    mount_reviews(&srv_finish, 38, json!([])).await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/secondchair/issues/38/comments"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": 501,
+            "body": "@coderabbitai review",
+            "created_at": t0.to_rfc3339(),
+            "updated_at": t0.to_rfc3339(),
+            "user": {"id": 42, "login": "pat-bot", "type": "User"}
+        })))
+        .expect(1)
+        .mount(&srv_finish)
+        .await;
+    // Expect exactly 2 check-runs reads (both from reconcile_pr, zero from attempt == 1 dispatch).
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/repos/acme/secondchair/commits/{head}/check-runs"
+        )))
+        .and(query_param("filter", "all"))
+        .and(query_param("check_name", "CodeRabbit"))
+        .respond_with(SequenceResponder::new(vec![
+            ResponseTemplate::new(200).set_body_json(skipped_only()),
+            ResponseTemplate::new(200).set_body_json(finished_plus_skipped()),
+        ]))
+        .expect(2)
+        .mount(&srv_finish)
+        .await;
+
+    let cfg = PrEngineConfig::new(
+        PrEngineRoutingConfig::default(),
+        PrDispatchTriggerConfig::default(),
+        CompactionConfig::default(),
+        vec![coderabbit_provider("coderabbit")],
+    )
+    .unwrap();
+    let (rt, store) = build_harness(&srv_finish.uri(), &clock);
+    let dispatched = dispatch_pr(
+        &repo(),
+        pr(38),
+        &cfg,
+        &store,
+        &rt,
+        &clock,
+        DispatchOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(dispatched, DispatchReport::Dispatched { .. }));
+
+    clock.set(t_skip);
+    let waiting = reconcile_pr(
+        &repo(),
+        pr(38),
+        &cfg,
+        &store,
+        &rt,
+        &clock,
+        ReconcileOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(waiting.cascade.is_none());
+    assert!(matches!(
+        waiting.settlement,
+        ReconcileSettlement::Waiting { .. }
+    ));
+    let mid_state = vars.state().unwrap();
+    assert!(mid_state.pending_dispatches.contains_key(&pr(38)));
+    assert_eq!(
+        mid_state
+            .ledger_entry(pr(38), &head)
+            .unwrap()
+            .terminal_state,
+        None
+    );
+
+    clock.set(t_done);
+    let finished = reconcile_pr(
+        &repo(),
+        pr(38),
+        &cfg,
+        &store,
+        &rt,
+        &clock,
+        ReconcileOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        finished.settlement,
+        ReconcileSettlement::Resolved {
+            disposition: AttemptDisposition::Succeeded { ref evidence, .. },
+            ..
+        } if evidence == "check_run_success"
+    ));
+
+    // 1b. In-place rate-limit comment edit alongside skipped-only check run -> QuotaDenied + cascade.
+    let srv_rl = MockServer::start().await;
+    let clock_rl = StepClock::new(Utc.with_ymd_and_hms(2026, 12, 26, 5, 12, 0).unwrap());
+    let initial_rl = make_pending_state(
+        39,
+        &head,
+        "coderabbit",
+        ProviderKind::CodeRabbit,
+        TriggerMode::Comment,
+        AttemptStatus::Pending,
+        1,
+        "octocat",
+        t0,
+    );
+    let vars_rl = VarBackend::new(Some(&initial_rl));
+    vars_rl.mount(&srv_rl).await;
+    mount_open_pr(&srv_rl, 39, &head, "octocat").await;
+    mount_user(&srv_rl, "pat-bot").await;
+    mount_reviews(&srv_rl, 39, json!([])).await;
+    mount_check_runs(&srv_rl, &head, skipped_only()).await;
+    let edited_body = format!(
+        concat!(
+            "<!-- coderabbit-ai-generated:v1 -->\n",
+            "<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\n",
+            "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\n\n",
+            "> [!WARNING]\n",
+            "> ## Review limit reached\n",
+            ">\n",
+            "> **Next included review available in 12 minutes.**\n\n",
+            "<details>\n",
+            "<summary>Run configuration</summary>\n",
+            "- **Commit**: [0123456](<https://github.com/acme/secondchair/commit/{head}>)\n",
+            "</details>\n"
+        ),
+        head = head.as_str()
+    );
+    mount_comments(
+        &srv_rl,
+        39,
+        json!([{
+            "id": 700,
+            "body": edited_body,
+            "created_at": Utc.with_ymd_and_hms(2026, 12, 26, 5, 11, 20).unwrap().to_rfc3339(),
+            "updated_at": Utc.with_ymd_and_hms(2026, 12, 26, 5, 11, 37).unwrap().to_rfc3339(),
+            "user": {"id": 136_622_811, "login": "coderabbitai[bot]", "type": "Bot"}
+        }]),
+    )
+    .await;
+    let fb_rl = Arc::new(StubAdapter::new(
+        "fallback",
+        ProviderKind::Greptile,
+        TriggerMode::Api,
+        EvidenceRequirements {
+            remote_poll: true,
+            ..EvidenceRequirements::default()
+        },
+    ));
+    fb_rl.push_trigger(TriggerResult::Accepted {
+        trigger_comment_id: None,
+        dispatched_at_override: None,
+        remote_review_id: Some("gr-rl".to_owned()),
+    });
+    let cfg_with_fb = PrEngineConfig::new(
+        PrEngineRoutingConfig::default(),
+        PrDispatchTriggerConfig::default(),
+        CompactionConfig::default(),
+        vec![
+            coderabbit_provider("coderabbit"),
+            ConfiguredPrProvider::new(
+                policy("fallback", ProviderKind::Greptile, TriggerMode::Api),
+                fb_rl.clone(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let (rt_rl, store_rl) = build_harness(&srv_rl.uri(), &clock_rl);
+    let out_rl = reconcile_pr(
+        &repo(),
+        pr(39),
+        &cfg_with_fb,
+        &store_rl,
+        &rt_rl,
+        &clock_rl,
+        ReconcileOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        out_rl.settlement,
+        ReconcileSettlement::Resolved {
+            disposition: AttemptDisposition::QuotaDenied {
+                scope: LimitScope::RollingWindow,
+                ref reason,
+                ..
+            },
+            ..
+        } if reason == "review_rate_limited"
+    ));
+    assert!(matches!(
+        out_rl.cascade,
+        Some(DispatchReport::Dispatched { ref receipt, .. }) if receipt.provider == pname("fallback")
+    ));
+    assert_eq!(fb_rl.triggers(), 1);
+
+    // 1c. Only skipped run exists until timeout_seconds elapses -> TimedOut + cascade cleanly.
+    let srv_to = MockServer::start().await;
+    let timeout_secs = PrEngineRoutingConfig::default().policy.timeout_seconds;
+    let clock_to = StepClock::new(t0 + TimeDelta::seconds(timeout_secs as i64 + 1));
+    let initial_to = make_pending_state(
+        40,
+        &head,
+        "coderabbit",
+        ProviderKind::CodeRabbit,
+        TriggerMode::Comment,
+        AttemptStatus::Pending,
+        1,
+        "octocat",
+        t0,
+    );
+    let vars_to = VarBackend::new(Some(&initial_to));
+    vars_to.mount(&srv_to).await;
+    mount_open_pr(&srv_to, 40, &head, "octocat").await;
+    mount_user(&srv_to, "pat-bot").await;
+    mount_comments(&srv_to, 40, json!([])).await;
+    mount_reviews(&srv_to, 40, json!([])).await;
+    mount_check_runs(&srv_to, &head, skipped_only()).await;
+    let fb_to = Arc::new(StubAdapter::new(
+        "fallback",
+        ProviderKind::Greptile,
+        TriggerMode::Api,
+        EvidenceRequirements {
+            remote_poll: true,
+            ..EvidenceRequirements::default()
+        },
+    ));
+    fb_to.push_trigger(TriggerResult::Accepted {
+        trigger_comment_id: None,
+        dispatched_at_override: None,
+        remote_review_id: Some("gr-to".to_owned()),
+    });
+    let cfg_to = PrEngineConfig::new(
+        PrEngineRoutingConfig::default(),
+        PrDispatchTriggerConfig::default(),
+        CompactionConfig::default(),
+        vec![
+            coderabbit_provider("coderabbit"),
+            ConfiguredPrProvider::new(
+                policy("fallback", ProviderKind::Greptile, TriggerMode::Api),
+                fb_to.clone(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let (rt_to, store_to) = build_harness(&srv_to.uri(), &clock_to);
+    let out_to = reconcile_pr(
+        &repo(),
+        pr(40),
+        &cfg_to,
+        &store_to,
+        &rt_to,
+        &clock_to,
+        ReconcileOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        out_to.settlement,
+        ReconcileSettlement::TimedOut { .. }
+    ));
+    assert!(matches!(
+        out_to.cascade,
+        Some(DispatchReport::Dispatched { ref receipt, .. }) if receipt.provider == pname("fallback")
+    ));
+    assert_eq!(fb_to.triggers(), 1);
+}
+
+#[tokio::test]
+async fn issue_38_replays_itemize_m02d_fixture_in_all_timestamp_and_id_orders() {
+    let raw: Value = serde_json::from_str(include_str!(
+        "fixtures/coderabbit/itemize_m02d_check_runs.json"
+    ))
+    .unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 26, 5, 11, 30).unwrap();
+    let t_later = Utc.with_ymd_and_hms(2026, 12, 26, 5, 11, 32).unwrap();
+    let head: CommitSha = raw["check_runs"][0]["head_sha"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let base_finished = raw["check_runs"][0].clone();
+    let base_skipped = raw["check_runs"][1].clone();
+    assert_eq!(base_finished["output"]["title"], "Finished");
+    assert_eq!(base_finished["conclusion"], "success");
+    assert_eq!(base_skipped["conclusion"], "skipped");
+    assert_eq!(
+        base_skipped["output"]["title"],
+        "Review skipped: automatic reviews are disabled"
+    );
+
+    // 1. As stored in fixture: skipped newer than Finished (and higher id).
+    let mut skipped_newer = raw.clone();
+    // 2. Finished newer than skipped.
+    let mut finished_newer = raw.clone();
+    finished_newer["check_runs"][0]["completed_at"] = json!(t_later.to_rfc3339());
+    finished_newer["check_runs"][1]["completed_at"] = json!(t0.to_rfc3339());
+    // 3. Same-second tie with higher id on skipped.
+    let mut same_second_skipped_higher_id = raw;
+    same_second_skipped_higher_id["check_runs"][0]["completed_at"] = json!(t_later.to_rfc3339());
+    same_second_skipped_higher_id["check_runs"][1]["completed_at"] = json!(t_later.to_rfc3339());
+    assert!(
+        same_second_skipped_higher_id["check_runs"][1]["id"]
+            .as_u64()
+            .unwrap()
+            > same_second_skipped_higher_id["check_runs"][0]["id"]
+                .as_u64()
+                .unwrap()
+    );
+    skipped_newer["check_runs"][0]["completed_at"] = json!(t0.to_rfc3339());
+    skipped_newer["check_runs"][1]["completed_at"] = json!(t_later.to_rfc3339());
+
+    let cfg = PrEngineConfig::new(
+        PrEngineRoutingConfig::default(),
+        PrDispatchTriggerConfig::default(),
+        CompactionConfig::default(),
+        vec![coderabbit_provider("coderabbit")],
+    )
+    .unwrap();
+
+    for (label, payload) in [
+        ("skipped_newer", skipped_newer),
+        ("finished_newer", finished_newer),
+        (
+            "same_second_skipped_higher_id",
+            same_second_skipped_higher_id,
+        ),
+    ] {
+        let srv = MockServer::start().await;
+        let clock = StepClock::new(t_later);
+        let initial = make_pending_state(
+            41,
+            &head,
+            "coderabbit",
+            ProviderKind::CodeRabbit,
+            TriggerMode::Comment,
+            AttemptStatus::Pending,
+            1,
+            "octocat",
+            t0,
+        );
+        let vars = VarBackend::new(Some(&initial));
+        vars.mount(&srv).await;
+        mount_open_pr(&srv, 41, &head, "octocat").await;
+        mount_comments(&srv, 41, json!([])).await;
+        mount_reviews(&srv, 41, json!([])).await;
+        mount_check_runs(&srv, &head, payload).await;
+
+        let (rt, store) = build_harness(&srv.uri(), &clock);
+        let outcome = reconcile_pr(
+            &repo(),
+            pr(41),
+            &cfg,
+            &store,
+            &rt,
+            &clock,
+            ReconcileOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.cascade.is_none(), "{label}");
+        assert!(
+            matches!(
+                outcome.settlement,
+                ReconcileSettlement::Resolved {
+                    disposition: AttemptDisposition::Succeeded { ref evidence, billable_credits: None },
+                    ..
+                } if evidence == "check_run_success"
+            ),
+            "{label}: expected Succeeded, got {:?}",
+            outcome.settlement
+        );
+        let saved = vars.state().unwrap();
+        let entry = saved.ledger_entry(pr(41), &head).unwrap();
+        assert_eq!(
+            entry.completed_provider,
+            Some(pname("coderabbit")),
+            "{label}"
+        );
+        assert_eq!(entry.terminal_state, None, "{label}");
+    }
+}
+
+#[tokio::test]
+async fn issue_38_genuine_noop_headers_settle_noop_and_bare_skipped_waits() {
+    let t0 = utc(12, 0, 0);
+    let t1 = utc(12, 0, 10);
+    let head = sha('7');
+
+    let fallback = Arc::new(StubAdapter::new(
+        "fallback",
+        ProviderKind::Greptile,
+        TriggerMode::Api,
+        EvidenceRequirements {
+            remote_poll: true,
+            ..EvidenceRequirements::default()
+        },
+    ));
+    let cfg = PrEngineConfig::new(
+        PrEngineRoutingConfig::default(),
+        PrDispatchTriggerConfig::default(),
+        CompactionConfig::default(),
+        vec![
+            coderabbit_provider("coderabbit"),
+            ConfiguredPrProvider::new(
+                policy("fallback", ProviderKind::Greptile, TriggerMode::Api),
+                fallback.clone(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+
+    for title in [
+        "No reviewable changes",
+        "No reviewable files",
+        "No review needed",
+    ] {
+        let srv = MockServer::start().await;
+        let clock = StepClock::new(t1);
+        let initial = make_pending_state(
+            42,
+            &head,
+            "coderabbit",
+            ProviderKind::CodeRabbit,
+            TriggerMode::Comment,
+            AttemptStatus::Pending,
+            1,
+            "octocat",
+            t0,
+        );
+        let vars = VarBackend::new(Some(&initial));
+        vars.mount(&srv).await;
+        mount_open_pr(&srv, 42, &head, "octocat").await;
+        mount_comments(&srv, 42, json!([])).await;
+        mount_reviews(&srv, 42, json!([])).await;
+        mount_check_runs(
+            &srv,
+            &head,
+            json!({
+                "total_count": 1,
+                "check_runs": [{
+                    "id": 800,
+                    "name": "CodeRabbit",
+                    "head_sha": head.as_str(),
+                    "status": "completed",
+                    "conclusion": "skipped",
+                    "started_at": t0.to_rfc3339(),
+                    "completed_at": t1.to_rfc3339(),
+                    "output": { "title": title, "summary": null },
+                    "app": {"id": 347_564, "slug": "coderabbitai"}
+                }]
+            }),
+        )
+        .await;
+
+        let (rt, store) = build_harness(&srv.uri(), &clock);
+        let out = reconcile_pr(
+            &repo(),
+            pr(42),
+            &cfg,
+            &store,
+            &rt,
+            &clock,
+            ReconcileOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(out.cascade.is_none(), "{title}");
+        assert!(
+            matches!(
+                out.settlement,
+                ReconcileSettlement::Resolved {
+                    disposition: AttemptDisposition::NoOp { ref reason },
+                    ..
+                } if reason == "no_op"
+            ),
+            "{title}: got {:?}",
+            out.settlement
+        );
+        let saved = vars.state().unwrap();
+        assert_eq!(
+            saved.ledger_entry(pr(42), &head).unwrap().terminal_state,
+            Some(LedgerTerminalState::NoOp),
+            "{title}"
+        );
+        assert_eq!(fallback.triggers(), 0, "{title}");
+    }
+
+    // Bare output.title: "Skipped" with conclusion: "skipped" returns Waiting (never NoOp).
+    let srv_bare = MockServer::start().await;
+    let clock_bare = StepClock::new(t1);
+    let initial_bare = make_pending_state(
+        43,
+        &head,
+        "coderabbit",
+        ProviderKind::CodeRabbit,
+        TriggerMode::Comment,
+        AttemptStatus::Pending,
+        1,
+        "octocat",
+        t0,
+    );
+    let vars_bare = VarBackend::new(Some(&initial_bare));
+    vars_bare.mount(&srv_bare).await;
+    mount_open_pr(&srv_bare, 43, &head, "octocat").await;
+    mount_comments(&srv_bare, 43, json!([])).await;
+    mount_reviews(&srv_bare, 43, json!([])).await;
+    mount_check_runs(
+        &srv_bare,
+        &head,
+        json!({
+            "total_count": 1,
+            "check_runs": [{
+                "id": 801,
+                "name": "CodeRabbit",
+                "head_sha": head.as_str(),
+                "status": "completed",
+                "conclusion": "skipped",
+                "started_at": t0.to_rfc3339(),
+                "completed_at": t1.to_rfc3339(),
+                "output": { "title": "Skipped", "summary": null },
+                "app": {"id": 347_564, "slug": "coderabbitai"}
+            }]
+        }),
+    )
+    .await;
+
+    let (rt_bare, store_bare) = build_harness(&srv_bare.uri(), &clock_bare);
+    let out_bare = reconcile_pr(
+        &repo(),
+        pr(43),
+        &cfg,
+        &store_bare,
+        &rt_bare,
+        &clock_bare,
+        ReconcileOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(out_bare.cascade.is_none());
+    assert!(matches!(
+        out_bare.settlement,
+        ReconcileSettlement::Waiting { .. }
+    ));
+    let saved_bare = vars_bare.state().unwrap();
+    assert!(saved_bare.pending_dispatches.contains_key(&pr(43)));
+    assert_eq!(
+        saved_bare
+            .ledger_entry(pr(43), &head)
+            .unwrap()
+            .terminal_state,
+        None
+    );
+}
+
+#[test]
+fn coderabbit_probe_subtracts_elapsed_retry_after_for_comments_and_check_runs() {
+    let adapter = CodeRabbitAdapter::with_defaults(pname("coderabbit"));
+    let t0 = utc(14, 0, 0);
+    let signal_ts = utc(14, 0, 10);
+    let after_5m = utc(14, 5, 10);
+    let after_42m = utc(14, 42, 10);
+    let head = sha('e');
+    let receipt = PendingReceipt {
+        attempt_id: format_attempt_id(pr(22), &head, 1),
+        pr_number: pr(22),
+        sha: head.clone(),
+        provider: pname("coderabbit"),
+        provider_kind: ProviderKind::CodeRabbit,
+        trigger_mode: TriggerMode::Comment,
+        attempt: 1,
+        status: AttemptStatus::Pending,
+        pr_author: "dev".to_owned(),
+        dispatched_at: t0,
+        first_in_progress_at: None,
+        trigger_comment_id: Some(10),
+        baseline_check_run_id: None,
+        baseline_status_id: None,
+        baseline_review_id: None,
+        remote_review_id: None,
+        charged_window_start: None,
+        charged_credits: 0,
+        reservation_settled: false,
+    };
+
+    let make_comment_ev = |captured_at| PrEvidence {
+        repo: repo(),
+        pr_number: pr(22),
+        head_sha: head.clone(),
+        captured_at,
+        issue_comments: Some(secondchair::pr::PagedResult {
+            items: vec![GhIssueComment {
+                id: 50,
+                body: "Review rate limited — retry in 12 minutes.".to_owned(),
+                created_at: signal_ts,
+                updated_at: signal_ts,
+                user: Some(GhActor {
+                    id: 10,
+                    login: "coderabbitai[bot]".to_owned(),
+                    user_type: "Bot".to_owned(),
+                }),
+                performed_via_github_app: None,
+            }],
+            truncated: false,
+        }),
+        reviews: Some(secondchair::pr::PagedResult {
+            items: Vec::new(),
+            truncated: false,
+        }),
+        check_runs: Some(secondchair::pr::PagedResult {
+            items: Vec::new(),
+            truncated: false,
+        }),
+        commit_statuses: None,
+        remote_poll: RemotePollState::NotRequested,
+    };
+
+    let make_check_ev = |captured_at| PrEvidence {
+        repo: repo(),
+        pr_number: pr(22),
+        head_sha: head.clone(),
+        captured_at,
+        issue_comments: Some(secondchair::pr::PagedResult {
+            items: Vec::new(),
+            truncated: false,
+        }),
+        reviews: Some(secondchair::pr::PagedResult {
+            items: Vec::new(),
+            truncated: false,
+        }),
+        check_runs: Some(secondchair::pr::PagedResult {
+            items: vec![secondchair::github::GhCheckRun {
+                id: 60,
+                name: "CodeRabbit".to_owned(),
+                head_sha: head.clone(),
+                status: "completed".to_owned(),
+                conclusion: Some("success".to_owned()),
+                started_at: Some(t0),
+                completed_at: Some(signal_ts),
+                output_title: Some("Review rate limited — retry in 12 minutes".to_owned()),
+                output_summary: None,
+                app: Some(GhApp {
+                    id: 10,
+                    slug: "coderabbitai".to_owned(),
+                }),
+            }],
+            truncated: false,
+        }),
+        commit_statuses: None,
+        remote_poll: RemotePollState::NotRequested,
+    };
+
+    for (label, ev_5m, ev_42m) in [
+        (
+            "comment",
+            make_comment_ev(after_5m),
+            make_comment_ev(after_42m),
+        ),
+        (
+            "check_run",
+            make_check_ev(after_5m),
+            make_check_ev(after_42m),
+        ),
+    ] {
+        assert_eq!(
+            adapter.probe(&receipt, &ev_5m),
+            ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
+                retry_after: Some(Duration::from_secs(7 * 60)),
+                scope: LimitScope::RollingWindow,
+                reason: "review_rate_limited".to_owned(),
+            }),
+            "{label} at +5m"
+        );
+        assert_eq!(
+            adapter.probe(&receipt, &ev_42m),
+            ProbeVerdict::Resolved(AttemptDisposition::Ineligible {
+                reason: "review_rate_limited".to_owned(),
+            }),
+            "{label} at +42m"
+        );
     }
 }

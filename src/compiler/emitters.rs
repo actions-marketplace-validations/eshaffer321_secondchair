@@ -21,6 +21,7 @@ use crate::config::{
     RepoConfig, ReviewVerbosity, RuleSeverity, SUPPORTED_CODERABBIT_SCHEMA_VERSIONS_LABEL,
 };
 use crate::error::{SyncError, ValidationError};
+use crate::pr::PrDispatchTriggerConfig;
 
 /// Maximum Unicode scalar value count allowed in CodeRabbit's post-merge
 /// `reviews.tone_instructions` field (`02 §6.2`).
@@ -95,8 +96,8 @@ pub fn emit_vendor(
     match kind {
         VendorConfigKind::CodeRabbit => emit_coderabbit(repo_cfg, rule_ids),
         VendorConfigKind::Greptile => emit_greptile(repo_root, repo_cfg, rule_ids),
-        VendorConfigKind::Cubic => emit_cubic(repo_cfg),
-        VendorConfigKind::Sourcery => emit_sourcery(repo_cfg),
+        VendorConfigKind::Cubic => emit_cubic(repo_cfg, rule_ids),
+        VendorConfigKind::Sourcery => emit_sourcery(repo_cfg, rule_ids),
         VendorConfigKind::Claude => Ok(emit_claude(repo_cfg, rule_ids)),
     }
 }
@@ -450,11 +451,46 @@ fn emit_greptile(
     Ok(EmittedTarget { contents, warnings })
 }
 
-fn emit_cubic(repo_cfg: &RepoConfig) -> Result<EmittedTarget, SyncError> {
+fn warn_wildcard_ignore(vendor_path: &str, ignore: &[String], warnings: &mut Vec<String>) {
+    for (idx, glob) in ignore.iter().enumerate() {
+        let trimmed = glob.trim();
+        if matches!(trimmed, "*" | "**") {
+            warnings.push(format!(
+                "review.ignore[{idx}] is `{trimmed}`, which ignores all files in `{vendor_path}`"
+            ));
+        }
+    }
+}
+
+fn emit_cubic(repo_cfg: &RepoConfig, rule_ids: &[String]) -> Result<EmittedTarget, SyncError> {
+    let mut warnings = Vec::new();
+    if trimmed_non_empty(repo_cfg.review.language.as_deref()).is_some() {
+        warnings.push(
+            "`review.language` is not supported by `cubic.yaml`; ignoring `review.language`"
+                .to_owned(),
+        );
+    }
+
     let mut doc = Map::new();
     doc.insert("version".to_owned(), Value::Number(1u64.into()));
 
     let vn = &repo_cfg.triggers.vendor_native;
+    if vn.rebase {
+        warnings.push(
+            "`triggers.vendor_native.rebase = true` is not supported by `cubic.yaml`; ignoring `rebase`"
+                .to_owned(),
+        );
+    }
+    let default_ignore_labels = PrDispatchTriggerConfig::default().ignore_labels;
+    if !repo_cfg.triggers.dispatch.ignore_labels.is_empty()
+        && (vn.auto_review || repo_cfg.triggers.dispatch.ignore_labels != default_ignore_labels)
+    {
+        warnings.push(
+            "`triggers.dispatch.ignore_labels` is not supported by `cubic.yaml`; label filtering is only enforced by `secondchair` dispatch"
+                .to_owned(),
+        );
+    }
+
     let mut reviews = Map::new();
     reviews.insert("check_drafts".to_owned(), Value::Bool(vn.drafts));
     reviews.insert("enabled".to_owned(), Value::Bool(vn.auto_review));
@@ -474,6 +510,11 @@ fn emit_cubic(repo_cfg: &RepoConfig) -> Result<EmittedTarget, SyncError> {
 
     let mut ignore = Map::new();
     if !repo_cfg.review.ignore.is_empty() {
+        warn_wildcard_ignore(
+            VendorConfigKind::Cubic.relative_path(),
+            &repo_cfg.review.ignore,
+            &mut warnings,
+        );
         ignore.insert("files".to_owned(), string_array(&repo_cfg.review.ignore));
     }
     if !repo_cfg.triggers.dispatch.ignore_base_branches.is_empty() {
@@ -495,7 +536,23 @@ fn emit_cubic(repo_cfg: &RepoConfig) -> Result<EmittedTarget, SyncError> {
 
     if !repo_cfg.review.rules.is_empty() {
         let mut custom_rules = Vec::with_capacity(repo_cfg.review.rules.len());
-        for rule in &repo_cfg.review.rules {
+        for (rule, rule_id) in repo_cfg.review.rules.iter().zip(rule_ids) {
+            if rule.instruction.trim().is_empty() {
+                warnings.push(format!(
+                    "review rule `{rule_id}` has a blank `instruction`; `cubic.yaml` `reviews.custom_rules[].description` will be empty"
+                ));
+            }
+            for (idx, path) in rule.paths.iter().enumerate() {
+                if path.trim().is_empty() {
+                    warnings.push(format!(
+                        "review rule `{rule_id}` has a blank entry at `paths[{idx}]` in `cubic.yaml`"
+                    ));
+                }
+            }
+            warnings.push(format!(
+                "review rule `{rule_id}` sets `severity` (`{}`), which cubic `reviews.custom_rules` does not support; ignoring `severity` for `cubic.yaml`",
+                severity_str(rule.severity)
+            ));
             let mut entry = Map::new();
             entry.insert(
                 "description".to_owned(),
@@ -520,18 +577,64 @@ fn emit_cubic(repo_cfg: &RepoConfig) -> Result<EmittedTarget, SyncError> {
     }
 
     let contents = render_yaml(VendorConfigKind::Cubic.relative_path(), CUBIC_HEADER, &doc)?;
-    Ok(EmittedTarget {
-        contents,
-        warnings: Vec::new(),
-    })
+    Ok(EmittedTarget { contents, warnings })
 }
 
-fn emit_sourcery(repo_cfg: &RepoConfig) -> Result<EmittedTarget, SyncError> {
+fn emit_sourcery(repo_cfg: &RepoConfig, rule_ids: &[String]) -> Result<EmittedTarget, SyncError> {
+    let mut warnings = Vec::new();
+    if trimmed_non_empty(repo_cfg.review.language.as_deref()).is_some() {
+        warnings.push(
+            "`review.language` is not supported by `.sourcery.yaml`; ignoring `review.language`"
+                .to_owned(),
+        );
+    }
+    if repo_cfg.review.verbosity != ReviewVerbosity::Balanced {
+        warnings.push(format!(
+            "`review.verbosity = \"{}\"` is not supported by `.sourcery.yaml`; ignoring `review.verbosity`",
+            verbosity_str(repo_cfg.review.verbosity)
+        ));
+    }
+    if trimmed_non_empty(repo_cfg.review.instructions.as_deref()).is_some() {
+        warnings.push(
+            "`.sourcery.yaml` does not support inline `review.instructions`; ignoring `review.instructions`"
+                .to_owned(),
+        );
+    }
+    for rule_id in rule_ids {
+        warnings.push(format!(
+            "`.sourcery.yaml` does not support free-form `review.rules`; ignoring review rule `{rule_id}`"
+        ));
+    }
+    let vn = &repo_cfg.triggers.vendor_native;
+    for (flag, is_set) in [
+        ("auto_review", vn.auto_review),
+        ("incremental", vn.incremental),
+        ("drafts", vn.drafts),
+        ("rebase", vn.rebase),
+    ] {
+        if is_set {
+            warnings.push(format!(
+                "`triggers.vendor_native.{flag} = true` is not supported by `.sourcery.yaml`; configure Sourcery review behavior in the Sourcery dashboard"
+            ));
+        }
+    }
+    if !repo_cfg.triggers.dispatch.ignore_base_branches.is_empty() {
+        warnings.push(
+            "`triggers.dispatch.ignore_base_branches` is not supported by `.sourcery.yaml`; base-branch filtering is only enforced by `secondchair` dispatch"
+                .to_owned(),
+        );
+    }
+
     let mut doc = Map::new();
     // Sourcery expects string `"1"`, not integer `1` (`02 §6.2`).
     doc.insert("version".to_owned(), Value::String("1".to_owned()));
 
     if !repo_cfg.review.ignore.is_empty() {
+        warn_wildcard_ignore(
+            VendorConfigKind::Sourcery.relative_path(),
+            &repo_cfg.review.ignore,
+            &mut warnings,
+        );
         doc.insert("ignore".to_owned(), string_array(&repo_cfg.review.ignore));
     }
 
@@ -553,10 +656,7 @@ fn emit_sourcery(repo_cfg: &RepoConfig) -> Result<EmittedTarget, SyncError> {
         SOURCERY_HEADER,
         &doc,
     )?;
-    Ok(EmittedTarget {
-        contents,
-        warnings: Vec::new(),
-    })
+    Ok(EmittedTarget { contents, warnings })
 }
 
 fn emit_claude(repo_cfg: &RepoConfig, rule_ids: &[String]) -> EmittedTarget {
