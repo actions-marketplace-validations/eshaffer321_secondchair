@@ -1129,7 +1129,6 @@ async fn execute_inner(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn execute_run(
     paths: &ResolvedPathFlags,
     args: &RunArgs,

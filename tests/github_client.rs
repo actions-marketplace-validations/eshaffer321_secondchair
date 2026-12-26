@@ -40,11 +40,10 @@ use secondchair::pr::github_var::{
 use secondchair::pr::probe_helpers::{
     RankedSignal, SignalSource, check_run_header_matches_any, check_run_signal_timestamp,
     comment_signal_timestamp, commit_status_description_matches_any,
-    commit_status_signal_timestamp, floor_second, issue_comment_first_line_matches_any,
-    matches_anchored_exact, matches_anchored_prefix, matches_check_run, matches_commit_status,
-    matches_issue_comment, matches_pull_review, parse_retry_after_from_check_run,
-    parse_retry_after_from_comment, parse_retry_after_from_commit_status, review_signal_timestamp,
-    select_winning_verdict, sort_signals,
+    commit_status_signal_timestamp, floor_second, issue_comment_matched_first_line,
+    matches_anchored_prefix, matches_check_run, matches_commit_status, matches_issue_comment,
+    matches_pull_review, parse_retry_after_from_check_run, parse_retry_after_from_commit_status,
+    review_signal_timestamp, select_winning_verdict, sort_signals,
 };
 use secondchair::pr::state::{PendingReceipt, PrState};
 use secondchair::pr::{AttemptDisposition, PrRuntime, ProbeVerdict};
@@ -2281,12 +2280,8 @@ fn probe_helpers_ignore_echoed_rate_limit_in_comment_line_5_and_output_summary()
         user: Some(actor(1, "coderabbitai[bot]", "Bot")),
         performed_via_github_app: None,
     };
-    assert!(!issue_comment_first_line_matches_any(
-        &injected_comment,
-        templates
-    ));
     assert_eq!(
-        parse_retry_after_from_comment(&injected_comment, templates),
+        issue_comment_matched_first_line(&injected_comment, templates),
         None
     );
 
@@ -2300,13 +2295,9 @@ fn probe_helpers_ignore_echoed_rate_limit_in_comment_line_5_and_output_summary()
         user: Some(actor(1, "coderabbitai[bot]", "Bot")),
         performed_via_github_app: None,
     };
-    assert!(issue_comment_first_line_matches_any(
-        &real_comment,
-        templates
-    ));
     assert_eq!(
-        parse_retry_after_from_comment(&real_comment, templates),
-        Some(Duration::from_secs(15 * 60))
+        issue_comment_matched_first_line(&real_comment, templates),
+        Some("Rate limit exceeded: please wait 15 minutes before retrying.")
     );
 
     // Quoted first line does not match anchored template.
@@ -2318,10 +2309,10 @@ fn probe_helpers_ignore_echoed_rate_limit_in_comment_line_5_and_output_summary()
         user: Some(actor(1, "coderabbitai[bot]", "Bot")),
         performed_via_github_app: None,
     };
-    assert!(!issue_comment_first_line_matches_any(
-        &quoted_comment,
-        templates
-    ));
+    assert_eq!(
+        issue_comment_matched_first_line(&quoted_comment, templates),
+        None
+    );
 
     // Echoed text in check run `output_summary` is ignored.
     let mut run = GhCheckRun {
@@ -2371,11 +2362,6 @@ fn probe_helpers_ignore_echoed_rate_limit_in_comment_line_5_and_output_summary()
     assert!(matches_anchored_prefix("rate limit: wait 1m", "rate limit"));
     assert!(!matches_anchored_prefix("rate limitation", "rate limit"));
     assert!(!matches_anchored_prefix("anything", ""));
-    assert!(matches_anchored_exact(
-        "  Review Rate Limited ",
-        "review rate limited"
-    ));
-    assert!(!matches_anchored_exact("anything", ""));
 }
 
 #[test]

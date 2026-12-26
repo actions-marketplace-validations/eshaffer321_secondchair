@@ -25,7 +25,7 @@ use secondchair::github::client::{
     GitHubClientConfig, GitHubReadHttpClient, GitHubWriteHttpClient, build_default_http_client,
 };
 use secondchair::github::{
-    GhActor, GhApp, GhAuthenticatedUser, GhIssueComment, GhPullRequest, MAX_MARKER_ATTEMPT,
+    GhActor, GhAuthenticatedUser, GhIssueComment, GhPullRequest, MAX_MARKER_ATTEMPT,
     MarkerTrustPolicy, append_marker,
 };
 use secondchair::pr::coderabbit::{CodeRabbitAdapter, CodeRabbitConfig};
@@ -1258,10 +1258,6 @@ async fn scenario_3_cascade_crash_marker_recovery_trust_and_watermarks() {
         Vec::<String>::new(),
     );
     assert!(!bot_trust.is_trusted_comment(&sample_comment));
-    let _ = GhApp {
-        id: 1,
-        slug: "my-app".to_owned(),
-    };
 }
 
 #[tokio::test]

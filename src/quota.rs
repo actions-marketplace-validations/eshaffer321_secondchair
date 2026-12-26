@@ -121,12 +121,6 @@ pub enum RollingWindowStatus {
 }
 
 impl RollingWindowStatus {
-    /// Returns `true` when at least one dispatch slot remains available.
-    #[must_use]
-    pub const fn is_available(self) -> bool {
-        matches!(self, Self::Available { .. })
-    }
-
     /// Returns the earliest timestamp when the window becomes available again,
     /// if currently exhausted and representable in `DateTime<Utc>`.
     #[must_use]

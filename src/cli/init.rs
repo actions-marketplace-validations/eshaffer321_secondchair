@@ -497,7 +497,7 @@ pub(crate) fn run_init_with_context(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[cfg_attr(test, allow(clippy::too_many_arguments))]
 fn run_init_inner(
     repo_root: &Path,
     explicit_config: Option<&Path>,
