@@ -152,7 +152,7 @@ secondchair sync --check     # CI drift check (exits 4 on drift, 3 on hand-edit)
 
 ## Status
 
-Early release (`v0.1.0-alpha.7`). Local CLI routing (`run`, `status`, `reset`) and the unified config compiler (`sync`, `init`) work today. Remote GitHub Actions PR adapters are tested against synthetic mocks and are awaiting live sandbox canary verification (especially `cubic` and `sourcery` response templates).
+`v0.2.1`. Local CLI routing (`run`, `status`, `reset`), the unified config compiler (`sync`, `init`), local `coderabbit-cli`, `greptile-cli`, `agy-cli`, and `command` adapters, and remote GitHub Actions PR failover for `coderabbit` and `greptile` are available. The `cubic` and `sourcery` PR adapters still await live response-template verification; see `CHANGELOG.md` for known gaps.
 
 <details>
 <summary><strong>Exit Codes & Security Boundaries</strong></summary>

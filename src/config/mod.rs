@@ -86,6 +86,9 @@ pub const DEFAULT_COOLDOWN_MINUTES_FALLBACK: u64 = 60;
 /// Default timeout in seconds for `coderabbit-cli` profiles (15 minutes).
 pub const DEFAULT_CODERABBIT_TIMEOUT_SECONDS: u64 = 900;
 
+/// Default timeout in seconds for `greptile-cli` profiles (10 minutes).
+pub const DEFAULT_GREPTILE_CLI_TIMEOUT_SECONDS: u64 = 600;
+
 /// Default timeout in seconds for generic `command` profiles (5 minutes).
 pub const DEFAULT_COMMAND_TIMEOUT_SECONDS: u64 = 300;
 
@@ -104,6 +107,10 @@ pub const DEFAULT_MAX_STDIN_BYTES: usize = 2 * 1024 * 1024;
 /// Default `argv` for `coderabbit-cli` profiles when omitted.
 pub const DEFAULT_CODERABBIT_ARGV: &[&str] =
     &["coderabbit", "review", "--agent", "--base", "{base}"];
+
+/// Default `argv` for `greptile-cli` profiles when omitted.
+pub const DEFAULT_GREPTILE_CLI_ARGV: &[&str] =
+    &["greptile", "review", "--agent", "--target-branch", "{base}"];
 
 /// Resolves the default platform path for `UserConfig`.
 ///
@@ -316,15 +323,36 @@ pub enum AgyUsageCheckMode {
     Off,
 }
 
+/// Session-only tool permission policy passed to `agy --settings` for
+/// `agy-cli` profiles.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgyToolPermissions {
+    /// Enable the OS terminal sandbox (`proceed-in-sandbox`), hard-deny
+    /// `write_file(*)`, and automatically mount the linked-worktree
+    /// `.git` common dir read-only when applicable.
+    #[default]
+    Sandbox,
+    /// Disable the OS terminal sandbox (`always-proceed`) while keeping
+    /// `write_file(*)` denied. Note: shell redirections/commands are NOT
+    /// blocked by `write_file(*)` deny when unsandboxed.
+    Permissive,
+    /// Enable `request-review` and hard-deny both `write_file(*)` and
+    /// `command(*)` so only read-only file/search tools may execute.
+    ReadOnly,
+}
+
 /// Trusted local executable profile tagged by `kind`.
 ///
-/// Only `coderabbit-cli`, `agy-cli`, and `command` are permitted here; remote
-/// PR provider kinds cannot be configured as local subprocess profiles. `Debug`
-/// output delegates to the redacted implementations on each variant.
+/// Only `coderabbit-cli`, `agy-cli`, `greptile-cli`, and `command` are
+/// permitted here; remote PR provider kinds cannot be configured as local
+/// subprocess profiles. `Debug` output delegates to the redacted
+/// implementations on each variant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalProfileConfig {
     CodeRabbitCli(CodeRabbitCliProfile),
     AgyCli(AgyCliProfile),
+    GreptileCli(GreptileCliProfile),
     Command(CommandProfile),
 }
 
@@ -335,6 +363,7 @@ impl LocalProfileConfig {
         match self {
             Self::CodeRabbitCli(_) => ProviderKind::CodeRabbitCli,
             Self::AgyCli(_) => ProviderKind::AgyCli,
+            Self::GreptileCli(_) => ProviderKind::GreptileCli,
             Self::Command(_) => ProviderKind::Command,
         }
     }
@@ -345,6 +374,7 @@ impl LocalProfileConfig {
         match self {
             Self::CodeRabbitCli(p) => &p.bucket,
             Self::AgyCli(p) => &p.bucket,
+            Self::GreptileCli(p) => &p.bucket,
             Self::Command(p) => &p.bucket,
         }
     }
@@ -355,18 +385,20 @@ impl LocalProfileConfig {
         match self {
             Self::CodeRabbitCli(p) => p.argv.first().map(String::as_str),
             Self::AgyCli(p) => Some(p.binary.as_str()),
+            Self::GreptileCli(p) => p.argv.first().map(String::as_str),
             Self::Command(p) => p.argv.first().map(String::as_str),
         }
     }
 
-    /// Returns the full configured `argv` slice for `coderabbit-cli` and
-    /// `command` profiles, or `None` for profiles that construct invocations
-    /// from structured fields (such as `agy-cli`).
+    /// Returns the full configured `argv` slice for `coderabbit-cli`,
+    /// `greptile-cli`, and `command` profiles, or `None` for profiles that
+    /// construct invocations from structured fields (such as `agy-cli`).
     #[must_use]
     pub fn argv(&self) -> Option<&[String]> {
         match self {
             Self::CodeRabbitCli(p) => Some(&p.argv),
             Self::AgyCli(_) => None,
+            Self::GreptileCli(p) => Some(&p.argv),
             Self::Command(p) => Some(&p.argv),
         }
     }
@@ -377,6 +409,7 @@ impl LocalProfileConfig {
         match self {
             Self::CodeRabbitCli(p) => p.hourly_cap,
             Self::AgyCli(p) => p.hourly_cap,
+            Self::GreptileCli(p) => p.hourly_cap,
             Self::Command(p) => p.hourly_cap,
         }
     }
@@ -387,6 +420,7 @@ impl LocalProfileConfig {
         match self {
             Self::CodeRabbitCli(p) => p.rolling_7d_cap,
             Self::AgyCli(p) => p.rolling_7d_cap,
+            Self::GreptileCli(p) => p.rolling_7d_cap,
             Self::Command(p) => p.rolling_7d_cap,
         }
     }
@@ -397,6 +431,7 @@ impl LocalProfileConfig {
         match self {
             Self::CodeRabbitCli(p) => p.monthly_cap,
             Self::AgyCli(p) => p.monthly_cap,
+            Self::GreptileCli(p) => p.monthly_cap,
             Self::Command(p) => p.monthly_cap,
         }
     }
@@ -407,6 +442,7 @@ impl LocalProfileConfig {
         match self {
             Self::CodeRabbitCli(p) => p.reset_day,
             Self::AgyCli(p) => p.reset_day,
+            Self::GreptileCli(p) => p.reset_day,
             Self::Command(p) => p.reset_day,
         }
     }
@@ -417,6 +453,7 @@ impl LocalProfileConfig {
         match self {
             Self::CodeRabbitCli(p) => p.credits_per_dispatch,
             Self::AgyCli(p) => p.credits_per_dispatch,
+            Self::GreptileCli(p) => p.credits_per_dispatch,
             Self::Command(p) => p.credits_per_dispatch,
         }
     }
@@ -427,6 +464,7 @@ impl LocalProfileConfig {
         match self {
             Self::CodeRabbitCli(p) => p.cooldown_minutes_fallback,
             Self::AgyCli(p) => p.cooldown_minutes_fallback,
+            Self::GreptileCli(p) => p.cooldown_minutes_fallback,
             Self::Command(p) => p.cooldown_minutes_fallback,
         }
     }
@@ -437,6 +475,7 @@ impl LocalProfileConfig {
         match self {
             Self::CodeRabbitCli(p) => p.timeout_seconds,
             Self::AgyCli(p) => p.timeout_seconds,
+            Self::GreptileCli(p) => p.timeout_seconds,
             Self::Command(p) => p.timeout_seconds,
         }
     }
@@ -447,6 +486,7 @@ impl LocalProfileConfig {
         match self {
             Self::CodeRabbitCli(p) => p.api_key_env.as_deref(),
             Self::AgyCli(p) => p.api_key_env.as_deref(),
+            Self::GreptileCli(p) => p.api_key_env.as_deref(),
             Self::Command(p) => p.api_key_env.as_deref(),
         }
     }
@@ -457,6 +497,7 @@ impl LocalProfileConfig {
         match self {
             Self::CodeRabbitCli(p) => &p.env_passthrough,
             Self::AgyCli(p) => &p.env_passthrough,
+            Self::GreptileCli(p) => &p.env_passthrough,
             Self::Command(p) => &p.env_passthrough,
         }
     }
@@ -477,6 +518,8 @@ pub struct AgyCliProfile {
     /// (`0..=9_999`, i.e., `0.00%..=99.99%`) to preserve `Eq` and avoid `NaN`.
     pub min_remaining_bps: u16,
     pub usage_check: AgyUsageCheckMode,
+    pub tool_permissions: AgyToolPermissions,
+    pub allow_permissions: Vec<String>,
     pub prompt: Option<String>,
     pub max_stdin_bytes: usize,
     pub hourly_cap: Option<NonZeroU32>,
@@ -499,6 +542,11 @@ impl fmt::Debug for AgyCliProfile {
             .field("quota_group", &self.quota_group)
             .field("min_remaining_bps", &self.min_remaining_bps)
             .field("usage_check", &self.usage_check)
+            .field("tool_permissions", &self.tool_permissions)
+            .field(
+                "allow_permissions",
+                &RedactedList(self.allow_permissions.len()),
+            )
             .field("prompt", &self.prompt.as_ref().map(|_| Redacted))
             .field("max_stdin_bytes", &self.max_stdin_bytes)
             .field("hourly_cap", &self.hourly_cap)
@@ -536,6 +584,43 @@ pub struct CodeRabbitCliProfile {
 impl fmt::Debug for CodeRabbitCliProfile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CodeRabbitCliProfile")
+            .field("bucket", &self.bucket)
+            .field("argv", &RedactedList(self.argv.len()))
+            .field("hourly_cap", &self.hourly_cap)
+            .field("rolling_7d_cap", &self.rolling_7d_cap)
+            .field("monthly_cap", &self.monthly_cap)
+            .field("reset_day", &self.reset_day)
+            .field("credits_per_dispatch", &self.credits_per_dispatch)
+            .field("cooldown_minutes_fallback", &self.cooldown_minutes_fallback)
+            .field("timeout_seconds", &self.timeout_seconds)
+            .field("api_key_env", &self.api_key_env.as_ref().map(|_| Redacted))
+            .field("env_passthrough", &RedactedList(self.env_passthrough.len()))
+            .finish()
+    }
+}
+
+/// Configuration for a local `greptile-cli` profile.
+///
+/// [`fmt::Debug`] redacts `argv`, `api_key_env`, and `env_passthrough` so
+/// inline credentials or accidentally pasted secrets are never formatted.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GreptileCliProfile {
+    pub bucket: BucketId,
+    pub argv: Vec<String>,
+    pub hourly_cap: Option<NonZeroU32>,
+    pub rolling_7d_cap: Option<NonZeroU32>,
+    pub monthly_cap: Option<NonZeroU32>,
+    pub reset_day: ResetDay,
+    pub credits_per_dispatch: NonZeroU32,
+    pub cooldown_minutes_fallback: u64,
+    pub timeout_seconds: u64,
+    pub api_key_env: Option<String>,
+    pub env_passthrough: Vec<String>,
+}
+
+impl fmt::Debug for GreptileCliProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GreptileCliProfile")
             .field("bucket", &self.bucket)
             .field("argv", &RedactedList(self.argv.len()))
             .field("hourly_cap", &self.hourly_cap)
@@ -1737,6 +1822,8 @@ enum RawLocalProfileConfig {
     CodeRabbitCli(RawCodeRabbitCliProfile),
     #[serde(rename = "agy-cli")]
     AgyCli(RawAgyCliProfile),
+    #[serde(rename = "greptile-cli")]
+    GreptileCli(RawGreptileCliProfile),
     #[serde(rename = "command")]
     Command(RawCommandProfile),
 }
@@ -1754,6 +1841,10 @@ struct RawAgyCliProfile {
     min_remaining_fraction: f64,
     #[serde(default)]
     usage_check: AgyUsageCheckMode,
+    #[serde(default)]
+    tool_permissions: AgyToolPermissions,
+    #[serde(default)]
+    allow_permissions: Vec<String>,
     #[serde(default)]
     prompt: Option<String>,
     #[serde(default = "default_max_stdin_bytes")]
@@ -1797,6 +1888,32 @@ struct RawCodeRabbitCliProfile {
     #[serde(default = "default_cooldown_minutes_fallback")]
     cooldown_minutes_fallback: u64,
     #[serde(default = "default_coderabbit_timeout_seconds")]
+    timeout_seconds: u64,
+    #[serde(default)]
+    api_key_env: Option<String>,
+    #[serde(default)]
+    env_passthrough: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGreptileCliProfile {
+    bucket: BucketId,
+    #[serde(default = "default_greptile_cli_argv")]
+    argv: Vec<String>,
+    #[serde(default)]
+    hourly_cap: Option<u32>,
+    #[serde(default)]
+    rolling_7d_cap: Option<u32>,
+    #[serde(default)]
+    monthly_cap: Option<u32>,
+    #[serde(default)]
+    reset_day: ResetDay,
+    #[serde(default = "default_raw_credits_per_dispatch")]
+    credits_per_dispatch: u32,
+    #[serde(default = "default_cooldown_minutes_fallback")]
+    cooldown_minutes_fallback: u64,
+    #[serde(default = "default_greptile_cli_timeout_seconds")]
     timeout_seconds: u64,
     #[serde(default)]
     api_key_env: Option<String>,
@@ -2366,6 +2483,8 @@ impl LocalProfileConfig {
                     quota_group,
                     min_remaining_bps,
                     usage_check: p.usage_check,
+                    tool_permissions: p.tool_permissions,
+                    allow_permissions: p.allow_permissions,
                     prompt: p.prompt,
                     max_stdin_bytes: p.max_stdin_bytes,
                     hourly_cap: opt_non_zero_cap(id, "hourly_cap", p.hourly_cap)?,
@@ -2383,6 +2502,23 @@ impl LocalProfileConfig {
                     env_passthrough: p.env_passthrough,
                 }))
             }
+            RawLocalProfileConfig::GreptileCli(p) => Ok(Self::GreptileCli(GreptileCliProfile {
+                bucket: p.bucket,
+                argv: p.argv,
+                hourly_cap: opt_non_zero_cap(id, "hourly_cap", p.hourly_cap)?,
+                rolling_7d_cap: opt_non_zero_cap(id, "rolling_7d_cap", p.rolling_7d_cap)?,
+                monthly_cap: opt_non_zero_cap(id, "monthly_cap", p.monthly_cap)?,
+                reset_day: p.reset_day,
+                credits_per_dispatch: non_zero_cap(
+                    id,
+                    "credits_per_dispatch",
+                    p.credits_per_dispatch,
+                )?,
+                cooldown_minutes_fallback: p.cooldown_minutes_fallback,
+                timeout_seconds: p.timeout_seconds,
+                api_key_env: p.api_key_env,
+                env_passthrough: p.env_passthrough,
+            })),
             RawLocalProfileConfig::Command(p) => Ok(Self::Command(CommandProfile {
                 bucket: p.bucket,
                 argv: p.argv,
@@ -2789,6 +2925,13 @@ fn default_coderabbit_argv() -> Vec<String> {
         .collect()
 }
 
+fn default_greptile_cli_argv() -> Vec<String> {
+    DEFAULT_GREPTILE_CLI_ARGV
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect()
+}
+
 const fn default_raw_credits_per_dispatch() -> u32 {
     1
 }
@@ -2799,6 +2942,10 @@ const fn default_cooldown_minutes_fallback() -> u64 {
 
 const fn default_coderabbit_timeout_seconds() -> u64 {
     DEFAULT_CODERABBIT_TIMEOUT_SECONDS
+}
+
+const fn default_greptile_cli_timeout_seconds() -> u64 {
+    DEFAULT_GREPTILE_CLI_TIMEOUT_SECONDS
 }
 
 const fn default_command_timeout_seconds() -> u64 {
@@ -3067,7 +3214,9 @@ argv = [
                 assert_eq!(cmd.stdin_mode, StdinMode::GitDiff);
                 assert_eq!(cmd.max_stdin_bytes, DEFAULT_MAX_STDIN_BYTES);
             }
-            LocalProfileConfig::CodeRabbitCli(_) | LocalProfileConfig::AgyCli(_) => {
+            LocalProfileConfig::CodeRabbitCli(_)
+            | LocalProfileConfig::AgyCli(_)
+            | LocalProfileConfig::GreptileCli(_) => {
                 panic!("expected command profile")
             }
         }
@@ -3094,6 +3243,66 @@ argv = ["my-reviewer"]
         assert_eq!(cr.cooldown_minutes_fallback(), 60);
         assert_eq!(cr.api_key_env(), None);
 
+        let gp_toml = r#"
+schema_version = 1
+
+[profiles.gp]
+kind = "greptile-cli"
+bucket = "gp-bucket"
+"#;
+        let gp_cfg = UserConfig::from_toml_str(gp_toml).unwrap();
+        let gp = &gp_cfg.profiles["gp"];
+        assert_eq!(gp.kind(), ProviderKind::GreptileCli);
+        assert_eq!(gp.argv().unwrap(), DEFAULT_GREPTILE_CLI_ARGV);
+        assert_eq!(gp.timeout_seconds(), DEFAULT_GREPTILE_CLI_TIMEOUT_SECONDS);
+        assert_eq!(gp.cooldown_minutes_fallback(), 60);
+        assert_eq!(gp.api_key_env(), None);
+
+        // Overrides, forbidden shell rejection, unknown-field rejection, and Debug redaction.
+        let gp_override = UserConfig::from_toml_str(
+            r#"
+schema_version = 1
+
+[profiles.gp]
+kind = "greptile-cli"
+bucket = "gp-bucket"
+argv = ["greptile", "review", "--agent", "--tier", "BASE"]
+api_key_env = "GREPTILE_SECRET_KEY_NAME"
+env_passthrough = ["CUSTOM_SECRET_ENV"]
+timeout_seconds = 120
+"#,
+        )
+        .unwrap();
+        let gp_dbg = format!("{:?}", gp_override.profiles["gp"]);
+        assert!(!gp_dbg.contains("GREPTILE_SECRET_KEY_NAME"));
+        assert!(!gp_dbg.contains("CUSTOM_SECRET_ENV"));
+        assert!(!gp_dbg.contains("BASE"));
+
+        assert!(
+            UserConfig::from_toml_str(
+                r#"
+schema_version = 1
+[profiles.gp]
+kind = "greptile-cli"
+bucket = "gp"
+argv = ["sh", "-c", "greptile"]
+"#
+            )
+            .is_err()
+        );
+        assert!(
+            UserConfig::from_toml_str(
+                r#"
+schema_version = 1
+[profiles.gp]
+kind = "greptile-cli"
+bucket = "gp"
+unknown_field = true
+"#
+            )
+            .is_err()
+        );
+
         let cmd = &cfg.profiles["cmd"];
         assert_eq!(cmd.timeout_seconds(), 300);
         assert_eq!(cmd.cooldown_minutes_fallback(), 60);
@@ -3102,7 +3311,9 @@ argv = ["my-reviewer"]
                 assert_eq!(c.stdin_mode, StdinMode::None);
                 assert_eq!(c.max_stdin_bytes, DEFAULT_MAX_STDIN_BYTES);
             }
-            LocalProfileConfig::CodeRabbitCli(_) | LocalProfileConfig::AgyCli(_) => {
+            LocalProfileConfig::CodeRabbitCli(_)
+            | LocalProfileConfig::AgyCli(_)
+            | LocalProfileConfig::GreptileCli(_) => {
                 panic!("expected command profile")
             }
         }

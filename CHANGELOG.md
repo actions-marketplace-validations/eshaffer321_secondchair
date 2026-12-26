@@ -4,13 +4,50 @@ All notable changes to `secondchair` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `secondchair` is pre-`1.0`; `src/lib.rs` remains an internal-only crate interface until `1.0.0`.
 
-## [Unreleased] — Draft `v0.1.0` (M1B Canary), `v0.1.1` (M2 Live Fixtures), & `v0.2.0`
+## [Unreleased]
 
-### Pending Before Tagging `v0.1.0`
-- Finish remaining live Milestone 0 gaps (GitHub App token trigger, CodeRabbit passing `"Review rate limited"` check-run capture, author-vs-commenter billing, Greptile `SKIPPED`/`403`/list-by-PR recovery, fork events; most of `M0.1–M0.3` and `M0.5` verified by the `eshaffer321/itemize` canary 2026-12-22 → 2026-12-26, `M0.6`–`M0.7` verified 2026-12-25), save sanitized vendor fixtures under `tests/fixtures/`, and update the `UNVERIFIED` rows in `docs/design/05-adrs-and-open-questions.md`.
-- Bump `Cargo.toml` / `Cargo.lock` to `0.1.0`, and verify the remaining fork-PR canary scenario (normal review, forced CodeRabbit→Greptile cascade, closed-mid-flight PR, and force-push supersede verified on `eshaffer321/itemize`).
-- Capture remaining live `M0.8` `cubic` and Sourcery (`success`/`failure`/rolling-window rate-limit) fixtures (before tagging `v0.1.1`), calibrate defaults and anchored rate-limit / benign-noop templates in `src/pr/cubic.rs` and `src/pr/sourcery.rs`, verify whether Sourcery ever reports rolling rate limits via `conclusion = "success"` or under a distinct check `name`, add `cubic.yaml` native auto-review detection (`reviews.enabled: false`) and the Sourcery dashboard auto-review reminder in `src/config/detect.rs`, and keep `.sourcery.yaml` config compilation in Milestone 3. *(Per-PR 2,500-line OSS skip verified via PR #342 / issue #1; monthly 10,000-line OSS allowance skip verified via PR #10 / issue #11.)*
-- Optional follow-up: wire automated `eshaffer321/homebrew-tap` formula updates in `.github/workflows/release.yml` using a user-created fine-grained PAT (`HOMEBREW_TAP_GITHUB_TOKEN` with `Contents: read and write` on that tap).
+### Pending
+- Capture remaining live `M0.8` `cubic` and Sourcery (`success`/`failure`/rolling-window rate-limit) fixtures, calibrate defaults and anchored rate-limit / benign-noop templates in `src/pr/cubic.rs` and `src/pr/sourcery.rs`, verify whether Sourcery ever reports rolling rate limits via `conclusion = "success"` or under a distinct check `name`, add `cubic.yaml` native auto-review detection (`reviews.enabled: false`) and the Sourcery dashboard auto-review reminder in `src/config/detect.rs`, and keep `.sourcery.yaml` config compilation in Milestone 3. *(Per-PR 2,500-line OSS skip verified via PR #342 / issue #1; monthly 10,000-line OSS allowance skip verified via PR #10 / issue #11.)*
+
+## [0.2.1] - 2026-12-26
+
+### Fixed
+- **`agy-cli` silent exit `0` on headless tool permission denials (PR #35):** Deserializes `denied_actions` (null-safe, mapping only allowlisted static action categories) and tracks step-index-gated `terminal_tool_error` across both the streaming line observer and retained-`stdout` fallback. Exit `0` + `SUCCESS` with non-empty `denied_actions` or a terminal tool error now fails closed as `LocalOutcome::FailedTransient` so quota reservations release and failover cascades instead of returning a 1-line preamble. Also checks `stderr` for rate limits on exit `0` without a terminal `result` event and sanitizes `\r`/`\n` in `base_ref` before prompt interpolation.
+
+### Added
+- **Session-only `agy-cli` tool permissions & `--instructions`/`--fresh` support (PR #35):**
+  - Replaces `--mode plan` with `--disable-slash-commands` and dynamic session-only `--settings` JSON (passed alongside `--model` via `extra_args` so `{base}`/`{repo}` placeholders are never substituted), always enforcing `useG1Credits: false` and `agentMode: ""`.
+  - Adds `tool_permissions` (`sandbox` default with `enableTerminalSandbox: true`, `toolPermission: "proceed-in-sandbox"`, `deny: ["write_file(*)"]`, zero built-in `command(...)` rules, and automatic `read_file(<git-common-dir>)` for linked git worktrees; opt-in `permissive` and `read_only`) and redacted `allow_permissions` (`ValidationError::InvalidAgyAllowPermission`) strictly in trusted `UserConfig`.
+  - Wires `--instructions` (validated cumulative `256 KiB` UTF-8 budget, excluding `.coderabbit.yaml` case-insensitively while preserving `-c .coderabbit.yaml` for `coderabbit-cli`, reusing `lockfile::read_rel_file_readonly_bounded` with post-read canonical containment re-verification) and native `--fresh` support into `agy-cli` with no ignored-flags fallback warning.
+
+## [0.2.0] - 2026-12-26
+
+### Added
+- **Dedicated `greptile-cli` local reviewer adapter (PR #32):** Adds first-class `kind = "greptile-cli"` local profiles in trusted `UserConfig` (default `argv = ["greptile", "review", "--agent", "--target-branch", "{base}"]`, default timeout `600s`, redacted `Debug`, `#[serde(deny_unknown_fields)]`), maps `ProviderKind::GreptileCli` to `VendorConfigKind::Greptile` in `secondchair sync`, and wires `greptile-cli` into `secondchair run --instructions <PATH>`:
+  - Forwards validated user-supplied instruction files (excluding `.coderabbit.yaml`) as a single inline `--instructions=<TEXT>` argument spliced before `"--"` (preserving literal `{base}`/`{repo}` placeholders and leading `-` bullets), enforcing an aggregate `128 KiB` read cap, UTF-8 BOM and JS-matching whitespace trimming (preserving `\u{0085}` NEL as a disallowed control char), and `<= 2,000` UTF-16 code units.
+  - Atomically warns and omits `--instructions` (still running Greptile with repo `.greptile/` config) on size/content/read issues while failing closed (exit `3`) on symlink races.
+  - Classifies `greptile` CLI `v4.1.0` exit codes and ANSI-stripped `stderr` (`0` completed, `1`/`4` empty-diff `review_skipped: true`, `429` `Retry after <HTTP-date>.` / `Retry in` → `RollingWindow`, credits/flex/trial exhaustion → `BillingCycle`, auth/billing-gate/repo-setup errors & `2`/`6` → `FailedConfig`, else `FailedTransient`).
+  - Splits `ValidationError::NoCodeRabbitCliProfile` (`--fresh` only) vs. `NoInstructionsCapableProfile` / `GreptileProfileInstructionsConflict`, updates capability-split fallback warnings, moves pure-`chrono` `parse_http_date` into `src/quota.rs`, and generalizes `config::detect::read_bounded_regular_file` with strict path-traversal rejection and descriptor-identity checks ahead of size checks.
+
+### Fixed
+- **Case-sensitive `.coderabbit.yaml` deduplication (PR #32):** `coderabbit-cli` now deduplicates prepended `.coderabbit.yaml` by exact path equality so distinct case-variant instruction files are preserved on case-sensitive filesystems.
+- **Test stability (PR #32):** `tests/greptile_cli.rs` uses the shared race-safe `common::write_executable` helper to prevent Linux `ETXTBSY` flakes.
+
+## [0.1.0] - 2026-12-25
+
+> **Status:** First non-prerelease. Closes Milestone 1B: local CLI routing (`run`, `status`, `reset`), remote GitHub Actions PR failover (`coderabbit`, `greptile`, plus comment-only `cubic` / `sourcery` adapters), the unified config compiler (`sync`, `init`), and the local `coderabbit-cli`, `command`, and `agy-cli` adapters. No functional changes since `v0.1.0-alpha.7`.
+
+### Verified
+- **Live canary (`eshaffer321/itemize`, PRs #357–#375, 2026-12-22 → 2026-12-26, PR #30):** normal review, forced CodeRabbit → Greptile cascade (in-place rate-limit edit → `quota_denied` → Greptile success in 41 s on PR #375), force-push supersede, closed-mid-flight eviction, timeout cascade under skipped `schedule` ticks, and `queue: max` serialization across 142 state writes. Most of `M0.1`–`M0.3` and `M0.5` recorded in `docs/design/05-adrs-and-open-questions.md`.
+- **`M0.6` state capacity and `M0.7` musl / crates.io checks (PR #25).**
+
+### Security
+- **Supply-chain hardening:** GitHub Immutable releases enabled on the repository, and all workflow actions pinned to full commit SHAs with a regression test (PR #29).
+
+### Known Gaps
+- Not yet observed live: fork-PR events and the `pull_request_target` policy path, GitHub App token triggers, author-vs-commenter CodeRabbit billing, CodeRabbit's passing `"Review rate limited"` check-run variant, and Greptile `SKIPPED` / structured `403` / list-by-PR recovery. These paths are covered by synthetic `wiremock` tests only.
+- CodeRabbit can silently ignore a repeat `@coderabbitai review`; recovery relies on the timeout cascade, whose latency depends on GitHub `schedule` delivery (observed ~42 min when three `*/15` ticks were skipped).
+- `cubic` and non-skip Sourcery payloads await `M0.8` live fixtures (target `v0.1.1`); remaining `M0.4` items (`complete`, `--gate` exit `2`, `claude -p --tools ""`) are unverified.
 
 ## [0.1.0-alpha.7] - 2026-12-25
 
