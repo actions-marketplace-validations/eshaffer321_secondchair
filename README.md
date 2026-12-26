@@ -43,6 +43,7 @@ Running AI reviewers today usually forces an ugly trade-off:
 | Mode | Provider | How it runs |
 | :--- | :--- | :--- |
 | **Local CLI** | `coderabbit-cli` | First-class adapter parsing `coderabbit review --agent` NDJSON (skipped/reused runs don't debit quota) |
+| **Local CLI** | `greptile-cli` | First-class Greptile CLI adapter with inline `--instructions=<TEXT>` forwarding (`<= 2,000` UTF-16 code units) and v4.1.0 exit/`stderr` classification |
 | **Local CLI** | `agy-cli` | First-class Google Antigravity CLI adapter with live `agy usage --json` preflight, per-pool headroom floors (`third_party` vs `gemini`), and `stream-json` review |
 | **Local CLI** | `command` | Any user-approved CLI (`sourcery`, `codex`, `claude -p`, etc.) via `argv` or `git diff` on `stdin` |
 | **GitHub PR** | CodeRabbit | Posts `@coderabbitai review` comment; detects passing `"Review rate limited"` checks |
@@ -106,7 +107,7 @@ In CI, `secondchair` runs as a lightweight event-driven router (it never sleeps 
 secondchair init
 ```
 
-Add one secret to your repository (or org):
+Add the required secret(s) to your repository (or org):
 
 | Secret | Minimum Permissions | Purpose |
 | :--- | :--- | :--- |
@@ -135,7 +136,7 @@ secondchair sync --check     # CI drift check (exits 4 on drift, 3 on hand-edit)
 | Vendor | Generated File |
 | :--- | :--- |
 | CodeRabbit (`coderabbit`, `coderabbit-cli`) | `.coderabbit.yaml` |
-| Greptile | `.greptile/config.json` |
+| Greptile (`greptile`, `greptile-cli`) | `.greptile/config.json` |
 | cubic | `cubic.yaml` |
 | Sourcery | `.sourcery.yaml` |
 | Claude (`claude` profile) | `REVIEW.md` *(never touches `CLAUDE.md`)* |
@@ -157,7 +158,7 @@ secondchair sync --check     # CI drift check (exits 4 on drift, 3 on hand-edit)
 <details>
 <summary><strong>Exit Codes & Security Boundaries</strong></summary>
 
-- **Exit codes:** `0` success · `1` runtime/I/O/state conflict · `2` usage/config error or `--gate` failure · `3` overwrite or symlink refusal · `4` `sync --check` drift · `5` auth/missing token · `6` all profiles/providers exhausted · `7` all attempted providers failed · `130`/`143` interrupted (`SIGINT`/`SIGTERM`).
+- **Exit codes:** `0` success · `1` runtime/I/O/state conflict · `2` usage/config error or `coderabbit-cli --gate` failure · `3` overwrite or symlink refusal · `4` `sync --check` drift · `5` auth/missing token · `6` all profiles/providers exhausted · `7` all attempted providers failed · `130`/`143` interrupted (`SIGINT`/`SIGTERM`).
 - **Two-file trust boundary:** Executable local profiles (`argv`, `env_passthrough`, `api_key_env`, `state_file`) live exclusively in `~/.config/secondchair/config.toml`. Repository `.secondchair.toml` files can only reference approved profile IDs by name.
 - **Exclusive CI writer:** Remote state writes (`dispatch`, `reconcile`, `reset --repo`) require `GITHUB_ACTIONS=true`. Local invocations are read-only or `--dry-run`.
 - **Non-goals:** No hosted SaaS, no web dashboard, no cross-vendor comment deduplication, no PR-head code execution in CI, no credential pooling or ToS circumvention, and no automatic switching to paid over-limit credits.

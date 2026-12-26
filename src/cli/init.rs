@@ -293,7 +293,7 @@ on:
   # Assumes trusted repository writers (a same-repo writer can edit this file on a branch).
   # To route EXTERNAL FORK PRs on a public repo: switch to `pull_request_target:`,
   # add a GitHub Actions event policy allowing it, set `triggers.dispatch.forks = true`,
-  # and remove the same-repo guard below (NEVER check out PR head!).
+  # and remove both same-repo guards below (NEVER check out PR head!).
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   issue_comment:

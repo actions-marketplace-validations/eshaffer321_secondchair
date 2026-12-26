@@ -212,7 +212,7 @@ During `init` and `status`, `secondchair` inspects existing repo-root vendor con
 | `review.language` | `language` | Passed through. |
 | `triggers.vendor_native.*` | `reviews.auto_review.{enabled, auto_incremental_review, drafts}` | Default `false`. |
 | `review.ignore` | `reviews.path_filters` | Each `<glob>` → `"!<glob>"` (warn & pass once if already prefixed with `!`). **Never** add `"**"` (turns into allowlist). |
-| `review.verbosity` | `reviews.profile` + `tone_instructions` | `concise` → `profile: "chill"` + `tone_instructions: "Keep review feedback concise and focus only on high-signal issues."` *(69 chars, `<= 250`)*; `balanced` → `"chill"`; `thorough` → `"assertive"`. Post-merge `tone_instructions.chars().count() > 250` fails (`ToneInstructionsTooLong`). |
+| `review.verbosity` | `reviews.profile` + `tone_instructions` | `concise` → `profile: "chill"` + `tone_instructions: "Keep review feedback concise and focus only on high-signal issues."` *(66 chars, `<= 250`)*; `balanced` → `"chill"`; `thorough` → `"assertive"`. Post-merge `tone_instructions.chars().count() > 250` fails (`ToneInstructionsTooLong`). |
 | `review.instructions` | `reviews.path_instructions` (`path: "**"`) | Prepended as first entry (never in `tone_instructions`). |
 | `review.rules` | `reviews.path_instructions` | One `{ path, instructions }` per item in `paths` (default `"**"`). Warn if `exclude` is set. |
 
@@ -221,7 +221,7 @@ No `"$comment"` key; tracked via `.secondchair/sync.lock`. Warn if legacy root `
 
 | Source | Target | Notes |
 | :--- | :--- | :--- |
-| `triggers.vendor_native` | `autoReview` | `[]` if `!auto_review`; else `["open"]`, plus `"push"` if `incremental`, plus `"rebase"` if `rebase`. Because Greptile's `"rebase"` implies `"push"` and `"open"`, warn/reject if `rebase = true` without `incremental = true`. |
+| `triggers.vendor_native` | `autoReview` | `[]` if `!auto_review`; else `["open"]`, plus `"push"` if `incremental`, plus `"rebase"` if `rebase`. Because Greptile's `"rebase"` implies `"push"` and `"open"`, warn (without rejecting) if `rebase = true` without `incremental = true`. |
 | `review.ignore` | `ignorePatterns` | Joined with `"\n"` (`.gitignore` syntax). Omitted if empty. |
 | `review.verbosity` | `strictness` | `concise` → **`3`** (critical-only), `balanced` → **`2`**, `thorough` → **`1`** (verbose — Greptile's 1–3 scale is a **threshold**, not volume!). |
 | `review.instructions` | `instructions` | Trimmed string; omitted if empty. |

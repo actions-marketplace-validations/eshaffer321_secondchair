@@ -2906,3 +2906,220 @@ fn repo_workflows_pin_all_actions_to_full_commit_shas() {
     }
     assert!(seen > 0, "expected at least one `uses:` across workflows");
 }
+
+#[test]
+fn doc_parity_guardrails_match_v0_2_1_contracts() {
+    use std::process::Command;
+
+    let root = repo_root();
+
+    // 1. `action.yml` documents `Pull requests (read/write)` on `github-write-token`.
+    let action_yaml = fs::read_to_string(root.join("action.yml")).expect("read action.yml");
+    let mut in_write_token = false;
+    let mut write_token_desc = None;
+    for line in action_yaml.lines() {
+        let trimmed = line.trim();
+        if line.starts_with("  github-write-token:") {
+            in_write_token = true;
+            continue;
+        }
+        if in_write_token {
+            if let Some(desc) = trimmed.strip_prefix("description:") {
+                write_token_desc = Some(desc.trim().to_owned());
+                break;
+            }
+            if !line.starts_with("    ") && !trimmed.is_empty() {
+                break;
+            }
+        }
+    }
+    let write_token_desc =
+        write_token_desc.expect("missing `description:` under `github-write-token` in action.yml");
+    assert!(
+        write_token_desc.contains("Variables (read/write)")
+            && write_token_desc.contains("Issues (read/write)")
+            && write_token_desc.contains("Pull requests (read/write)"),
+        "action.yml github-write-token description must list Variables, Issues, and Pull requests (read/write); got: {write_token_desc}"
+    );
+
+    // 2. `skills/secondchair/SKILL.md` mentions `agy-cli` for `--fresh` and `--instructions`.
+    let skill_md = fs::read_to_string(root.join("skills/secondchair/SKILL.md"))
+        .expect("read skills/secondchair/SKILL.md");
+    let runtime_flags_line = skill_md
+        .lines()
+        .find(|line| line.contains("--fresh") && line.contains("--instructions"))
+        .expect("skills/secondchair/SKILL.md must describe --fresh and --instructions");
+    assert!(
+        runtime_flags_line.contains("`agy-cli` is natively fresh")
+            && runtime_flags_line.contains("`greptile-cli` ignores `--fresh`")
+            && runtime_flags_line.contains("for `coderabbit-cli`, `greptile-cli`, and `agy-cli`"),
+        "skills/secondchair/SKILL.md runtime-flags line drifted: {runtime_flags_line}"
+    );
+    assert!(
+        !runtime_flags_line.contains("`command`/`agy-cli` ignore"),
+        "skills/secondchair/SKILL.md must not claim agy-cli ignores --fresh/--instructions"
+    );
+
+    // 3. `README.md` lists `greptile-cli` alongside `coderabbit-cli`, `agy-cli`, and `command`.
+    let readme = fs::read_to_string(root.join("README.md")).expect("read README.md");
+    let supported_section = readme
+        .split("## Supported Reviewers")
+        .nth(1)
+        .and_then(|rest| rest.split("\n## ").next())
+        .expect("README.md missing `## Supported Reviewers` section");
+    for cli in [
+        "`coderabbit-cli`",
+        "`greptile-cli`",
+        "`agy-cli`",
+        "`command`",
+    ] {
+        assert!(
+            supported_section.contains(cli),
+            "README.md Supported Reviewers table missing {cli}"
+        );
+    }
+
+    // 4. `deny.toml` and `AGENTS.md` do not claim `Cargo.toml` lacks a `license` field.
+    let deny_toml = fs::read_to_string(root.join("deny.toml")).expect("read deny.toml");
+    let agents_md = fs::read_to_string(root.join("AGENTS.md")).expect("read AGENTS.md");
+    let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
+    assert!(
+        cargo_toml.lines().any(|l| l.trim() == "license = \"MIT\""),
+        "expected license = \"MIT\" in Cargo.toml"
+    );
+    for (name, text) in [("deny.toml", &deny_toml), ("AGENTS.md", &agents_md)] {
+        let lower = text.to_ascii_lowercase();
+        for forbidden in [
+            "no crate license",
+            "no crate `license`",
+            "do not add a license",
+            "no license",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "{name} must not claim Cargo.toml lacks a license (matched {forbidden:?})"
+            );
+        }
+    }
+
+    // 5. `secondchair --help` documents every exit code constant in `src/error.rs` plus 130/143.
+    let error_rs = fs::read_to_string(root.join("src/error.rs")).expect("read src/error.rs");
+    let mut in_exit_code_mod = false;
+    let mut expected_codes = BTreeSet::new();
+    for line in error_rs.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("pub mod exit_code") {
+            in_exit_code_mod = true;
+            continue;
+        }
+        if in_exit_code_mod {
+            if trimmed == "}" {
+                break;
+            }
+            if let Some(after_eq) = trimmed.split_once('=').map(|(_, rhs)| rhs) {
+                let code = after_eq.trim().trim_end_matches(';');
+                assert!(
+                    !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit()),
+                    "unexpected exit_code constant value: {line:?}"
+                );
+                expected_codes.insert(code.to_owned());
+            }
+        }
+    }
+    assert!(
+        expected_codes.len() >= 8,
+        "expected at least 8 exit_code constants in src/error.rs, got {expected_codes:?}"
+    );
+    expected_codes.insert("130".to_owned());
+    expected_codes.insert("143".to_owned());
+
+    let help_out = Command::new(env!("CARGO_BIN_EXE_secondchair"))
+        .arg("--help")
+        .output()
+        .expect("run secondchair --help");
+    assert!(help_out.status.success(), "secondchair --help failed");
+    let help_text = String::from_utf8(help_out.stdout).expect("utf-8 help output");
+    let exit_section = help_text
+        .split("Exit codes:")
+        .nth(1)
+        .expect("secondchair --help must contain an `Exit codes:` section");
+    let documented_codes: BTreeSet<String> = exit_section
+        .lines()
+        .filter_map(|line| {
+            let token = line.split_whitespace().next()?;
+            token
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| token.to_owned())
+        })
+        .collect();
+    let missing_codes: Vec<&String> = expected_codes.difference(&documented_codes).collect();
+    assert!(
+        missing_codes.is_empty(),
+        "secondchair --help is missing exit codes {missing_codes:?} (documented: {documented_codes:?})"
+    );
+
+    // 6. Every tracked file under `src/`, `tests/`, and `skills/` appears in AGENTS.md's
+    // file tree, and every file listed in that tree exists on disk.
+    let tree_block = agents_md
+        .split("```text\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n```").next())
+        .expect("AGENTS.md missing ```text file tree block");
+    let mut stack: Vec<(usize, String)> = Vec::new();
+    let mut listed_files = BTreeSet::new();
+    for raw_line in tree_block.lines() {
+        let without_comment = if raw_line.trim_start().starts_with('#') {
+            ""
+        } else {
+            raw_line.split(" #").next().unwrap_or(raw_line).trim_end()
+        };
+        if without_comment.trim().is_empty() {
+            continue;
+        }
+        let indent = without_comment.bytes().take_while(|&b| b == b' ').count();
+        let entry = &without_comment[indent..];
+        while stack.last().is_some_and(|(lvl, _)| *lvl >= indent) {
+            stack.pop();
+        }
+        let prefix = stack.last().map_or("", |(_, p)| p.as_str());
+        let full_path = format!("{prefix}{entry}");
+        if entry.ends_with('/') {
+            stack.push((indent, full_path));
+        } else {
+            assert!(
+                root.join(&full_path).is_file(),
+                "AGENTS.md file tree lists non-existent file `{full_path}`"
+            );
+            listed_files.insert(full_path);
+        }
+    }
+    assert!(
+        listed_files.contains("LICENSE")
+            && listed_files.contains("skills/secondchair/SKILL.md")
+            && listed_files.contains("src/local/agy_cli.rs"),
+        "AGENTS.md file tree parser produced unexpected file set"
+    );
+
+    let git_out = Command::new("git")
+        .current_dir(&root)
+        .args(["ls-files", "-z", "src", "tests", "skills"])
+        .output()
+        .expect("run git ls-files");
+    assert!(git_out.status.success(), "git ls-files failed");
+    let tracked_files: BTreeSet<String> = String::from_utf8(git_out.stdout)
+        .expect("utf-8 git ls-files")
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        !tracked_files.is_empty(),
+        "expected tracked files under src/, tests/, skills/"
+    );
+    let missing_from_tree: Vec<&String> = tracked_files.difference(&listed_files).collect();
+    assert!(
+        missing_from_tree.is_empty(),
+        "AGENTS.md file tree omits tracked files: {missing_from_tree:?}"
+    );
+}
