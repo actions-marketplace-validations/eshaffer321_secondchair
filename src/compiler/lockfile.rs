@@ -36,8 +36,8 @@ use sha2::{Digest as _, Sha256};
 use crate::clock::Clock;
 use crate::compiler::emitters::unified_diff;
 use crate::compiler::{
-    PlannedTarget, SyncApplyOptions, SyncDiffStatus, SyncDryRunReport, SyncReport, SyncTargetDiff,
-    VendorConfigKind,
+    PlannedTarget, SyncApplyOptions, SyncCheckReport, SyncDiffStatus, SyncDryRunReport, SyncReport,
+    SyncTargetDiff, VendorConfigKind,
 };
 use crate::config::{REPO_CONFIG_FILENAME, deserialize_table_only};
 use crate::error::SyncError;
@@ -242,27 +242,36 @@ pub fn validate_relative_target_path(path: &str) -> Result<(), &'static str> {
 /// `.secondchair/sync.lock` (`02 §6.3`).
 ///
 /// Performs zero filesystem writes and returns:
-/// - `Ok(())` when every target exists on disk and matches both the lockfile
-///   and the desired rendered bytes.
+/// - `Ok(SyncCheckReport)` when every active target exists on disk and matches
+///   both the lockfile and the desired rendered bytes (listing any clean or
+///   already-absent obsolete lockfile entries in `obsolete_kept` with warnings,
+///   unless `fail_on_obsolete` is `true`).
 /// - `Err(SyncError::SymlinkRefused { .. })` (exit `3`) if `.secondchair`,
-///   `.secondchair/sync.lock`, any target, or any parent directory within
-///   `repo_root` is a symlink or escapes `repo_root`.
+///   `.secondchair/sync.lock`, any active or obsolete target, or any parent
+///   directory within `repo_root` is a symlink or escapes `repo_root`.
 /// - `Err(SyncError::OverwriteRefused { .. })` (exit `3`) if any existing
-///   target is unmanaged (absent from `sync.lock`), hand-edited (digest differs
-///   from `sync.lock`), or replaced by a non-regular file.
-/// - `Err(SyncError::DriftDetected { paths })` (exit `4`) if one or more
+///   active target is unmanaged (absent from `sync.lock`) or hand-edited, if any
+///   existing obsolete target is hand-edited (digest differs from `sync.lock`),
+///   or if any active or obsolete path is replaced by a non-regular file.
+/// - `Err(SyncError::DriftDetected { paths })` (exit `4`) if one or more active
 ///   targets are missing or their clean lockfile-matched contents differ from
-///   `targets` (in sorted deterministic order).
+///   `targets`, or if `fail_on_obsolete` is `true` and `obsolete_kept` is
+///   non-empty (in sorted deterministic order).
 /// - `Err(SyncError::Lockfile { .. })` / `Err(SyncError::Io { .. })` /
 ///   `Err(SyncError::Render { .. })` (exit `1`) on malformed lockfile, I/O
 ///   errors, or invalid/duplicate `targets`.
-pub fn check_targets(repo_root: &Path, targets: &[PlannedTarget]) -> Result<(), SyncError> {
+pub fn check_targets(
+    repo_root: &Path,
+    targets: &[PlannedTarget],
+    fail_on_obsolete: bool,
+) -> Result<SyncCheckReport, SyncError> {
     let canonical_root = canonicalize_repo_root(repo_root)?;
     let ordered = order_and_validate_targets(targets)?;
 
-    // Inspect lockfile and all target paths before hashing so path-type/symlink
-    // failures take precedence over unmanaged/edited files and drift (both
-    // `SymlinkRefused` and `OverwriteRefused` exit `3` with zero writes).
+    // Inspect lockfile, all active targets, and all obsolete entries before
+    // hashing so path-type/symlink failures take precedence over unmanaged/edited
+    // files and drift (both `SymlinkRefused` and `OverwriteRefused` exit `3`
+    // with zero writes).
     let mut tracked_dirs = BTreeMap::new();
     let (lockfile, _existed) =
         load_existing_lockfile(repo_root, &canonical_root, &mut tracked_dirs)?;
@@ -271,6 +280,20 @@ pub fn check_targets(repo_root: &Path, targets: &[PlannedTarget]) -> Result<(), 
     for (rel, target) in &ordered {
         let state = inspect_rel_path(repo_root, &canonical_root, rel, &mut tracked_dirs)?;
         inspected.push((*rel, *target, state));
+    }
+
+    let target_keys: BTreeSet<&str> = ordered.keys().copied().collect();
+    let obsolete_entries: Vec<(&str, &str)> = lockfile
+        .files
+        .iter()
+        .filter(|(rel, _)| !target_keys.contains(rel.as_str()))
+        .map(|(rel, digest)| (rel.as_str(), digest.as_str()))
+        .collect();
+
+    let mut inspected_obsolete = Vec::with_capacity(obsolete_entries.len());
+    for &(rel, recorded_digest) in &obsolete_entries {
+        let state = inspect_rel_path(repo_root, &canonical_root, rel, &mut tracked_dirs)?;
+        inspected_obsolete.push((rel, recorded_digest, state));
     }
 
     let mut first_overwrite: Option<PathBuf> = None;
@@ -302,13 +325,52 @@ pub fn check_targets(repo_root: &Path, targets: &[PlannedTarget]) -> Result<(), 
         }
     }
 
+    let mut obsolete_kept = Vec::new();
+    let mut warnings = Vec::new();
+    for (rel, recorded_digest, state) in inspected_obsolete {
+        match state {
+            TargetFileState::Missing(_) => {
+                obsolete_kept.push(rel.to_owned());
+                warnings.push(format!(
+                    "obsolete managed target `{rel}` is already absent; re-run `secondchair sync --prune` to clean `{SYNC_LOCK_RELATIVE_PATH}`"
+                ));
+            }
+            TargetFileState::ExistingFile(abs_path) => {
+                verify_parent_dirs(rel, &tracked_dirs)?;
+                let verified = read_target_file(&abs_path)?;
+                verify_parent_dirs(rel, &tracked_dirs)?;
+                let disk_digest = sha256_digest(&verified.bytes);
+                if disk_digest != recorded_digest {
+                    if first_overwrite.is_none() {
+                        first_overwrite = Some(abs_path);
+                    }
+                } else {
+                    obsolete_kept.push(rel.to_owned());
+                    warnings.push(format!(
+                        "obsolete managed target `{rel}` is no longer emitted (re-run `secondchair sync --prune` to remove)"
+                    ));
+                }
+            }
+        }
+    }
+
     if let Some(path) = first_overwrite {
         return Err(SyncError::OverwriteRefused { path });
     }
     if !drifted.is_empty() {
         return Err(SyncError::DriftDetected { paths: drifted });
     }
-    Ok(())
+    if fail_on_obsolete && !obsolete_kept.is_empty() {
+        return Err(SyncError::DriftDetected {
+            paths: obsolete_kept.into_iter().map(PathBuf::from).collect(),
+        });
+    }
+    Ok(SyncCheckReport {
+        enabled: true,
+        clean: true,
+        obsolete_kept,
+        warnings,
+    })
 }
 
 /// Applies `targets` under `repo_root` safely using `.secondchair/sync.lock`

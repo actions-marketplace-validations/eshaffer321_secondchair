@@ -6,8 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `se
 
 ## [Unreleased]
 
+### Added
+- **Native auto-review detection for `cubic` and `sourcery`, emitter drop warnings, and `sync --check` obsolete reporting (#43):**
+  - Extends `src/config/detect.rs` with `CUBIC_CONFIG_PATH` (`cubic.yaml`) scanning via a shared block-YAML `enabled`-flag scanner (`reviews.enabled: false`, failing closed as `ConfigUnparseable` on anchors, aliases, merge keys, flow mappings, tabs, multi-doc markers, and duplicate keys) and `AutoReviewFindingKind::DashboardCheckRequired` for `sourcery` strictly when explicitly enabled in `[[providers]]`. Default fallback (`config = None` or empty `[[providers]]`) checks `CodeRabbit`, `Greptile`, and `Cubic` only.
+  - Emits deterministic, secret-free compiler warnings in `emit_cubic` (dropped `review.language`, `triggers.vendor_native.rebase`, non-default or active-auto-review `triggers.dispatch.ignore_labels`, `review.rules[].severity`, blank `rule.instruction`/`rule.paths[]`, and `"*"`/`"**"` in `review.ignore`) and `emit_sourcery` (dropped `review.language`, non-`balanced` `review.verbosity`, `review.instructions`, `review.rules`, `triggers.vendor_native.{auto_review, incremental, drafts, rebase}`, `triggers.dispatch.ignore_base_branches`, and `"*"`/`"**"` in `review.ignore`).
+  - Extends `SyncCheckReport` (`schema_version = 1` additive) with `obsolete_kept` and `warnings` so read-only `sync --check` inspects obsolete `.secondchair/sync.lock` entries with exit-`3` symlink/hand-edit precedence and warns on clean or already-absent leftovers; adds `secondchair sync --check --fail-on-obsolete` to exit `4` with zero writes when obsolete entries remain.
+
 ### Pending
-- Capture remaining live `M0.8` `cubic` and Sourcery (`success`/`failure`/rolling-window rate-limit) fixtures, calibrate defaults and anchored rate-limit / benign-noop templates in `src/pr/cubic.rs` and `src/pr/sourcery.rs`, verify whether Sourcery ever reports rolling rate limits via `conclusion = "success"` or under a distinct check `name`, add `cubic.yaml` native auto-review detection (`reviews.enabled: false`) and the Sourcery dashboard auto-review reminder in `src/config/detect.rs`, and keep `.sourcery.yaml` config compilation in Milestone 3. *(Per-PR 2,500-line OSS skip verified via PR #342 / issue #1; monthly 10,000-line OSS allowance skip verified via PR #10 / issue #11.)*
+- Capture remaining live `M0.8` `cubic` and Sourcery (`success`/`failure`/rolling-window rate-limit) fixtures, calibrate defaults and anchored rate-limit / benign-noop templates in `src/pr/cubic.rs` and `src/pr/sourcery.rs`, verify whether Sourcery ever reports rolling rate limits via `conclusion = "success"` or under a distinct check `name`, and keep `.sourcery.yaml` config compilation in Milestone 3. *(Per-PR 2,500-line OSS skip verified via PR #342 / issue #1; monthly 10,000-line OSS allowance skip verified via PR #10 / issue #11.)*
 
 ## [0.2.1] - 2026-12-26
 
