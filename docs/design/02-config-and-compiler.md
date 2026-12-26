@@ -184,14 +184,14 @@ Every PR variant accepts: `name: ProviderName`, `enabled: bool` (`true`), `coold
 * Unique `ProviderName` across `[[providers]]` (and `>= 1` entry when PR routing commands run).
 * *(M3)* `overrides` values must be tables; TOML native `Datetime` values rejected (use quoted RFC 3339 strings). `overrides.claude` allows only `prepend`, `append`, `raw` (`raw` mutually exclusive with `prepend`/`append`). `rule.id` (when set) matches `^[a-z0-9][a-z0-9-]{0,62}$` with no duplicates.
 
-## 5. v0.1 Native Auto-Review Detection (`src/config/detect.rs`)
+## 5. Native Auto-Review Detection (`src/config/detect.rs`)
 
-During `init` and `status` in v0.1 (before `sync` ships in `v0.2.0`), `secondchair` inspects existing repo-root vendor configs (read-only) and warns with the exact key to disable if native auto-review is active:
+During `init` and `status`, `secondchair` inspects existing repo-root vendor configs (read-only) and warns with the exact key to disable if native auto-review is active:
 
 * `.coderabbit.yaml`: lightweight line/key scan — warn if `reviews.auto_review.enabled` is missing or not `false`.
 * `.greptile/config.json` (and legacy `greptile.json`): parse JSON — warn if `autoReview` is missing or non-empty (should be `[]`).
-* `cubic.yaml` *(when `cubic` enabled)*: warn if `reviews.enabled` is missing or not `false`.
-* `sourcery` *(when `sourcery` enabled)*: remind operator to disable auto-review in the Sourcery dashboard.
+* `cubic.yaml` *(planned; not yet implemented in `detect.rs`)*: warn if `reviews.enabled` is missing or not `false`.
+* `sourcery` *(planned; not yet implemented in `detect.rs`)*: remind operator to disable auto-review in the Sourcery dashboard.
 
 ## 6. Unified Config Compiler (Milestone 3 / `v0.2.0`)
 
@@ -212,7 +212,7 @@ During `init` and `status` in v0.1 (before `sync` ships in `v0.2.0`), `secondcha
 | `review.language` | `language` | Passed through. |
 | `triggers.vendor_native.*` | `reviews.auto_review.{enabled, auto_incremental_review, drafts}` | Default `false`. |
 | `review.ignore` | `reviews.path_filters` | Each `<glob>` → `"!<glob>"` (warn & pass once if already prefixed with `!`). **Never** add `"**"` (turns into allowlist). |
-| `review.verbosity` | `reviews.profile` + `tone_instructions` | `concise` → `profile: "chill"` + `tone_instructions: "Keep review feedback concise and focus only on high-signal issues."` *(69 chars, `<= 250`)*; `balanced` → `"chill"`; `thorough` → `"assertive"`. Post-merge `tone_instructions.chars().count() > 250` fails (`ToneInstructionsTooLong`). |
+| `review.verbosity` | `reviews.profile` + `tone_instructions` | `concise` → `profile: "chill"` + `tone_instructions: "Keep review feedback concise and focus only on high-signal issues."` *(66 chars, `<= 250`)*; `balanced` → `"chill"`; `thorough` → `"assertive"`. Post-merge `tone_instructions.chars().count() > 250` fails (`ToneInstructionsTooLong`). |
 | `review.instructions` | `reviews.path_instructions` (`path: "**"`) | Prepended as first entry (never in `tone_instructions`). |
 | `review.rules` | `reviews.path_instructions` | One `{ path, instructions }` per item in `paths` (default `"**"`). Warn if `exclude` is set. |
 
@@ -221,7 +221,7 @@ No `"$comment"` key; tracked via `.secondchair/sync.lock`. Warn if legacy root `
 
 | Source | Target | Notes |
 | :--- | :--- | :--- |
-| `triggers.vendor_native` | `autoReview` | `[]` if `!auto_review`; else `["open"]`, plus `"push"` if `incremental`, plus `"rebase"` if `rebase`. Because Greptile's `"rebase"` implies `"push"` and `"open"`, warn/reject if `rebase = true` without `incremental = true`. |
+| `triggers.vendor_native` | `autoReview` | `[]` if `!auto_review`; else `["open"]`, plus `"push"` if `incremental`, plus `"rebase"` if `rebase`. Because Greptile's `"rebase"` implies `"push"` and `"open"`, warn (without rejecting) if `rebase = true` without `incremental = true`. |
 | `review.ignore` | `ignorePatterns` | Joined with `"\n"` (`.gitignore` syntax). Omitted if empty. |
 | `review.verbosity` | `strictness` | `concise` → **`3`** (critical-only), `balanced` → **`2`**, `thorough` → **`1`** (verbose — Greptile's 1–3 scale is a **threshold**, not volume!). |
 | `review.instructions` | `instructions` | Trimmed string; omitted if empty. |

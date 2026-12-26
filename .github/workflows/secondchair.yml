@@ -6,7 +6,7 @@ on:
   # Assumes trusted repository writers (a same-repo writer can edit this file on a branch).
   # To route EXTERNAL FORK PRs on a public repo: switch to `pull_request_target:`,
   # add a GitHub Actions event policy allowing it, set `triggers.dispatch.forks = true`,
-  # and remove the same-repo guard below (NEVER check out PR head!).
+  # and remove both same-repo guards below (NEVER check out PR head!).
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   issue_comment:
@@ -88,7 +88,7 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
-      - uses: eshaffer321/secondchair@6a5aabe0066fb966b6e133584bf03d57cff49e96 # v0.2.0
+      - uses: eshaffer321/secondchair@4cf83037702ef966c6129adff1983fc7b3cab091 # v0.2.1
         with:
           github-read-token: ${{ github.token }}
           github-write-token: ${{ secrets.SECONDCHAIR_GITHUB_TOKEN }}

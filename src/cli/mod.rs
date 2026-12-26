@@ -87,13 +87,27 @@ const GITHUB_VAR_BACKEND_NAME: &str = "github_actions_var";
 const GITHUB_READ_TOKEN_ENV: &str = "GITHUB_TOKEN";
 const GITHUB_WRITE_TOKEN_ENV: &str = "SECONDCHAIR_GITHUB_TOKEN";
 
+const EXIT_CODES_HELP: &str = "\
+Exit codes:
+  0    Success (including no-op, AlreadyCompleted, Unconfirmed, Waiting, sync --check clean, CI dispatch AllExhausted by default)
+  1    Runtime, I/O, state conflict, or BudgetExceeded error
+  2    Usage/validation error, unsupported backend, remote write outside CI, or local coderabbit-cli --gate failure
+  3    Overwrite or symlink refusal (run/init/sync)
+  4    Sync drift detected (sync --check)
+  5    Authentication or missing token error
+  6    All profiles/providers exhausted (run, or dispatch --fail-on-exhausted)
+  7    All attempted providers failed (run; FailedTransient or FailedConfig)
+  130  Interrupted by SIGINT
+  143  Terminated by SIGTERM";
+
 /// Stateful, quota-aware failover router for local and GitHub AI code reviewers.
 #[derive(Debug, Parser)]
 #[command(
     name = "secondchair",
     version,
     about = "Stateful, quota-aware failover router for local and GitHub AI code reviewers",
-    arg_required_else_help = true
+    arg_required_else_help = true,
+    after_long_help = EXIT_CODES_HELP
 )]
 pub struct Cli {
     /// Path to repository configuration (defaults to `<repo-root>/.secondchair.toml`).
@@ -243,6 +257,8 @@ pub struct RunArgs {
     /// For `coderabbit-cli`, prepends `.coderabbit.yaml` first when present as a regular file.
     /// For `greptile-cli`, `.coderabbit.yaml` is excluded and combined contents exceeding
     /// 2,000 UTF-16 code units (or failing content checks) are omitted with a warning.
+    /// Inline `--instructions=<TEXT>` is visible to local process inspection (`ps` /
+    /// `/proc/<pid>/cmdline`); never pass secret-bearing files.
     /// For `agy-cli`, `.coderabbit.yaml` is excluded and combined contents must be valid
     /// UTF-8 within 256 KiB.
     /// Never accepts `-c`/`--config` aliases (which collide with global `--config <PATH>`).

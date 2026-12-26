@@ -7,6 +7,9 @@
 //! - Trims UTF-8 BOM (`\u{FEFF}`) and whitespace to match Node/JS `.trim()`.
 //! - Requires `1..=2_000` UTF-16 code units and rejects control characters
 //!   matching `[\u{0000}-\u{0008}\u{000B}\u{000C}\u{000E}-\u{001F}\u{007F}-\u{009F}]`.
+//! - Because inline `--instructions=<TEXT>` is visible to local process
+//!   inspection (`ps` / `/proc/<pid>/cmdline`), never pass secret-bearing
+//!   files.
 //! - Warns and omits `--instructions` (still running Greptile with repo
 //!   `.greptile/` config) on content/size/read issues, while failing closed on
 //!   symlink swaps (`GreptileInstructionsLoadError::SymlinkRefused`).

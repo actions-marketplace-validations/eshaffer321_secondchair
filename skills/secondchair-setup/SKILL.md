@@ -15,11 +15,13 @@ Walk the user through setup step by step. Run `secondchair <cmd> --help` if unsu
    # or from source:
    cargo install --path <repo-path> --locked
    ```
-2. **Check available local CLIs:** `coderabbit`, `claude`, `codex`, etc.
+2. **Check available local CLIs:** `coderabbit`, `greptile`, `agy`, `claude`, `codex`, etc.
 3. **Create trusted user config (`0600`):**
    - Path: `${XDG_CONFIG_HOME:-$HOME/.config}/secondchair/config.toml`.
    - Confirm with the user which CLIs, order, caps, and auth env vars they want before writing.
    - `coderabbit-cli` uses `kind = "coderabbit-cli"` (parses `--agent` NDJSON).
+   - `greptile-cli` uses `kind = "greptile-cli"` (supports `--instructions=<TEXT>` up to `2,000` UTF-16 code units; ignores `--fresh` with a warning).
+   - `agy-cli` uses `kind = "agy-cli"` (structured fields: `binary`, `model`, `quota_group`, `min_remaining_fraction`, `usage_check`, `tool_permissions`, `allow_permissions`, `prompt`, `max_stdin_bytes`; natively fresh and accepts `--instructions` up to `256 KiB` UTF-8).
    - Other CLIs (`claude -p`, `codex`, etc.) use `kind = "command"` with `stdin_mode = "git_diff"`.
    - Set permissions on the same resolved directory and file:
      ```bash
@@ -38,17 +40,18 @@ Walk the user through setup step by step. Run `secondchair <cmd> --help` if unsu
    ```bash
    secondchair init
    ```
-   Use `--no-workflow` for local-only repos. Never pass `--force` without asking.
+   Defaults the workflow `uses:` line to `eshaffer321/secondchair@v<cli-version>`; override with `--action-repo <owner/repo>` and/or `--action-ref <tag-or-sha>`. When `sync.enabled = true` in `.secondchair.toml`, `init` automatically pre-flights and runs `sync` (rolling back `.secondchair.toml` and the workflow on failure). Use `--no-workflow` for local-only repos. Never pass `--force` without asking.
 2. **Check/compile vendor configs** (if using unified config sync):
    ```bash
    secondchair sync --dry-run --json
    secondchair sync --json
+   secondchair sync --check --json
    ```
-   Confirm native auto-review is disabled in vendor configs when using remote PR routing (otherwise both native bot and `secondchair` trigger reviews).
+   Set `sync.coderabbit_schema_version = 2` (default) or `3` in `.secondchair.toml` to choose CodeRabbit's `.coderabbit.yaml` schema version. Confirm native auto-review is disabled in vendor configs when using remote PR routing (otherwise both native bot and `secondchair` trigger reviews).
 3. **Configure GitHub secrets** (remind the user; never inspect or print secret values):
    - `SECONDCHAIR_GITHUB_TOKEN` (fine-grained PAT or GitHub App with `Variables: read and write`, `Issues: read and write`, and `Pull requests: read and write` — verified live that `Issues: read and write` alone returns `403` on PR comments even though GitHub's header lists `issues=write; pull_requests=write`).
    - `GREPTILE_API_KEY` (only if `greptile` is enabled).
    - `SECONDCHAIR_STATE` is created automatically by the Action on first run — no manual variable setup needed.
 4. **Production hardening before enabling widely:**
-   - Replace action version tags in `.github/workflows/secondchair.yml` with full commit SHAs.
+   - Replace action version tags (`actions/checkout@v6`, and `eshaffer321/secondchair@v...` unless already pinned via `--action-ref <sha>`) in `.github/workflows/secondchair.yml` with full commit SHAs.
    - If using a GitHub App token for `SECONDCHAIR_GITHUB_TOKEN`, set `routing.trusted_marker_authors = ["<app>[bot]"]` in `.secondchair.toml`.

@@ -1,6 +1,6 @@
 # Minimal cargo-deny configuration aligned with `Cargo.toml` / `Cargo.lock` (`06 §4`).
-# Note: `secondchair` currently sets `publish = false` with no crate `license` field
-# (`AGENTS.md` §10), so private workspace license checks are skipped while every
+# Note: `secondchair` sets `publish = false` (with `license = "MIT"` in `Cargo.toml`
+# and root `LICENSE`); `[licenses.private]` keeps `ignore = true` while every
 # third-party dependency is strictly checked against `licenses.allow`.
 
 [advisories]
