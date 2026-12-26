@@ -13,7 +13,9 @@
 //!   returns `NotFound` after a successful pre-open `symlink_metadata`, the
 //!   path is re-checked with `symlink_metadata` so a dangling-symlink swap
 //!   reports [`FsGuardError::SymlinkRefused`] instead of
-//!   [`FsGuardError::NotFound`].
+//!   [`FsGuardError::NotFound`]. Without `O_NONBLOCK` (unavailable in pure
+//!   `std` under `#![forbid(unsafe_code)]`), a concurrent regular-file to FIFO
+//!   swap inside that narrow window could still block in `File::open`.
 //! - **Non-Unix (e.g., Windows):** `FileId` is omitted and `file_id` is not
 //!   defined; identity checks fall back to canonical path containment,
 //!   `symlink_metadata` file-type verification, and (when `allow_case_variants`

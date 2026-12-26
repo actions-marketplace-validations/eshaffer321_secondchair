@@ -41,12 +41,12 @@
 //! - Monthly OSS allowance skip → anchored to the 1st of the next calendar
 //!   month UTC (`monthly_window_bounds(anchor_ts, ResetDay::default())`) using
 //!   the earliest available trusted skip/dispatch timestamp (minimum of
-//!   `check_run_signal_timestamp(run)`, `run.started_at`, the earliest matching
-//!   monthly-skip bot comment, and `receipt.dispatched_at` for check runs, or
-//!   `comment_ts.min(dispatched_at)` for comment-only fallbacks; while keeping
-//!   `RankedSignal.timestamp` at `check_run_signal_timestamp(run)`). This
-//!   avoids `reset_day != 1` overshoot, month-boundary lag, and delayed-
-//!   reconcile lockout into the next fresh month. If
+//!   `check_run_signal_timestamp(run)`, `run.started_at`, and
+//!   `receipt.dispatched_at` for check runs, or `receipt.dispatched_at` for
+//!   comment-only fallbacks since `matches_issue_comment` enforces
+//!   `comment_ts >= dispatched_at`; while keeping `RankedSignal.timestamp` at
+//!   `check_run_signal_timestamp(run)`). This avoids `reset_day != 1` overshoot,
+//!   month-boundary lag, and delayed-reconcile lockout into the next fresh month. If
 //!   `reset_at > truncate_seconds(evidence.captured_at)`, emits
 //!   [`AttemptDisposition::QuotaDenied`] with `scope: LimitScope::BillingCycle`,
 //!   `retry_after: Some(reset_at - captured_sec)`, and reason
@@ -388,16 +388,6 @@ impl PrAdapter for SourceryAdapter {
     fn probe(&self, receipt: &PendingReceipt, evidence: &PrEvidence) -> ProbeVerdict {
         let mut signals = Vec::new();
         let dispatched_sec = floor_second(receipt.dispatched_at);
-        let earliest_monthly_comment_ts = evidence.issue_comments.as_ref().and_then(|page| {
-            page.items
-                .iter()
-                .filter(|comment| {
-                    matches_issue_comment(comment, receipt, &self.config.bot_login)
-                        && matches_oss_monthly_allowance_skip(&comment.body)
-                })
-                .map(comment_signal_timestamp)
-                .min()
-        });
 
         let mut has_matching_check_run = false;
         if let Some(page) = &evidence.check_runs {
@@ -429,7 +419,6 @@ impl PrAdapter for SourceryAdapter {
                             let anchor_ts = [
                                 signal_ts,
                                 run.started_at.map(floor_second),
-                                earliest_monthly_comment_ts,
                                 Some(dispatched_sec),
                             ]
                             .into_iter()
@@ -476,11 +465,9 @@ impl PrAdapter for SourceryAdapter {
                     });
                 } else if !has_matching_check_run
                     && let Some(comment_ts) = Some(comment_signal_timestamp(comment))
-                    && let Some(disposition) = classify_oss_skip(
-                        &comment.body,
-                        comment_ts.min(dispatched_sec),
-                        evidence.captured_at,
-                    )
+                    // `matches_issue_comment` guarantees `comment_ts >= dispatched_sec`.
+                    && let Some(disposition) =
+                        classify_oss_skip(&comment.body, dispatched_sec, evidence.captured_at)
                 {
                     // Fallback only when no Sourcery check run exists for `receipt.sha`
                     // (issue comments carry no SHA, so SHA-bound check runs stay
@@ -2041,8 +2028,9 @@ mod tests {
         });
         assert_eq!(adapter.probe(&lag_receipt, &lag_ev), expected_ineligible);
 
-        // Pre-scanned Dec 31 monthly-skip comment also anchors a Jan 1 check run
-        // even if receipt.dispatched_at itself were Jan 1 00:00Z.
+        // Same-month Jan dispatch, comment, and check run anchor in Jan ->
+        // QuotaDenied until Feb 1 (comments earlier than `dispatched_at` are
+        // rejected by `matches_issue_comment` and are not pre-scanned).
         let jan_receipt = sample_receipt(jan_01_0001);
         let mut comment_anchor_ev = empty_evidence(jan_receipt.sha.clone(), jan_01_0005);
         comment_anchor_ev
@@ -2111,7 +2099,7 @@ mod tests {
         );
 
         // Comment-only fallback dispatched Dec 31 23:45Z with comment created
-        // Jan 1 00:03Z anchors via `comment_ts.min(dispatched_sec)` -> Ineligible.
+        // Jan 1 00:03Z anchors directly to `dispatched_sec` -> Ineligible.
         let mut comment_only_lag_ev = empty_evidence(lag_receipt.sha.clone(), jan_01_0005);
         comment_only_lag_ev
             .issue_comments
