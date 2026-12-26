@@ -640,14 +640,14 @@ fn clean_write_creates_0644_files_deterministic_lockfile_and_idempotent_rerun() 
     assert_eq!(parsed.schema_version, SYNC_LOCK_SCHEMA_VERSION);
     assert_eq!(
         parsed.files.get(".coderabbit.yaml").map(String::as_str),
-        Some(sha256_digest(targets[1].contents.as_bytes()).as_str())
+        Some("sha256:042a4b5943d84bcd4c897759b8e1d9ad2f87640adac4fd98d45557902c15da8b")
     );
     assert_eq!(
         parsed
             .files
             .get(".greptile/config.json")
             .map(String::as_str),
-        Some(sha256_digest(targets[0].contents.as_bytes()).as_str())
+        Some("sha256:77f1b95c09656e46094f4f3a4d7b11775c96b1b943bcaab8759345754c0294f3")
     );
     for digest in parsed.files.values() {
         assert!(is_valid_sha256_digest(digest));

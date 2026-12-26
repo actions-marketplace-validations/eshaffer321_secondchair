@@ -368,7 +368,6 @@ async fn mount_empty_marker_recovery(server: &MockServer, number: u64) {
         .await;
 }
 
-#[allow(clippy::too_many_arguments)]
 fn make_pending_greptile_state(
     pr_number: u64,
     head: &CommitSha,
