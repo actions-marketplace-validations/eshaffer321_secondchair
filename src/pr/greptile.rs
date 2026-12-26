@@ -412,12 +412,7 @@ impl GreptileAdapter {
                     .ok_or_else(|| rejected_config("config_error", false))
             }
             StatusCode::TOO_MANY_REQUESTS => {
-                let retry_after = extract_retry_after(resp.headers(), self.clock.now());
-                Err(TriggerResult::Rejected(AttemptDisposition::QuotaDenied {
-                    retry_after,
-                    scope: LimitScope::RollingWindow,
-                    reason: "rate_limited".to_owned(),
-                }))
+                Err(rate_limited_429(resp.headers(), self.clock.now()))
             }
             StatusCode::UNAUTHORIZED => Err(rejected_config("auth_rejected", false)),
             StatusCode::FORBIDDEN => Err(TriggerResult::Rejected(
@@ -554,14 +549,7 @@ impl PrAdapter for GreptileAdapter {
         }
 
         match status {
-            StatusCode::TOO_MANY_REQUESTS => {
-                let retry_after = extract_retry_after(resp.headers(), self.clock.now());
-                TriggerResult::Rejected(AttemptDisposition::QuotaDenied {
-                    retry_after,
-                    scope: LimitScope::RollingWindow,
-                    reason: "rate_limited".to_owned(),
-                })
-            }
+            StatusCode::TOO_MANY_REQUESTS => rate_limited_429(resp.headers(), self.clock.now()),
             StatusCode::UNAUTHORIZED => rejected_config("auth_rejected", false),
             StatusCode::FORBIDDEN => {
                 TriggerResult::Rejected(classify_forbidden_response(resp).await)
@@ -729,6 +717,20 @@ fn extract_retry_after(headers: &HeaderMap, now: DateTime<Utc>) -> Option<Durati
         .map(|parsed| parsed.delay)
 }
 
+fn rate_limited_429(headers: &HeaderMap, now: DateTime<Utc>) -> TriggerResult {
+    let retry_after = extract_retry_after(headers, now);
+    match retry_after {
+        Some(delay) if delay.is_zero() => TriggerResult::Rejected(AttemptDisposition::Ineligible {
+            reason: "rate_limited".to_owned(),
+        }),
+        _ => TriggerResult::Rejected(AttemptDisposition::QuotaDenied {
+            retry_after,
+            scope: LimitScope::RollingWindow,
+            reason: "rate_limited".to_owned(),
+        }),
+    }
+}
+
 fn probe_payload(receipt: &PendingReceipt, payload: &RemotePollPayload) -> ProbeVerdict {
     if let Some(ref key) = payload.head_commit_key
         && !key.trim().eq_ignore_ascii_case(receipt.sha.as_str())
@@ -830,8 +832,11 @@ fn matches_failure_template(line: &str, prefixes: &[&str]) -> bool {
 fn classify_failure_reason(failure_reason: Option<&str>) -> AttemptDisposition {
     if let Some(line) = failure_reason.and_then(first_non_empty_line) {
         if matches_failure_template(line, PROVISIONAL_BILLING_QUOTA_FAILURE_PREFIXES) {
+            // Provisional (M0.3 UNVERIFIED): defer to `monthly_window_bounds`
+            // (`retry_after: None`) instead of passing a 24h-clamped human
+            // duration parsed from prose.
             return AttemptDisposition::QuotaDenied {
-                retry_after: parse_human_duration(line),
+                retry_after: None,
                 scope: LimitScope::BillingCycle,
                 reason: classify_quota_reason(LimitScope::BillingCycle, line).to_owned(),
             };

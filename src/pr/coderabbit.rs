@@ -32,10 +32,10 @@ use crate::pr::probe_helpers::{
 use crate::pr::state::PendingReceipt;
 use crate::pr::{
     AttemptDisposition, EvidenceRequirements, PrAdapter, PrDispatchContext, PrEvidence, PrRuntime,
-    ProbeVerdict, TriggerResult, evaluate_comment_bot_check_run, trigger_mention_comment,
-    validate_single_line_field,
+    ProbeVerdict, TriggerResult, evaluate_comment_bot_check_run, remaining_retry_after,
+    trigger_mention_comment, validate_single_line_field,
 };
-use crate::types::{LimitScope, ProviderKind, ProviderName, TriggerMode};
+use crate::types::{ProviderKind, ProviderName, TriggerMode};
 
 /// Default CodeRabbit manual-review mention command (`04 §3.1`).
 pub const DEFAULT_CODERABBIT_MENTION_COMMAND: &str = "@coderabbitai review";
@@ -359,6 +359,7 @@ impl PrAdapter for CodeRabbitAdapter {
                 if let Some(sig) = evaluate_comment_bot_check_run(
                     run,
                     receipt,
+                    evidence.captured_at,
                     &self.config.app_slug,
                     &self.config.check_name,
                     PROVISIONAL_RATE_LIMIT_CHECK_HEADERS,
@@ -370,36 +371,16 @@ impl PrAdapter for CodeRabbitAdapter {
         }
 
         if let Some(page) = &evidence.issue_comments {
-            let captured_sec = floor_second(evidence.captured_at);
             for comment in &page.items {
                 if let Some((timestamp, retry_after)) =
                     match_rate_limit_comment(comment, receipt, &self.config.bot_login)
                 {
-                    let verdict = match retry_after {
-                        None => ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
-                            retry_after: None,
-                            scope: LimitScope::RollingWindow,
-                            reason: "review_rate_limited".to_owned(),
-                        }),
-                        Some(wait) => {
-                            let elapsed = (captured_sec - timestamp)
-                                .to_std()
-                                .unwrap_or(Duration::ZERO);
-                            if wait > elapsed {
-                                ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
-                                    retry_after: Some(wait - elapsed),
-                                    scope: LimitScope::RollingWindow,
-                                    reason: "review_rate_limited".to_owned(),
-                                })
-                            } else {
-                                // Delayed reconcile crossed the advertised reset:
-                                // cascade without tripping a fallback cooldown.
-                                ProbeVerdict::Resolved(AttemptDisposition::Ineligible {
-                                    reason: "review_rate_limited".to_owned(),
-                                })
-                            }
-                        }
-                    };
+                    let verdict = ProbeVerdict::Resolved(remaining_retry_after(
+                        retry_after,
+                        Some(timestamp),
+                        evidence.captured_at,
+                        "review_rate_limited",
+                    ));
                     signals.push(RankedSignal {
                         source: SignalSource::IssueComment,
                         id: comment.id,
@@ -452,7 +433,7 @@ mod tests {
     };
     use crate::pr::state::format_attempt_id;
     use crate::pr::{PagedResult, RemotePollState};
-    use crate::types::{AttemptStatus, CommitSha, PrNumber, RepoSlug};
+    use crate::types::{AttemptStatus, CommitSha, LimitScope, PrNumber, RepoSlug};
 
     fn utc(h: u32, m: u32, s: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 12, 18, h, m, s).unwrap()

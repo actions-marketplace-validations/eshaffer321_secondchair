@@ -39,10 +39,16 @@
 //! - Per-PR OSS line-limit skip → [`AttemptDisposition::Ineligible`] with
 //!   reason `"OPEN_SOURCE_LINE_LIMIT_EXCEEDED"` (no cooldown).
 //! - Monthly OSS allowance skip → anchored to the 1st of the next calendar
-//!   month UTC (`monthly_window_bounds(signal_ts, ResetDay::default())`) to
-//!   avoid both `reset_day != 1` overshoot and delayed-reconcile lockout into
-//!   the next fresh month. If `reset_at > truncate_seconds(evidence.captured_at)`,
-//!   emits [`AttemptDisposition::QuotaDenied`] with `scope: LimitScope::BillingCycle`,
+//!   month UTC (`monthly_window_bounds(anchor_ts, ResetDay::default())`) using
+//!   the earliest available trusted skip/dispatch timestamp (minimum of
+//!   `check_run_signal_timestamp(run)`, `run.started_at`, the earliest matching
+//!   monthly-skip bot comment, and `receipt.dispatched_at` for check runs, or
+//!   `comment_ts.min(dispatched_at)` for comment-only fallbacks; while keeping
+//!   `RankedSignal.timestamp` at `check_run_signal_timestamp(run)`). This
+//!   avoids `reset_day != 1` overshoot, month-boundary lag, and delayed-
+//!   reconcile lockout into the next fresh month. If
+//!   `reset_at > truncate_seconds(evidence.captured_at)`, emits
+//!   [`AttemptDisposition::QuotaDenied`] with `scope: LimitScope::BillingCycle`,
 //!   `retry_after: Some(reset_at - captured_sec)`, and reason
 //!   `"OPEN_SOURCE_LIMIT_REACHED"`. If delayed reconciliation crosses
 //!   `reset_at`, emits [`AttemptDisposition::Ineligible`] with reason
@@ -61,14 +67,14 @@ use crate::duration::parse_human_duration;
 use crate::error::ValidationError;
 use crate::pr::probe_helpers::{
     RankedSignal, SignalSource, check_run_signal_timestamp, comment_signal_timestamp,
-    first_non_empty_line, issue_comment_matched_first_line, matches_check_run,
+    first_non_empty_line, floor_second, issue_comment_matched_first_line, matches_check_run,
     matches_issue_comment, matches_pull_review, review_signal_timestamp, select_winning_verdict,
 };
 use crate::pr::state::PendingReceipt;
 use crate::pr::{
     AttemptDisposition, EvidenceRequirements, PrAdapter, PrDispatchContext, PrEvidence, PrRuntime,
-    ProbeVerdict, TriggerResult, evaluate_comment_bot_check_run, trigger_mention_comment,
-    validate_single_line_field,
+    ProbeVerdict, TriggerResult, evaluate_comment_bot_check_run, remaining_retry_after,
+    trigger_mention_comment, validate_single_line_field,
 };
 use crate::quota::{monthly_window_bounds, truncate_seconds};
 use crate::types::{LimitScope, ProviderKind, ProviderName, ResetDay, TriggerMode};
@@ -381,6 +387,17 @@ impl PrAdapter for SourceryAdapter {
 
     fn probe(&self, receipt: &PendingReceipt, evidence: &PrEvidence) -> ProbeVerdict {
         let mut signals = Vec::new();
+        let dispatched_sec = floor_second(receipt.dispatched_at);
+        let earliest_monthly_comment_ts = evidence.issue_comments.as_ref().and_then(|page| {
+            page.items
+                .iter()
+                .filter(|comment| {
+                    matches_issue_comment(comment, receipt, &self.config.bot_login)
+                        && matches_oss_monthly_allowance_skip(&comment.body)
+                })
+                .map(comment_signal_timestamp)
+                .min()
+        });
 
         let mut has_matching_check_run = false;
         if let Some(page) = &evidence.check_runs {
@@ -388,6 +405,7 @@ impl PrAdapter for SourceryAdapter {
                 if let Some(sig) = evaluate_comment_bot_check_run(
                     run,
                     receipt,
+                    evidence.captured_at,
                     &self.config.app_slug,
                     &self.config.check_name,
                     PROVISIONAL_RATE_LIMIT_CHECK_HEADERS,
@@ -408,11 +426,17 @@ impl PrAdapter for SourceryAdapter {
                         })
                         && let Some(signal_ts) = Some(check_run_signal_timestamp(run))
                         && let Some(disposition) = run.output_summary.as_deref().and_then(|s| {
-                            classify_oss_skip(
-                                s,
-                                signal_ts.unwrap_or(receipt.dispatched_at),
-                                evidence.captured_at,
-                            )
+                            let anchor_ts = [
+                                signal_ts,
+                                run.started_at.map(floor_second),
+                                earliest_monthly_comment_ts,
+                                Some(dispatched_sec),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .min()
+                            .unwrap_or(dispatched_sec);
+                            classify_oss_skip(s, anchor_ts, evidence.captured_at)
                         })
                     {
                         // Scoped strictly to Sourcery `completed` `skipped`/`neutral`
@@ -438,20 +462,25 @@ impl PrAdapter for SourceryAdapter {
                     comment,
                     PROVISIONAL_RATE_LIMIT_COMMENT_PREFIXES,
                 ) {
+                    let comment_ts = comment_signal_timestamp(comment);
                     signals.push(RankedSignal {
                         source: SignalSource::IssueComment,
                         id: comment.id,
-                        timestamp: Some(comment_signal_timestamp(comment)),
-                        verdict: ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
-                            retry_after: parse_human_duration(line),
-                            scope: LimitScope::RollingWindow,
-                            reason: "review_rate_limited".to_owned(),
-                        }),
+                        timestamp: Some(comment_ts),
+                        verdict: ProbeVerdict::Resolved(remaining_retry_after(
+                            parse_human_duration(line),
+                            Some(comment_ts),
+                            evidence.captured_at,
+                            "review_rate_limited",
+                        )),
                     });
                 } else if !has_matching_check_run
                     && let Some(comment_ts) = Some(comment_signal_timestamp(comment))
-                    && let Some(disposition) =
-                        classify_oss_skip(&comment.body, comment_ts, evidence.captured_at)
+                    && let Some(disposition) = classify_oss_skip(
+                        &comment.body,
+                        comment_ts.min(dispatched_sec),
+                        evidence.captured_at,
+                    )
                 {
                     // Fallback only when no Sourcery check run exists for `receipt.sha`
                     // (issue comments carry no SHA, so SHA-bound check runs stay
@@ -1976,5 +2005,130 @@ mod tests {
                 performed_via_github_app: None,
             });
         assert_eq!(adapter.probe(&dec_receipt, &ev), expected_ineligible);
+
+        // Month-boundary lag: Dec 31 23:45Z dispatch with Jan 1 check run stays
+        // anchored to Dec 31 (returns Ineligible, no January lockout), while
+        // RankedSignal.timestamp stays at check_run.completed_at (Jan 1 00:03Z)
+        // so it still beats an earlier Jan 1 00:01Z review.
+        let dec_31_2345 = Utc.with_ymd_and_hms(2026, 12, 31, 23, 45, 0).unwrap();
+        let jan_01_0001 = Utc.with_ymd_and_hms(2027, 1, 1, 0, 1, 0).unwrap();
+        let jan_01_0002 = Utc.with_ymd_and_hms(2027, 1, 1, 0, 2, 0).unwrap();
+        let jan_01_0003 = Utc.with_ymd_and_hms(2027, 1, 1, 0, 3, 0).unwrap();
+        let lag_receipt = sample_receipt(dec_31_2345);
+        let mut lag_ev = empty_evidence(lag_receipt.sha.clone(), jan_01_0005);
+        lag_ev
+            .check_runs
+            .as_mut()
+            .unwrap()
+            .items
+            .push(check_run_entry(CheckRunSpec {
+                id: 408,
+                head: lag_receipt.sha.clone(),
+                status: "completed",
+                conclusion: Some("skipped"),
+                title: Some("⏭️ Skipped"),
+                summary: Some(skip_line),
+                started_at: Some(jan_01_0002),
+                completed_at: Some(jan_01_0003),
+            }));
+        lag_ev.reviews.as_mut().unwrap().items.push(GhPullReview {
+            id: 409,
+            user: Some(bot_actor(DEFAULT_SOURCERY_BOT_LOGIN)),
+            state: "COMMENTED".to_owned(),
+            body: "Old review".to_owned(),
+            commit_id: Some(lag_receipt.sha.clone()),
+            submitted_at: Some(jan_01_0001),
+        });
+        assert_eq!(adapter.probe(&lag_receipt, &lag_ev), expected_ineligible);
+
+        // Pre-scanned Dec 31 monthly-skip comment also anchors a Jan 1 check run
+        // even if receipt.dispatched_at itself were Jan 1 00:00Z.
+        let jan_receipt = sample_receipt(jan_01_0001);
+        let mut comment_anchor_ev = empty_evidence(jan_receipt.sha.clone(), jan_01_0005);
+        comment_anchor_ev
+            .check_runs
+            .as_mut()
+            .unwrap()
+            .items
+            .push(check_run_entry(CheckRunSpec {
+                id: 410,
+                head: jan_receipt.sha.clone(),
+                status: "completed",
+                conclusion: Some("skipped"),
+                title: Some("⏭️ Skipped"),
+                summary: Some(skip_line),
+                started_at: Some(jan_01_0002),
+                completed_at: Some(jan_01_0003),
+            }));
+        comment_anchor_ev
+            .issue_comments
+            .as_mut()
+            .unwrap()
+            .items
+            .push(GhIssueComment {
+                id: 411,
+                body: skip_line.to_owned(),
+                created_at: jan_01_0001,
+                updated_at: jan_01_0001,
+                user: Some(bot_actor(DEFAULT_SOURCERY_BOT_LOGIN)),
+                performed_via_github_app: None,
+            });
+        // Same-month Jan comment + Jan dispatch anchors in Jan -> QuotaDenied until Feb 1.
+        assert_eq!(
+            adapter.probe(&jan_receipt, &comment_anchor_ev),
+            ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
+                retry_after: Some(
+                    (Utc.with_ymd_and_hms(2027, 2, 1, 0, 0, 0).unwrap() - jan_01_0005)
+                        .to_std()
+                        .unwrap()
+                ),
+                scope: LimitScope::BillingCycle,
+                reason: OSS_LIMIT_REACHED_REASON.to_owned(),
+            })
+        );
+
+        // If started_at was Dec 31 23:59:59Z while dispatched_at/completed_at were Jan 1,
+        // started_at anchors in Dec -> Ineligible (no January lockout).
+        let mut started_anchor_ev = empty_evidence(jan_receipt.sha.clone(), jan_01_0005);
+        started_anchor_ev
+            .check_runs
+            .as_mut()
+            .unwrap()
+            .items
+            .push(check_run_entry(CheckRunSpec {
+                id: 412,
+                head: jan_receipt.sha.clone(),
+                status: "completed",
+                conclusion: Some("skipped"),
+                title: Some("⏭️ Skipped"),
+                summary: Some(skip_line),
+                started_at: Some(dec_31_2359),
+                completed_at: Some(jan_01_0003),
+            }));
+        assert_eq!(
+            adapter.probe(&jan_receipt, &started_anchor_ev),
+            expected_ineligible
+        );
+
+        // Comment-only fallback dispatched Dec 31 23:45Z with comment created
+        // Jan 1 00:03Z anchors via `comment_ts.min(dispatched_sec)` -> Ineligible.
+        let mut comment_only_lag_ev = empty_evidence(lag_receipt.sha.clone(), jan_01_0005);
+        comment_only_lag_ev
+            .issue_comments
+            .as_mut()
+            .unwrap()
+            .items
+            .push(GhIssueComment {
+                id: 413,
+                body: skip_line.to_owned(),
+                created_at: jan_01_0003,
+                updated_at: jan_01_0003,
+                user: Some(bot_actor(DEFAULT_SOURCERY_BOT_LOGIN)),
+                performed_via_github_app: None,
+            });
+        assert_eq!(
+            adapter.probe(&lag_receipt, &comment_only_lag_ev),
+            expected_ineligible
+        );
     }
 }

@@ -31,10 +31,10 @@ use crate::pr::probe_helpers::{
 use crate::pr::state::PendingReceipt;
 use crate::pr::{
     AttemptDisposition, EvidenceRequirements, PrAdapter, PrDispatchContext, PrEvidence, PrRuntime,
-    ProbeVerdict, TriggerResult, evaluate_comment_bot_check_run, trigger_mention_comment,
-    validate_single_line_field,
+    ProbeVerdict, TriggerResult, evaluate_comment_bot_check_run, remaining_retry_after,
+    trigger_mention_comment, validate_single_line_field,
 };
-use crate::types::{LimitScope, ProviderKind, ProviderName, TriggerMode};
+use crate::types::{ProviderKind, ProviderName, TriggerMode};
 
 /// Default cubic manual-review mention command (`02 §4`, `04 §3.3`).
 pub const DEFAULT_CUBIC_MENTION_COMMAND: &str = "@cubic-dev-ai review this PR";
@@ -216,6 +216,7 @@ impl PrAdapter for CubicAdapter {
                 if let Some(sig) = evaluate_comment_bot_check_run(
                     run,
                     receipt,
+                    evidence.captured_at,
                     &self.config.app_slug,
                     &self.config.check_name,
                     PROVISIONAL_RATE_LIMIT_CHECK_HEADERS,
@@ -235,15 +236,17 @@ impl PrAdapter for CubicAdapter {
                     comment,
                     PROVISIONAL_RATE_LIMIT_COMMENT_PREFIXES,
                 ) {
+                    let comment_ts = comment_signal_timestamp(comment);
                     signals.push(RankedSignal {
                         source: SignalSource::IssueComment,
                         id: comment.id,
-                        timestamp: Some(comment_signal_timestamp(comment)),
-                        verdict: ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
-                            retry_after: parse_human_duration(line),
-                            scope: LimitScope::RollingWindow,
-                            reason: "review_rate_limited".to_owned(),
-                        }),
+                        timestamp: Some(comment_ts),
+                        verdict: ProbeVerdict::Resolved(remaining_retry_after(
+                            parse_human_duration(line),
+                            Some(comment_ts),
+                            evidence.captured_at,
+                            "review_rate_limited",
+                        )),
                     });
                 }
             }
@@ -291,7 +294,7 @@ mod tests {
     };
     use crate::pr::state::format_attempt_id;
     use crate::pr::{PagedResult, RemotePollState};
-    use crate::types::{AttemptStatus, CommitSha, PrNumber, RepoSlug};
+    use crate::types::{AttemptStatus, CommitSha, LimitScope, PrNumber, RepoSlug};
 
     fn utc(h: u32, m: u32, s: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 12, 18, h, m, s).unwrap()
