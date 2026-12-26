@@ -12,6 +12,7 @@ pub mod config;
 pub mod duration;
 pub mod env;
 pub mod error;
+pub(crate) mod fs_guard;
 pub mod github;
 pub mod local;
 pub mod pr;

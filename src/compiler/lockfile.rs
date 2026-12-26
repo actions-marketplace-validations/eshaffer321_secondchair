@@ -24,15 +24,14 @@
 //!   `force = true`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read as _, Write as _};
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write as _};
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest as _, Sha256};
-use tempfile::NamedTempFile;
 
 use crate::clock::Clock;
 use crate::compiler::emitters::unified_diff;
@@ -42,6 +41,7 @@ use crate::compiler::{
 };
 use crate::config::{REPO_CONFIG_FILENAME, deserialize_table_only};
 use crate::error::SyncError;
+use crate::fs_guard::{self, CreatedDirsGuard, FsGuardError, TrackedDir, VerifiedFile};
 use crate::pr::state::deserialize_unique_btree_map;
 
 /// Supported `schema_version` for `.secondchair/sync.lock`.
@@ -62,7 +62,6 @@ const MAX_TARGET_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Unix file mode applied to newly generated vendor configs and `sync.lock`.
 /// (Backups preserve the original file's mode bits intersected with `umask`.)
-#[cfg(unix)]
 const GENERATED_FILE_MODE: u32 = 0o644;
 
 /// Validated `.secondchair/sync.lock` manifest (`02 §6.3`).
@@ -708,7 +707,9 @@ fn prepare_apply<'a>(
     // Verify every obsolete file scheduled for pruning still matches its lock
     // digest (even when `force = true`: never delete a hand-edited obsolete file).
     for item in &to_prune {
+        verify_parent_dirs(&item.rel, &tracked_dirs)?;
         let verified = read_target_file(&item.abs_path)?;
+        verify_parent_dirs(&item.rel, &tracked_dirs)?;
         let disk_digest = sha256_digest(&verified.bytes);
         if disk_digest != item.expected_digest {
             return Err(SyncError::OverwriteRefused {
@@ -782,7 +783,11 @@ fn apply_targets_inner(
         )?;
         verify_parent_dirs(item.rel, &tracked_dirs)?;
         ensure_target_not_symlink(&item.abs_path)?;
-        let tmp = stage_temp_file(&item.abs_path, item.contents)?;
+        let tmp = fs_guard::stage_temp_file(&item.abs_path, item.contents, GENERATED_FILE_MODE)
+            .map_err(|source| SyncError::Io {
+                path: item.abs_path.clone(),
+                source,
+            })?;
         staged.push((item, tmp));
     }
 
@@ -804,7 +809,12 @@ fn apply_targets_inner(
         let lockfile_abs = repo_root.join(SYNC_LOCK_DIR).join("sync.lock");
         verify_parent_dirs(SYNC_LOCK_RELATIVE_PATH, &tracked_dirs)?;
         ensure_target_not_symlink(&lockfile_abs)?;
-        let tmp = stage_temp_file(&lockfile_abs, rendered.as_bytes())?;
+        let tmp =
+            fs_guard::stage_temp_file(&lockfile_abs, rendered.as_bytes(), GENERATED_FILE_MODE)
+                .map_err(|source| SyncError::Io {
+                    path: lockfile_abs.clone(),
+                    source,
+                })?;
         Some((lockfile_abs, tmp))
     } else {
         None
@@ -852,7 +862,7 @@ fn apply_targets_inner(
             })?;
         }
         if let Some(parent) = item.abs_path.parent() {
-            sync_parent_dir(parent);
+            fs_guard::sync_parent_dir(parent);
         }
         if let Some(t) = touched.as_deref_mut() {
             t.push(item.rel.to_owned());
@@ -881,7 +891,7 @@ fn apply_targets_inner(
                 match fs::remove_file(&abs_path) {
                     Ok(()) => {
                         if let Some(parent) = abs_path.parent() {
-                            sync_parent_dir(parent);
+                            fs_guard::sync_parent_dir(parent);
                         }
                         pruned.push(item.rel);
                     }
@@ -913,7 +923,7 @@ fn apply_targets_inner(
             source: err.error,
         })?;
         if let Some(parent) = lockfile_abs.parent() {
-            sync_parent_dir(parent);
+            fs_guard::sync_parent_dir(parent);
         }
     }
 
@@ -977,6 +987,27 @@ fn order_and_validate_targets(
     Ok(ordered)
 }
 
+fn map_fs_guard_error(err: FsGuardError) -> SyncError {
+    match err {
+        FsGuardError::SymlinkRefused { path } => SyncError::SymlinkRefused { path },
+        FsGuardError::NotRegularFile { path } | FsGuardError::NotDirectory { path } => {
+            SyncError::OverwriteRefused { path }
+        }
+        FsGuardError::NotFound { path } => SyncError::Io {
+            path,
+            source: std::io::Error::from(ErrorKind::NotFound),
+        },
+        FsGuardError::TooLarge { path, max_bytes } => SyncError::Io {
+            path,
+            source: std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!("file exceeds {max_bytes}-byte size limit"),
+            ),
+        },
+        FsGuardError::Io { path, source } => SyncError::Io { path, source },
+    }
+}
+
 fn load_existing_lockfile(
     repo_root: &Path,
     canonical_root: &Path,
@@ -990,9 +1021,16 @@ fn load_existing_lockfile(
     )? {
         TargetFileState::Missing(_) => Ok((SyncLockfile::new(), false)),
         TargetFileState::ExistingFile(abs_path) => {
-            let verified = read_verified_bounded(&abs_path, MAX_LOCKFILE_BYTES, |p| {
-                SyncError::lockfile(Some(p), "sync lockfile exceeds 1 MiB size limit")
-            })?;
+            let verified =
+                fs_guard::read_verified_bounded(&abs_path, MAX_LOCKFILE_BYTES).map_err(|err| {
+                    match err {
+                        FsGuardError::TooLarge { path, .. } => SyncError::lockfile(
+                            Some(path),
+                            "sync lockfile exceeds 1 MiB size limit",
+                        ),
+                        other => map_fs_guard_error(other),
+                    }
+                })?;
             let text = String::from_utf8(verified.bytes).map_err(|_| {
                 SyncError::lockfile(Some(abs_path.clone()), "sync lockfile is not valid UTF-8")
             })?;
@@ -1000,28 +1038,6 @@ fn load_existing_lockfile(
             Ok((parsed, true))
         }
     }
-}
-
-#[cfg(unix)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileId {
-    dev: u64,
-    ino: u64,
-}
-
-#[cfg(unix)]
-fn file_id(meta: &fs::Metadata) -> FileId {
-    FileId {
-        dev: meta.dev(),
-        ino: meta.ino(),
-    }
-}
-
-struct TrackedDir {
-    path: PathBuf,
-    expected_canonical: PathBuf,
-    #[cfg(unix)]
-    id: FileId,
 }
 
 pub(crate) enum TargetFileState {
@@ -1070,13 +1086,18 @@ pub(crate) fn read_rel_file_readonly_bounded(
                     path: canonical_path,
                 });
             }
-            let verified = read_verified_bounded(&canonical_path, max_bytes, |p| SyncError::Io {
-                path: p,
-                source: std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "file exceeds maximum allowed size",
-                ),
-            })?;
+            let verified = fs_guard::read_verified_bounded(&canonical_path, max_bytes).map_err(
+                |err| match err {
+                    FsGuardError::TooLarge { path, .. } => SyncError::Io {
+                        path,
+                        source: std::io::Error::new(
+                            ErrorKind::InvalidData,
+                            "file exceeds maximum allowed size",
+                        ),
+                    },
+                    other => map_fs_guard_error(other),
+                },
+            )?;
             // Re-verify parent directories and canonical containment after reading
             // so a concurrent directory swap to a symlink discards the bytes before
             // they can reach any review prompt.
@@ -1130,7 +1151,9 @@ fn inspect_rel_path_inner(
         if parent_missing {
             continue;
         }
-        if let Some(tracked) = preflight_dir_inner(&cur, &expected_canon, allow_case_variants)? {
+        if let Some(tracked) = fs_guard::preflight_dir(&cur, &expected_canon, allow_case_variants)
+            .map_err(map_fs_guard_error)?
+        {
             if allow_case_variants {
                 expected_canon = tracked.expected_canonical.clone();
             }
@@ -1158,8 +1181,14 @@ fn inspect_rel_path_inner(
             }
             let canon = fs::canonicalize(&cur)
                 .map_err(|_| SyncError::SymlinkRefused { path: cur.clone() })?;
-            let verified_canon =
-                verify_canonical_entry(&cur, &meta, &canon, &expected_canon, allow_case_variants)?;
+            let verified_canon = fs_guard::verify_canonical_entry(
+                &cur,
+                &meta,
+                &canon,
+                &expected_canon,
+                allow_case_variants,
+            )
+            .map_err(map_fs_guard_error)?;
             Ok(TargetFileState::ExistingFile(if allow_case_variants {
                 verified_canon
             } else {
@@ -1169,130 +1198,6 @@ fn inspect_rel_path_inner(
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(TargetFileState::Missing(cur)),
         Err(source) => Err(SyncError::Io { path: cur, source }),
     }
-}
-
-fn verify_canonical_entry(
-    path: &Path,
-    meta: &fs::Metadata,
-    canonical: &Path,
-    expected_canonical: &Path,
-    allow_case_variants: bool,
-) -> Result<PathBuf, SyncError> {
-    if canonical == expected_canonical {
-        return Ok(canonical.to_path_buf());
-    }
-    if allow_case_variants && is_same_dir_case_variant(meta, canonical, expected_canonical) {
-        return Ok(canonical.to_path_buf());
-    }
-    Err(SyncError::SymlinkRefused {
-        path: path.to_path_buf(),
-    })
-}
-
-fn is_same_dir_case_variant(
-    meta: &fs::Metadata,
-    canonical: &Path,
-    expected_canonical: &Path,
-) -> bool {
-    if canonical.parent() != expected_canonical.parent() {
-        return false;
-    }
-    let Ok(canon_meta) = fs::symlink_metadata(canonical) else {
-        return false;
-    };
-    if canon_meta.file_type().is_symlink() {
-        return false;
-    }
-    let same_kind = (meta.file_type().is_file() && canon_meta.file_type().is_file())
-        || (meta.file_type().is_dir() && canon_meta.file_type().is_dir());
-    if !same_kind {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        file_id(&canon_meta) == file_id(meta)
-    }
-    #[cfg(not(unix))]
-    {
-        match (canonical.file_name(), expected_canonical.file_name()) {
-            (Some(a), Some(b)) => {
-                a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
-            }
-            _ => false,
-        }
-    }
-}
-
-fn preflight_dir(path: &Path, expected_canonical: &Path) -> Result<Option<TrackedDir>, SyncError> {
-    preflight_dir_inner(path, expected_canonical, false)
-}
-
-fn preflight_dir_inner(
-    path: &Path,
-    expected_canonical: &Path,
-    allow_case_variants: bool,
-) -> Result<Option<TrackedDir>, SyncError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(SyncError::SymlinkRefused {
-                    path: path.to_path_buf(),
-                });
-            }
-            if !meta.file_type().is_dir() {
-                return Err(SyncError::OverwriteRefused {
-                    path: path.to_path_buf(),
-                });
-            }
-            let canonical = fs::canonicalize(path).map_err(|_| SyncError::SymlinkRefused {
-                path: path.to_path_buf(),
-            })?;
-            let verified_canonical = verify_canonical_entry(
-                path,
-                &meta,
-                &canonical,
-                expected_canonical,
-                allow_case_variants,
-            )?;
-            Ok(Some(TrackedDir {
-                path: path.to_path_buf(),
-                expected_canonical: verified_canonical,
-                #[cfg(unix)]
-                id: file_id(&meta),
-            }))
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(SyncError::Io {
-            path: path.to_path_buf(),
-            source,
-        }),
-    }
-}
-
-fn verify_tracked_dir(dir: &TrackedDir) -> Result<(), SyncError> {
-    let meta = fs::symlink_metadata(&dir.path).map_err(|_| SyncError::SymlinkRefused {
-        path: dir.path.clone(),
-    })?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Err(SyncError::SymlinkRefused {
-            path: dir.path.clone(),
-        });
-    }
-    #[cfg(unix)]
-    if file_id(&meta) != dir.id {
-        return Err(SyncError::SymlinkRefused {
-            path: dir.path.clone(),
-        });
-    }
-    let canonical = fs::canonicalize(&dir.path).map_err(|_| SyncError::SymlinkRefused {
-        path: dir.path.clone(),
-    })?;
-    if canonical != dir.expected_canonical {
-        return Err(SyncError::SymlinkRefused {
-            path: dir.path.clone(),
-        });
-    }
-    Ok(())
 }
 
 fn parent_prefixes(rel: &str) -> Vec<String> {
@@ -1319,7 +1224,7 @@ fn ensure_parent_dirs(
 ) -> Result<(), SyncError> {
     for prefix in parent_prefixes(rel) {
         if let Some(existing) = tracked_dirs.get(&prefix) {
-            verify_tracked_dir(existing)?;
+            fs_guard::verify_tracked_dir(existing).map_err(map_fs_guard_error)?;
             continue;
         }
         let mut dir_path = repo_root.to_path_buf();
@@ -1338,11 +1243,11 @@ fn ensure_parent_dirs(
                 });
             }
         };
-        let tracked = preflight_dir(&dir_path, &expected_canonical)?.ok_or_else(|| {
-            SyncError::SymlinkRefused {
+        let tracked = fs_guard::preflight_dir(&dir_path, &expected_canonical, false)
+            .map_err(map_fs_guard_error)?
+            .ok_or_else(|| SyncError::SymlinkRefused {
                 path: dir_path.clone(),
-            }
-        })?;
+            })?;
         if created {
             dir_guard.push(dir_path);
         }
@@ -1357,7 +1262,7 @@ fn verify_parent_dirs(
 ) -> Result<(), SyncError> {
     for prefix in parent_prefixes(rel) {
         if let Some(dir) = tracked_dirs.get(&prefix) {
-            verify_tracked_dir(dir)?;
+            fs_guard::verify_tracked_dir(dir).map_err(map_fs_guard_error)?;
         }
     }
     Ok(())
@@ -1380,107 +1285,17 @@ fn ensure_target_not_symlink(path: &Path) -> Result<(), SyncError> {
     }
 }
 
-struct VerifiedFile {
-    bytes: Vec<u8>,
-    #[cfg(unix)]
-    mode: u32,
-}
-
 fn read_target_file(path: &Path) -> Result<VerifiedFile, SyncError> {
-    read_verified_bounded(path, MAX_TARGET_BYTES, |p| SyncError::Io {
-        path: p,
-        source: std::io::Error::new(
-            ErrorKind::InvalidData,
-            "target file exceeds 10 MiB size limit",
-        ),
+    fs_guard::read_verified_bounded(path, MAX_TARGET_BYTES).map_err(|err| match err {
+        FsGuardError::TooLarge { path, .. } => SyncError::Io {
+            path,
+            source: std::io::Error::new(
+                ErrorKind::InvalidData,
+                "target file exceeds 10 MiB size limit",
+            ),
+        },
+        other => map_fs_guard_error(other),
     })
-}
-
-fn read_verified_bounded(
-    path: &Path,
-    max_bytes: u64,
-    too_large: impl FnOnce(PathBuf) -> SyncError,
-) -> Result<VerifiedFile, SyncError> {
-    let pre_meta = fs::symlink_metadata(path).map_err(|source| SyncError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if pre_meta.file_type().is_symlink() {
-        return Err(SyncError::SymlinkRefused {
-            path: path.to_path_buf(),
-        });
-    }
-    if !pre_meta.file_type().is_file() {
-        return Err(SyncError::OverwriteRefused {
-            path: path.to_path_buf(),
-        });
-    }
-    if pre_meta.len() > max_bytes {
-        return Err(too_large(path.to_path_buf()));
-    }
-    let file = File::open(path).map_err(|source| SyncError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let opened_meta = file.metadata().map_err(|source| SyncError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if !opened_meta.file_type().is_file() {
-        return Err(SyncError::SymlinkRefused {
-            path: path.to_path_buf(),
-        });
-    }
-    #[cfg(unix)]
-    if file_id(&opened_meta) != file_id(&pre_meta) {
-        return Err(SyncError::SymlinkRefused {
-            path: path.to_path_buf(),
-        });
-    }
-    if opened_meta.len() > max_bytes {
-        return Err(too_large(path.to_path_buf()));
-    }
-    let mut bytes = Vec::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|source| SyncError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    if (bytes.len() as u64) > max_bytes {
-        return Err(too_large(path.to_path_buf()));
-    }
-    Ok(VerifiedFile {
-        bytes,
-        #[cfg(unix)]
-        mode: opened_meta.mode() & 0o777,
-    })
-}
-
-fn stage_temp_file(path: &Path, contents: &[u8]) -> Result<NamedTempFile, SyncError> {
-    let parent = path
-        .parent()
-        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-    let mut tmp = NamedTempFile::new_in(&parent).map_err(|source| SyncError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    tmp.write_all(contents).map_err(|source| SyncError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    #[cfg(unix)]
-    tmp.as_file()
-        .set_permissions(fs::Permissions::from_mode(GENERATED_FILE_MODE))
-        .map_err(|source| SyncError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    tmp.as_file().sync_all().map_err(|source| SyncError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    Ok(tmp)
 }
 
 fn create_backup_file(
@@ -1522,7 +1337,7 @@ fn create_backup_file(
                         source,
                     });
                 }
-                sync_parent_dir(&parent);
+                fs_guard::sync_parent_dir(&parent);
                 return Ok(rel);
             }
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {
@@ -1539,48 +1354,6 @@ fn create_backup_file(
         }
     }
 }
-
-struct CreatedDirsGuard {
-    dirs: Vec<PathBuf>,
-    committed: bool,
-}
-
-impl CreatedDirsGuard {
-    const fn new() -> Self {
-        Self {
-            dirs: Vec::new(),
-            committed: false,
-        }
-    }
-
-    fn push(&mut self, dir: PathBuf) {
-        self.dirs.push(dir);
-    }
-
-    const fn commit(&mut self) {
-        self.committed = true;
-    }
-}
-
-impl Drop for CreatedDirsGuard {
-    fn drop(&mut self) {
-        if !self.committed {
-            for dir in self.dirs.iter().rev() {
-                let _ = fs::remove_dir(dir);
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-fn sync_parent_dir(dir: &Path) {
-    if let Ok(handle) = File::open(dir) {
-        let _ = handle.sync_all();
-    }
-}
-
-#[cfg(not(unix))]
-fn sync_parent_dir(_dir: &Path) {}
 
 #[cfg(test)]
 mod tests {
@@ -1761,23 +1534,47 @@ mod tests {
         // mode accepts only same-parent, same-inode, non-symlink variants.
         let fake_expected = real_canon.parent().unwrap().join("guide.md");
         assert!(matches!(
-            verify_canonical_entry(&real_file, &real_meta, &real_canon, &fake_expected, false),
-            Err(SyncError::SymlinkRefused { .. })
+            fs_guard::verify_canonical_entry(
+                &real_file,
+                &real_meta,
+                &real_canon,
+                &fake_expected,
+                false
+            ),
+            Err(FsGuardError::SymlinkRefused { .. })
         ));
         assert_eq!(
-            verify_canonical_entry(&real_file, &real_meta, &real_canon, &fake_expected, true)
-                .unwrap(),
+            fs_guard::verify_canonical_entry(
+                &real_file,
+                &real_meta,
+                &real_canon,
+                &fake_expected,
+                true
+            )
+            .unwrap(),
             real_canon
         );
         // Different parent (escape) and different file in same parent must fail.
         assert!(matches!(
-            verify_canonical_entry(&real_file, &real_meta, &outside_canon, &fake_expected, true),
-            Err(SyncError::SymlinkRefused { .. })
+            fs_guard::verify_canonical_entry(
+                &real_file,
+                &real_meta,
+                &outside_canon,
+                &fake_expected,
+                true
+            ),
+            Err(FsGuardError::SymlinkRefused { .. })
         ));
         #[cfg(unix)]
         assert!(matches!(
-            verify_canonical_entry(&real_file, &real_meta, &sibling_canon, &fake_expected, true),
-            Err(SyncError::SymlinkRefused { .. })
+            fs_guard::verify_canonical_entry(
+                &real_file,
+                &real_meta,
+                &sibling_canon,
+                &fake_expected,
+                true
+            ),
+            Err(FsGuardError::SymlinkRefused { .. })
         ));
 
         // End-to-end on case-insensitive filesystems (e.g., macOS APFS).

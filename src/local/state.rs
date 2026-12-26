@@ -1427,10 +1427,7 @@ fn write_state_atomic(path: &Path, parent: &Path, state: &LocalState) -> Result<
         source: err.error,
     })?;
 
-    #[cfg(unix)]
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
+    crate::fs_guard::sync_parent_dir(parent);
 
     Ok(())
 }
