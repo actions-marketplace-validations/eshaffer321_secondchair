@@ -4,6 +4,9 @@
 //! Uses only Rust `std` (plus workspace `toml` and `tempfile`) and minimal Unix
 //! POSIX `sh`/`bash` subprocesses—no Python, no YAML crate, and no network access.
 
+#[cfg(unix)]
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1054,7 +1057,7 @@ fn ci_release_and_deny_contracts() {
     assert!(ci.contains("cargo clippy --locked --lib --bins -- -D warnings"));
     assert!(ci.contains("cargo clippy --locked --all-targets -- -D warnings"));
     assert!(ci.contains("cargo test --locked"));
-    assert!(ci.contains("dtolnay/rust-toolchain@1.89"));
+    assert!(ci.contains("toolchain: \"1.89\""));
     assert!(ci.contains("cargo check --locked"));
     assert!(ci.contains("cargo deny --locked check"));
     assert!(ci.contains("persist-credentials: false"));
@@ -1139,7 +1142,7 @@ fn ci_release_and_deny_contracts() {
     assert!(mac_verify_body.contains("\"$bin\" --version"));
     assert!(mac_verify_body.contains("(^|/)\\.\\.(/|$)"));
     assert!(release.contains("SHA256SUMS"));
-    assert!(release.contains("actions/attest-build-provenance@v4"));
+    assert!(release.contains("actions/attest-build-provenance@"));
     assert!(release.contains("id-token: write"));
     assert!(release.contains("attestations: write"));
     assert!(release.contains("contents: write"));
@@ -1157,7 +1160,7 @@ fn ci_release_and_deny_contracts() {
         .find("--draft")
         .expect("missing --draft flag on gh release create");
     let attest_pos = release
-        .find("actions/attest-build-provenance@v4")
+        .find("actions/attest-build-provenance@")
         .expect("missing attestation step");
     let publish_pos = release
         .find("--draft=false")
@@ -1368,8 +1371,7 @@ mod unix_exec {
 
     fn write_exec(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::common::write_executable(&path, &format!("#!/bin/sh\n{body}\n"));
         path
     }
 
@@ -2871,4 +2873,36 @@ done
             );
         }
     }
+}
+
+/// Every `uses:` in this repo's own workflows must pin a full 40-char commit SHA
+/// (supply-chain hardening required before `v0.1.0`; tags like `@v6` can be moved).
+#[test]
+fn repo_workflows_pin_all_actions_to_full_commit_shas() {
+    let workflows = workflow_files();
+    assert!(!workflows.is_empty(), "expected at least one workflow file");
+    let mut seen = 0;
+    for path in workflows {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let text = fs::read_to_string(&path).unwrap();
+        for line in text.lines() {
+            let trimmed = line.trim_start().trim_start_matches("- ");
+            let Some(rest) = trimmed.strip_prefix("uses: ") else {
+                continue;
+            };
+            seen += 1;
+            let target = rest.split_whitespace().next().unwrap();
+            let (_, git_ref) = target
+                .rsplit_once('@')
+                .unwrap_or_else(|| panic!("{name}: `uses: {target}` has no `@ref`"));
+            assert!(
+                git_ref.len() == 40
+                    && git_ref
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "{name}: `uses: {target}` must pin a full 40-char lowercase commit SHA"
+            );
+        }
+    }
+    assert!(seen > 0, "expected at least one `uses:` across workflows");
 }
