@@ -477,14 +477,40 @@ enum TerminalEvent {
     },
 }
 
+fn parse_ndjson_event(line: &str) -> Option<NdjsonEvent> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('{') {
+        return None;
+    }
+    serde_json::from_str::<NdjsonEvent>(trimmed).ok()
+}
+
+/// Returns `true` if `line` (ignoring surrounding whitespace) is a valid
+/// `coderabbit-cli` NDJSON event object with `"type": "heartbeat"`.
+pub(crate) fn is_heartbeat_line(line: &str) -> bool {
+    parse_ndjson_event(line)
+        .and_then(|event| event.kind)
+        .as_deref()
+        == Some("heartbeat")
+}
+
+/// Removes valid `coderabbit-cli` `"type": "heartbeat"` NDJSON lines from
+/// `stdout`, preserving every other segment and its exact line ending (`\n`,
+/// `\r\n`, or absent trailing newline) byte-for-byte.
+pub(crate) fn strip_heartbeat_lines(stdout: &str) -> String {
+    let mut out = String::with_capacity(stdout.len());
+    for segment in stdout.split_inclusive('\n') {
+        if !is_heartbeat_line(segment) {
+            out.push_str(segment);
+        }
+    }
+    out
+}
+
 fn parse_ndjson_terminal(stdout: &str) -> Option<TerminalEvent> {
     let mut terminal: Option<TerminalEvent> = None;
     for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || !trimmed.starts_with('{') {
-            continue;
-        }
-        let Ok(event) = serde_json::from_str::<NdjsonEvent>(trimmed) else {
+        let Some(event) = parse_ndjson_event(line) else {
             continue;
         };
         let Some(kind) = event.kind.as_deref() else {
@@ -1399,5 +1425,63 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn heartbeat_helpers_strip_only_valid_heartbeat_events_verbatim() {
+        for hb in [
+            r#"{"type":"heartbeat"}"#,
+            r#"{"type":"heartbeat","status":"alive","ts":42}"#,
+            "  \t{\"type\":\"heartbeat\",\"ts\":1}\r\n  ",
+            "{\"type\":\"heartbeat\"}\n",
+        ] {
+            assert!(is_heartbeat_line(hb), "expected heartbeat for {hb:?}");
+        }
+
+        for non_hb in [
+            "",
+            "\n",
+            "\r\n",
+            "heartbeat",
+            r#"["heartbeat"]"#,
+            r#"{"type":"heartbeat""#,
+            r#"{"type":"heartbeat","status":123}"#,
+            r#"{"type":"other","msg":"heartbeat"}"#,
+            r#"{"type":"finding","id":1}"#,
+            r#"{"type":"complete","status":"review_completed"}"#,
+        ] {
+            assert!(
+                !is_heartbeat_line(non_hb),
+                "unexpected heartbeat for {non_hb:?}"
+            );
+        }
+
+        assert_eq!(strip_heartbeat_lines(""), "");
+        assert_eq!(strip_heartbeat_lines("{\"type\":\"heartbeat\"}\n"), "");
+        assert_eq!(strip_heartbeat_lines("  {\"type\":\"heartbeat\"}\r\n"), "");
+        assert_eq!(strip_heartbeat_lines("{\"type\":\"heartbeat\"}"), "");
+
+        let mixed = concat!(
+            "{\"type\":\"heartbeat\",\"ts\":1}\n",
+            "{\"type\":\"finding\",\"id\":1}\r\n",
+            "  {\"type\":\"heartbeat\",\"ts\":2}  \r\n",
+            "\n",
+            "plain text line\n",
+            "{\"type\":\"other\",\"msg\":\"heartbeat\"}\n",
+            "{malformed json\r\n",
+            "{\"type\":\"complete\",\"status\":\"review_completed\"}",
+        );
+        let expected = concat!(
+            "{\"type\":\"finding\",\"id\":1}\r\n",
+            "\n",
+            "plain text line\n",
+            "{\"type\":\"other\",\"msg\":\"heartbeat\"}\n",
+            "{malformed json\r\n",
+            "{\"type\":\"complete\",\"status\":\"review_completed\"}",
+        );
+        assert_eq!(strip_heartbeat_lines(mixed), expected);
+
+        let trailing_hb = "plain text line\n{\"type\":\"heartbeat\",\"ts\":9}";
+        assert_eq!(strip_heartbeat_lines(trailing_hb), "plain text line\n");
     }
 }

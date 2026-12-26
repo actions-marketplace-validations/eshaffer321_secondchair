@@ -56,7 +56,7 @@ use crate::github::client::{
     build_default_http_client,
 };
 use crate::local::agy_cli::MAX_INSTRUCTIONS_BYTES;
-use crate::local::coderabbit_cli::has_config_flag;
+use crate::local::coderabbit_cli::{has_config_flag, strip_heartbeat_lines};
 use crate::local::greptile_cli::{
     GreptileInstructionsLoadError, GreptileInstructionsPlan, has_instructions_flag,
     load_greptile_instructions,
@@ -257,6 +257,11 @@ pub struct RunArgs {
     /// Include raw child `stderr` in `--json` output on successful runs when `stdout` is non-empty.
     #[arg(long)]
     pub include_stderr: bool,
+
+    /// Preserve raw `coderabbit-cli` `"type": "heartbeat"` NDJSON frames in `--json` `data.stdout`
+    /// on successful runs.
+    #[arg(long)]
+    pub raw_stdout: bool,
 }
 
 /// Arguments for `secondchair reset`.
@@ -1294,6 +1299,23 @@ async fn execute_run(
         },
     )
     .await?;
+
+    // Strip `coderabbit-cli` liveness heartbeat frames from `--json` output on
+    // successful runs before checking whether `stdout` is non-empty for
+    // `--include-stderr`, unless `--raw-stdout` opts back in. Check `profiles`
+    // directly because `profile_kinds` is only populated when `--fresh` or
+    // `--instructions` is passed.
+    if json
+        && !args.raw_stdout
+        && let LocalRunReport::Completed {
+            profile, stdout, ..
+        } = &mut report
+        && profiles
+            .iter()
+            .any(|(id, cfg)| *id == profile && cfg.kind() == ProviderKind::CodeRabbitCli)
+    {
+        *stdout = strip_heartbeat_lines(stdout);
+    }
 
     // Keep calling agents' context windows clean: omit verbose child `stderr`
     // traces (e.g. Codex tool-call logs) in `--json` mode when a successful run
@@ -3167,6 +3189,7 @@ mod tests {
             fresh: false,
             instructions: Vec::new(),
             include_stderr: false,
+            raw_stdout: false,
         });
         let status_cmd = Commands::Status(StatusArgs { repo: None });
         let repo: RepoSlug = "acme/secondchair".parse().unwrap();
