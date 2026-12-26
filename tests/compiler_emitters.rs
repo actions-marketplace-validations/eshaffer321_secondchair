@@ -18,9 +18,10 @@ use secondchair::compiler::lockfile::SYNC_LOCK_RELATIVE_PATH;
 use secondchair::compiler::{
     SyncApplyOptions, SyncDiffStatus, SyncPlan, VendorConfigKind, apply_sync, diff_sync, plan_sync,
 };
-use secondchair::config::detect::detect_native_auto_review_for_config;
+use secondchair::config::detect::{AutoReviewFindingKind, detect_native_auto_review_for_config};
 use secondchair::config::{RepoConfig, UserConfig, resolve_local_profiles};
 use secondchair::error::{ConfigError, SyncError, ValidationError, exit_code};
+use secondchair::types::ProviderKind;
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
@@ -163,9 +164,16 @@ alpha = "first"
         &clock,
     )
     .unwrap();
-    assert!(
-        detect_native_auto_review_for_config(dir.path(), Some(&cfg)).is_empty(),
-        "emitted configs with vendor_native.auto_review = false must trigger zero detect warnings"
+    let golden_findings = detect_native_auto_review_for_config(dir.path(), Some(&cfg));
+    assert_eq!(
+        golden_findings.len(),
+        1,
+        "expected only Sourcery dashboard reminder, got: {golden_findings:?}"
+    );
+    assert_eq!(golden_findings[0].provider, ProviderKind::Sourcery);
+    assert_eq!(
+        golden_findings[0].kind,
+        AutoReviewFindingKind::DashboardCheckRequired
     );
     assert!(!dir.path().join("CLAUDE.md").exists());
 
@@ -668,29 +676,38 @@ fn cubic_sourcery_and_claude_edge_cases() {
         assert!(plan.warnings.is_empty());
     }
 
-    // Sourcery never invents `auto_review`/`drafts` or free-form rules even when configured.
-    let sourcery_cfg = RepoConfig::from_toml_str(
+    // Sourcery never invents `auto_review`/`drafts` or free-form rules even when configured,
+    // and emits deterministic, secret-free warnings for every dropped field and wildcard ignore.
+    let lang_sentinel = "SECRET_LANG_SENTINEL";
+    let inst_sentinel = "SECRET_INSTRUCTION_SENTINEL";
+    let branch_sentinel = "SECRET_BRANCH_SENTINEL";
+    let label_sentinel = "SECRET_LABEL_SENTINEL";
+    let sourcery_cfg = RepoConfig::from_toml_str(&format!(
         r#"
 schema_version = 1
 [triggers.dispatch]
 ignore_labels = []
+ignore_base_branches = ["{branch_sentinel}"]
 [triggers.vendor_native]
 auto_review = true
 incremental = true
 drafts = true
+rebase = true
 [review]
-language = "fr-FR"
+language = "{lang_sentinel}"
 verbosity = "thorough"
-instructions = "Do not emit me into sourcery."
+ignore = ["*", "**", "dist/**"]
+instructions = "{inst_sentinel}"
 [[review.rules]]
+id = "no-free-form"
 name = "No free-form rule"
 instruction = "Also not emitted into sourcery."
 severity = "high"
 [[providers]]
 name = "s"
 kind = "sourcery"
-"#,
-    )
+"#
+    ))
     .unwrap();
     let sourcery_plan = plan_sync(dir.path(), &sourcery_cfg, &[]).unwrap();
     let sourcery = target_by_vendor(&sourcery_plan, VendorConfigKind::Sourcery);
@@ -705,13 +722,112 @@ kind = "sourcery"
         "verbosity",
         "sensitivity",
         "github:",
-        "ignore:",
     ] {
         assert!(
             !sourcery.contains(forbidden),
             "sourcery must not emit `{forbidden}`:\n{sourcery}"
         );
     }
+    for needle in [
+        "review.language",
+        "review.verbosity = \"thorough\"",
+        "review.instructions",
+        "review rule `no-free-form`",
+        "triggers.vendor_native.auto_review = true",
+        "triggers.vendor_native.incremental = true",
+        "triggers.vendor_native.drafts = true",
+        "triggers.vendor_native.rebase = true",
+        "triggers.dispatch.ignore_base_branches",
+        "review.ignore[0] is `*`",
+        "review.ignore[1] is `**`",
+    ] {
+        assert!(
+            sourcery_plan.warnings.iter().any(|w| w.contains(needle)),
+            "missing sourcery warning containing {needle:?}; got: {:?}",
+            sourcery_plan.warnings
+        );
+    }
+    for secret in [lang_sentinel, inst_sentinel, branch_sentinel] {
+        assert!(
+            sourcery_plan.warnings.iter().all(|w| !w.contains(secret)),
+            "sourcery warnings leaked {secret:?}: {:?}",
+            sourcery_plan.warnings
+        );
+    }
+
+    // Minimal balanced sourcery config produces zero warnings.
+    let sourcery_clean = RepoConfig::from_toml_str(
+        "schema_version = 1\n[review]\nignore = [\"dist/**\"]\n[[providers]]\nname = \"s\"\nkind = \"sourcery\"\n",
+    )
+    .unwrap();
+    assert!(
+        plan_sync(dir.path(), &sourcery_clean, &[])
+            .unwrap()
+            .warnings
+            .is_empty()
+    );
+
+    // cubic warns on dropped fields, rule severity, blank instruction/paths, and wildcard ignore
+    // without leaking sentinel values.
+    let cubic_warn_cfg = RepoConfig::from_toml_str(&format!(
+        r#"
+schema_version = 1
+[triggers.dispatch]
+ignore_labels = ["{label_sentinel}"]
+[triggers.vendor_native]
+rebase = true
+[review]
+language = "{lang_sentinel}"
+ignore = ["*", "**"]
+[[review.rules]]
+id = "blank-rule"
+name = "Blank check"
+instruction = "   "
+paths = ["src/**", "   "]
+severity = "high"
+[[providers]]
+name = "c"
+kind = "cubic"
+"#
+    ))
+    .unwrap();
+    let cubic_warn_plan = plan_sync(dir.path(), &cubic_warn_cfg, &[]).unwrap();
+    for needle in [
+        "review.language",
+        "triggers.vendor_native.rebase = true",
+        "triggers.dispatch.ignore_labels",
+        "review.ignore[0] is `*`",
+        "review.ignore[1] is `**`",
+        "blank `instruction`",
+        "paths[1]",
+        "`blank-rule` sets `severity` (`high`)",
+    ] {
+        assert!(
+            cubic_warn_plan.warnings.iter().any(|w| w.contains(needle)),
+            "missing cubic warning containing {needle:?}; got: {:?}",
+            cubic_warn_plan.warnings
+        );
+    }
+    for secret in [lang_sentinel, label_sentinel] {
+        assert!(
+            cubic_warn_plan.warnings.iter().all(|w| !w.contains(secret)),
+            "cubic warnings leaked {secret:?}: {:?}",
+            cubic_warn_plan.warnings
+        );
+    }
+
+    // cubic also warns on default non-empty `ignore_labels` when `vendor_native.auto_review = true`.
+    let cubic_native_cfg = RepoConfig::from_toml_str(
+        "schema_version = 1\n[triggers.vendor_native]\nauto_review = true\n[[providers]]\nname = \"c\"\nkind = \"cubic\"\n",
+    )
+    .unwrap();
+    assert!(
+        plan_sync(dir.path(), &cubic_native_cfg, &[])
+            .unwrap()
+            .warnings
+            .iter()
+            .any(|w| w.contains("triggers.dispatch.ignore_labels"))
+    );
 
     // Claude `raw` replaces generated output and normalizes CRLF + single trailing LF.
     let raw_cfg = RepoConfig::from_toml_str(

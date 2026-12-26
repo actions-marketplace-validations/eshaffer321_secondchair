@@ -358,6 +358,10 @@ pub struct SyncArgs {
     /// Delete obsolete managed vendor config files whose digests still match `.secondchair/sync.lock`.
     #[arg(long, conflicts_with = "check")]
     pub prune: bool,
+
+    /// With `--check`, exit with code `4` if obsolete managed targets remain in `.secondchair/sync.lock`.
+    #[arg(long, requires = "check", conflicts_with_all = ["dry_run", "force", "backup", "prune"])]
+    pub fail_on_obsolete: bool,
 }
 
 /// Sanitized error returned by [`execute`].
@@ -1732,14 +1736,12 @@ async fn execute_sync(
     };
 
     if args.check {
-        check_sync(&repo_root, &plan, &repo_cfg.sync)?;
+        let report = check_sync(&repo_root, &plan, &repo_cfg.sync, args.fail_on_obsolete)?;
+        let warnings = report.warnings.clone();
         return Ok(CommandExecution {
             command: "sync",
-            report: CommandReport::SyncCheck(SyncCheckReport {
-                enabled: plan.enabled,
-                clean: true,
-            }),
-            warnings: plan.warnings,
+            report: CommandReport::SyncCheck(report),
+            warnings,
         });
     }
     if args.dry_run {

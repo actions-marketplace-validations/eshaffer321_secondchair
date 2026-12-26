@@ -193,6 +193,11 @@ fn help_version_and_usage_errors_emit_expected_codes_and_json() {
         (vec!["sync", "--check", "--force", "--json"], "sync"),
         (vec!["sync", "--check", "--backup", "--json"], "sync"),
         (vec!["sync", "--check", "--prune", "--json"], "sync"),
+        (vec!["sync", "--fail-on-obsolete", "--json"], "sync"),
+        (
+            vec!["sync", "--check", "--fail-on-obsolete", "--prune", "--json"],
+            "sync",
+        ),
         (vec!["sync", "--backup", "--json"], "sync"),
         (vec!["sync", "--dry-run", "--backup", "--json"], "sync"),
         (vec!["unknown-cmd", "--json"], "secondchair"),
@@ -2508,6 +2513,86 @@ enabled = true
         "kind = \"greptile\"\nenabled = false",
     );
     fs::write(&cfg_path, &cfg_v3).unwrap();
+
+    // `sync --check` exits 0, lists the obsolete target in `obsolete_kept`, and emits a warning.
+    let obs_check_json = bin()
+        .current_dir(dir.path())
+        .args(["--json", "sync", "--check"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&obs_check_json), 0);
+    let obs_env = parse_envelope(&obs_check_json);
+    assert_eq!(obs_env["ok"], true);
+    assert_eq!(obs_env["data"]["enabled"], true);
+    assert_eq!(obs_env["data"]["clean"], true);
+    assert_eq!(
+        obs_env["data"]["obsolete_kept"],
+        serde_json::json!([".greptile/config.json"])
+    );
+    assert!(
+        obs_env["data"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains(".greptile/config.json"))
+    );
+    assert!(
+        obs_env["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains(".greptile/config.json"))
+    );
+
+    let obs_check_human = bin()
+        .current_dir(dir.path())
+        .args(["sync", "--check"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&obs_check_human), 0);
+    assert!(
+        String::from_utf8_lossy(&obs_check_human.stdout)
+            .contains("obsolete kept: .greptile/config.json")
+    );
+    assert!(String::from_utf8_lossy(&obs_check_human.stderr).contains(".greptile/config.json"));
+
+    // `sync --check --fail-on-obsolete` exits 4 with zero writes.
+    let lock_before = fs::read_to_string(dir.path().join(".secondchair/sync.lock")).unwrap();
+    let fail_obs = bin()
+        .current_dir(dir.path())
+        .args(["--json", "sync", "--check", "--fail-on-obsolete"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&fail_obs),
+        i32::from(exit_code::SYNC_DRIFT)
+    );
+    assert_eq!(parse_envelope(&fail_obs)["error"]["code"], "drift_detected");
+    assert!(dir.path().join(".greptile/config.json").exists());
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".secondchair/sync.lock")).unwrap(),
+        lock_before
+    );
+
+    // Hand-edited obsolete target returns exit 3 precedence even with `--fail-on-obsolete`.
+    let gr_path = dir.path().join(".greptile/config.json");
+    let orig_gr = fs::read_to_string(&gr_path).unwrap();
+    fs::write(&gr_path, "{\"hand\": true}\n").unwrap();
+    let edited_obs = bin()
+        .current_dir(dir.path())
+        .args(["--json", "sync", "--check", "--fail-on-obsolete"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&edited_obs),
+        i32::from(exit_code::OVERWRITE_OR_SYMLINK)
+    );
+    assert_eq!(
+        parse_envelope(&edited_obs)["error"]["code"],
+        "overwrite_refused"
+    );
+    fs::write(&gr_path, orig_gr).unwrap();
+
     let keep = bin()
         .current_dir(dir.path())
         .args(["--json", "sync"])

@@ -184,14 +184,14 @@ Every PR variant accepts: `name: ProviderName`, `enabled: bool` (`true`), `coold
 * Unique `ProviderName` across `[[providers]]` (and `>= 1` entry when PR routing commands run).
 * *(M3)* `overrides` values must be tables; TOML native `Datetime` values rejected (use quoted RFC 3339 strings). `overrides.claude` allows only `prepend`, `append`, `raw` (`raw` mutually exclusive with `prepend`/`append`). `rule.id` (when set) matches `^[a-z0-9][a-z0-9-]{0,62}$` with no duplicates.
 
-## 5. v0.1 Native Auto-Review Detection (`src/config/detect.rs`)
+## 5. Native Auto-Review Detection (`src/config/detect.rs`)
 
-During `init` and `status` in v0.1 (before `sync` ships in `v0.2.0`), `secondchair` inspects existing repo-root vendor configs (read-only) and warns with the exact key to disable if native auto-review is active:
+During `init` and `status`, `secondchair` inspects existing repo-root vendor configs (read-only, refusing symlinks and failing closed without a YAML parser) and warns with the exact key to disable if native auto-review is active:
 
-* `.coderabbit.yaml`: lightweight line/key scan — warn if `reviews.auto_review.enabled` is missing or not `false`.
+* `.coderabbit.yaml`: shared block-YAML scanner — warn if `reviews.auto_review.enabled` is missing, not `false`, or ambiguous.
 * `.greptile/config.json` (and legacy `greptile.json`): parse JSON — warn if `autoReview` is missing or non-empty (should be `[]`).
-* `cubic.yaml` *(when `cubic` enabled)*: warn if `reviews.enabled` is missing or not `false`.
-* `sourcery` *(when `sourcery` enabled)*: remind operator to disable auto-review in the Sourcery dashboard.
+* `cubic.yaml`: shared block-YAML scanner — warn if `reviews.enabled` is missing, not `false`, or ambiguous.
+* `sourcery` *(only when explicitly enabled in `[[providers]]`)*: emit one `DashboardCheckRequired` finding reminding the operator to disable auto-review in the Sourcery dashboard. Default fallback (`config = None` or empty `[[providers]]`) checks `CodeRabbit`, `Greptile`, and `Cubic` only.
 
 ## 6. Unified Config Compiler (Milestone 3 / `v0.2.0`)
 
