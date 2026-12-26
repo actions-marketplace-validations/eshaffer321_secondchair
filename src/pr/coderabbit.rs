@@ -59,12 +59,17 @@ const PROVISIONAL_RATE_LIMIT_CHECK_HEADERS: &[&str] =
 
 /// Provisional anchored check-run `name` / `output_title` prefixes for benign
 /// `skipped` / `neutral` CodeRabbit runs (M0.3 calibration pending; `05 §3`).
+///
+/// Excludes `"Review skipped"` and bare `"Skipped"` per `eshaffer321/itemize`
+/// `M0.2(d)` (`tests/fixtures/coderabbit/itemize_m02d_check_runs.json`): with
+/// native auto-review disabled, CodeRabbit emits a same-named `skipped` run
+/// (`"Review skipped: automatic reviews are disabled"`) alongside the real
+/// `"Finished"` review check run, so matching those headers as `NoOp` can
+/// permanently wedge a SHA as terminal `NoOp`.
 const PROVISIONAL_BENIGN_NOOP_CHECK_HEADERS: &[&str] = &[
-    "Review skipped",
     "No reviewable changes",
     "No reviewable files",
     "No review needed",
-    "Skipped",
 ];
 
 /// Provisional anchored first-non-empty-line prefixes for CodeRabbit
@@ -1021,12 +1026,26 @@ mod tests {
             ),
             (
                 make_run("completed", Some("skipped"), Some("Review skipped")),
+                ProbeVerdict::Waiting,
+            ),
+            (
+                make_run("completed", Some("skipped"), Some("Skipped")),
+                ProbeVerdict::Waiting,
+            ),
+            (
+                make_run("completed", Some("skipped"), Some("No reviewable changes")),
                 ProbeVerdict::Resolved(AttemptDisposition::NoOp {
                     reason: "no_op".to_owned(),
                 }),
             ),
             (
                 make_run("completed", Some("neutral"), Some("No reviewable files")),
+                ProbeVerdict::Resolved(AttemptDisposition::NoOp {
+                    reason: "no_op".to_owned(),
+                }),
+            ),
+            (
+                make_run("completed", Some("skipped"), Some("No review needed")),
                 ProbeVerdict::Resolved(AttemptDisposition::NoOp {
                     reason: "no_op".to_owned(),
                 }),
@@ -1296,8 +1315,8 @@ mod tests {
             })
         );
 
-        // Post-dispatch placeholder edited after a skipped check run beats the
-        // earlier NoOp check because the alert is timestamped at updated_at.
+        // Post-dispatch placeholder edited after an auto-review-disabled
+        // skipped check run still resolves to the rate-limit alert.
         let mut ev_edited_after_check = empty_evidence(
             sha_pr17.clone(),
             Utc.with_ymd_and_hms(2026, 12, 22, 23, 6, 0).unwrap(),

@@ -468,6 +468,13 @@ pub(crate) async fn dispatch_loaded(
                 let policy = configured.policy();
                 let adapter = configured.adapter();
 
+                // `attempt == 1` intentionally skips `capture_baselines`:
+                // `matches_check_run` already enforces `>= floor(dispatched_at)`,
+                // auto-review-disabled `skipped` runs can also arrive *after*
+                // dispatch (so baselines alone would not prevent the wedge), and
+                // narrowing CodeRabbit's `PROVISIONAL_BENIGN_NOOP_CHECK_HEADERS`
+                // eliminates the wedge without adding extra GitHub REST calls on
+                // fresh dispatches.
                 let needs_baselines = attempt > 1
                     || state.cleared_before_attempt(&policy.name, pr_number, head_sha) > 0;
                 let baselines = if needs_baselines {
