@@ -24,6 +24,7 @@ src/
   main.rs                   # Thin entrypoint: clap parse, stderr tracing init, SIGINT/SIGTERM teardown, exit codes
   types.rs                  # Validated newtypes & enums (incl. M1B `TriggerMode`, `BreakerScope`, `AttemptStatus`)
   error.rs                  # exit_code constants, ValidationError (incl. `RemoteWriteRequiresCi`, `InvalidActionRepo`, `InvalidActionRef`, `ToneInstructionsTooLong`, `UnsupportedCodeRabbitSchemaVersion`, `ConfigConflictsWithSyncTarget`), ConfigError, GitHubError (sanitized, auth->5), StateError (incl. `Conflict`, `GitHub`), SyncError (3.1–3.2; 2/3/4/1, sanitized), EngineError (01 §6, sanitized)
+  fs_guard.rs               # Shared pure-`std` symlink refusal, bounded reads (`read_verified_bounded`), Unix `FileId` / `TrackedDir`, `CreatedDirsGuard`, `stage_temp_file`, and `sync_parent_dir`
   clock.rs                  # Clock trait & SystemClock
   env.rs                    # EnvLookup trait (get + vars_with_prefix) & OsEnv
   duration.rs               # (1B.2, moved shared) Linear ASCII human-duration parser (no chrono/regex, cue preference, 24h clamp)
@@ -32,7 +33,7 @@ src/
     mod.rs                  # (3.1–3.2) VendorConfigKind, vendor_config_kind, Claude local-profile detection, collect_vendor_config_kinds, PlannedTarget/SyncPlan/SyncApplyOptions/SyncReport/SyncDryRunReport/SyncCheckReport, plan_sync/diff_sync/apply_sync/check_sync
     emitters.rs             # (3.2) Deterministic per-vendor renderers (`.coderabbit.yaml` v2/v3, `.greptile/config.json`, `cubic.yaml`, `.sourcery.yaml`, `REVIEW.md`), post-merge `tone_instructions <= 250` check, and `similar` `unified_diff`
     merge.rs                # (3.1) Recursive deep-merge (BTreeMap-backed serde_json objects; scalars/arrays replace), rule ID validation, kebab-case slugifier & two-pass `-2`/`-3` suffixing (<= 63 chars)
-    lockfile.rs             # (3.1–3.2) `.secondchair/sync.lock` (schema v1, SHA-256, strict path validation, symlink & containment guard, shared `pub(crate)` read-only `canonicalize_repo_root`/`inspect_rel_path_readonly`/`TargetFileState` helpers reused by `run --instructions`, pre-flight hash check & `preflight_apply_targets`, `diff_targets`, create_new backups, staged 0644 atomic writes, manifest-last, prune, read-only check_targets)
+    lockfile.rs             # (3.1–3.2) `.secondchair/sync.lock` (schema v1, SHA-256, strict path validation, symlink & containment guard built on `src/fs_guard.rs`, shared `pub(crate)` read-only `canonicalize_repo_root`/`inspect_rel_path_readonly`/`TargetFileState` helpers reused by `run --instructions`, pre-flight hash check & `preflight_apply_targets`, `diff_targets`, create_new backups, staged 0644 atomic writes, manifest-last, prune, read-only check_targets)
   config/
     mod.rs                  # UserConfig, LocalProfileConfig, RepoConfig ([local], [state], [routing], [triggers.{dispatch,vendor_native}], [[providers]], [review], [[review.rules]], [sync], [overrides]), resolve_local_profiles, Engine/GitHub builders
     validate.rs             # Cross-field validation, NonZeroU32 cap upper bounds, FORBIDDEN_SHELLS, `sync.coderabbit_schema_version` in `{2, 3}`, RepoConfig validation delegating to shared builders

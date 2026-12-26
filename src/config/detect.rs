@@ -108,7 +108,7 @@ pub fn detect_native_auto_review(
 }
 
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt as _;
+use crate::fs_guard::{FileId, file_id};
 
 enum BoundedRead {
     Missing,
@@ -118,21 +118,6 @@ enum BoundedRead {
     TooLarge,
     InvalidUtf8,
     Unreadable,
-}
-
-#[cfg(unix)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileId {
-    dev: u64,
-    ino: u64,
-}
-
-#[cfg(unix)]
-fn file_id(meta: &fs::Metadata) -> FileId {
-    FileId {
-        dev: meta.dev(),
-        ino: meta.ino(),
-    }
 }
 
 /// Result of reading a regular repository-relative file without following
@@ -200,7 +185,10 @@ fn read_bounded_regular_file_with_hook(
     // its identity so a post-check parent swap cannot silently redirect reads.
     let rel = Path::new(rel_path);
     let mut current = repo_root.to_path_buf();
-    let mut parent_ids: Vec<(std::path::PathBuf, Option<FileId>)> = Vec::new();
+    #[cfg(unix)]
+    let mut parent_ids: Vec<(std::path::PathBuf, FileId)> = Vec::new();
+    #[cfg(not(unix))]
+    let mut parent_ids: Vec<std::path::PathBuf> = Vec::new();
     let mut components = rel.components().peekable();
     while let Some(comp) = components.next() {
         current.push(comp);
@@ -217,10 +205,9 @@ fn read_bounded_regular_file_with_hook(
                 return BoundedFileRead::NotRegularFile;
             }
             #[cfg(unix)]
-            let id = Some(file_id(&meta));
+            parent_ids.push((current.clone(), file_id(&meta)));
             #[cfg(not(unix))]
-            let id = None;
-            parent_ids.push((current.clone(), id));
+            parent_ids.push(current.clone());
         }
     }
 
@@ -268,7 +255,11 @@ fn read_bounded_regular_file_with_hook(
     if opened_meta.len() > max_bytes {
         return BoundedFileRead::TooLarge;
     }
-    for (dir_path, expected_id) in &parent_ids {
+    for entry in &parent_ids {
+        #[cfg(unix)]
+        let (dir_path, expected_id) = (&entry.0, entry.1);
+        #[cfg(not(unix))]
+        let dir_path = entry;
         let Ok(after_meta) = fs::symlink_metadata(dir_path) else {
             return BoundedFileRead::Symlink;
         };
@@ -276,11 +267,9 @@ fn read_bounded_regular_file_with_hook(
             return BoundedFileRead::Symlink;
         }
         #[cfg(unix)]
-        if expected_id.is_some_and(|id| file_id(&after_meta) != id) {
+        if file_id(&after_meta) != expected_id {
             return BoundedFileRead::Symlink;
         }
-        #[cfg(not(unix))]
-        let _ = expected_id;
     }
     let Ok(after_file_meta) = fs::symlink_metadata(&path) else {
         return BoundedFileRead::Symlink;
@@ -347,10 +336,6 @@ fn read_bounded_no_symlink_with_hook(
         BoundedFileRead::InvalidPath | BoundedFileRead::Unreadable => BoundedRead::Unreadable,
     }
 }
-
-#[cfg(not(unix))]
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileId;
 
 fn push_read_error_finding(
     findings: &mut Vec<AutoReviewFinding>,
