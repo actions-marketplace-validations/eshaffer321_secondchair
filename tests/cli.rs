@@ -4076,3 +4076,259 @@ fn run_agy_cli_instructions_fresh_fallback_and_validation() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn run_json_strips_coderabbit_heartbeat_lines_unless_raw_stdout() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo, &home, "main");
+
+    let cr_ok_stub = write_script(
+        dir.path(),
+        "cr-hb-ok",
+        concat!(
+            "printf '%s\\n' '{\"type\":\"heartbeat\",\"ts\":1}'\n",
+            "printf '%s\\n' '{\"type\":\"finding\",\"id\":1}'\n",
+            "printf '  %s\\r\\n' '{\"type\":\"heartbeat\",\"ts\":2}'\n",
+            "printf '%s\\n' 'plain text line'\n",
+            "printf '%s\\n' '{\"type\":\"other\",\"msg\":\"heartbeat\"}'\n",
+            "printf '%s\\n' '{\"type\":\"complete\",\"status\":\"review_completed\",\"reused\":false}'\n",
+            "printf 'cr-stderr-note\\n' >&2\n",
+        ),
+    );
+    let expected_raw = concat!(
+        "{\"type\":\"heartbeat\",\"ts\":1}\n",
+        "{\"type\":\"finding\",\"id\":1}\n",
+        "  {\"type\":\"heartbeat\",\"ts\":2}\r\n",
+        "plain text line\n",
+        "{\"type\":\"other\",\"msg\":\"heartbeat\"}\n",
+        "{\"type\":\"complete\",\"status\":\"review_completed\",\"reused\":false}\n",
+    );
+    let expected_stripped = concat!(
+        "{\"type\":\"finding\",\"id\":1}\n",
+        "plain text line\n",
+        "{\"type\":\"other\",\"msg\":\"heartbeat\"}\n",
+        "{\"type\":\"complete\",\"status\":\"review_completed\",\"reused\":false}\n",
+    );
+
+    let cr_ok_cfg = dir.path().join("cr-ok.toml");
+    fs::write(
+        &cr_ok_cfg,
+        format!(
+            "schema_version = 1\ndefault_order = [\"cr\"]\n\n[profiles.cr]\nkind = \"coderabbit-cli\"\nbucket = \"cr\"\nargv = [{}, \"review\", \"--agent\", \"--base\", \"{{base}}\"]\n",
+            toml_path(&cr_ok_stub),
+        ),
+    )
+    .unwrap();
+
+    // 1. Default `--json` (without `--fresh` or `--instructions`) strips heartbeat frames
+    //    from `data.stdout` on `Completed` while preserving other lines and line endings.
+    let stripped_out = bin()
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .args([
+            "--json",
+            "--user-config",
+            cr_ok_cfg.to_str().unwrap(),
+            "--state-file",
+            dir.path().join("state-stripped.json").to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&stripped_out), 0);
+    let stripped_env = parse_envelope(&stripped_out);
+    assert_eq!(stripped_env["ok"], true);
+    assert_eq!(stripped_env["data"]["action"], "completed");
+    assert_eq!(stripped_env["data"]["stdout"], expected_stripped);
+    assert_eq!(stripped_env["data"]["stderr"], "");
+
+    // 2. `--json --raw-stdout` keeps heartbeat frames verbatim.
+    let raw_out = bin()
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .args([
+            "--json",
+            "--user-config",
+            cr_ok_cfg.to_str().unwrap(),
+            "--state-file",
+            dir.path().join("state-raw.json").to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+            "--raw-stdout",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&raw_out), 0);
+    let raw_env = parse_envelope(&raw_out);
+    assert_eq!(raw_env["data"]["action"], "completed");
+    assert_eq!(raw_env["data"]["stdout"], expected_raw);
+    assert_eq!(raw_env["data"]["stderr"], "");
+
+    // 3. Non-`--json` human pipe output keeps heartbeat frames verbatim.
+    let human_out = bin()
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .args([
+            "--user-config",
+            cr_ok_cfg.to_str().unwrap(),
+            "--state-file",
+            dir.path().join("state-human.json").to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&human_out), 0);
+    assert_eq!(String::from_utf8(human_out.stdout).unwrap(), expected_raw);
+
+    // 4. `FailedTransient` retains `partial_stdout` heartbeat frames verbatim (with redaction).
+    let api_env_name = "SECONDCHAIR_TEST_CR_HB_SECRET";
+    let secret_val = "cr-hb-secret-sentinel";
+    let cr_fail_stub = write_script(
+        dir.path(),
+        "cr-hb-fail",
+        &format!(
+            concat!(
+                "printf '%s\\n' '{{\"type\":\"heartbeat\",\"ts\":1}}'\n",
+                "printf '%s\\n' '{{\"type\":\"error\",\"message\":\"boom {secret}\"}}'\n",
+                "exit 1\n",
+            ),
+            secret = secret_val,
+        ),
+    );
+    let cr_fail_cfg = dir.path().join("cr-fail.toml");
+    fs::write(
+        &cr_fail_cfg,
+        format!(
+            "schema_version = 1\ndefault_order = [\"cr\"]\n\n[profiles.cr]\nkind = \"coderabbit-cli\"\nbucket = \"cr\"\napi_key_env = \"{api_env_name}\"\nargv = [{}, \"review\", \"--agent\", \"--base\", \"{{base}}\"]\n",
+            toml_path(&cr_fail_stub),
+        ),
+    )
+    .unwrap();
+    let fail_out = bin()
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env(api_env_name, secret_val)
+        .args([
+            "--json",
+            "--user-config",
+            cr_fail_cfg.to_str().unwrap(),
+            "--state-file",
+            dir.path().join("state-fail.json").to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&fail_out),
+        i32::from(exit_code::ALL_PROVIDERS_FAILED)
+    );
+    let fail_env = parse_envelope(&fail_out);
+    assert_eq!(fail_env["data"]["action"], "all_failed");
+    assert_eq!(
+        fail_env["data"]["attempts"][0]["outcome"]["status"],
+        "failed_transient"
+    );
+    let partial = fail_env["data"]["attempts"][0]["outcome"]["partial_stdout"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        partial,
+        "{\"type\":\"heartbeat\",\"ts\":1}\n{\"type\":\"error\",\"message\":\"boom [REDACTED]\"}\n"
+    );
+    assert!(!partial.contains(secret_val));
+
+    // 5. `GateFailed` (exit 2) keeps heartbeat frames verbatim in `data.stdout`.
+    let cr_gate_stub = write_script(
+        dir.path(),
+        "cr-hb-gate",
+        concat!(
+            "printf '%s\\n' '{\"type\":\"heartbeat\",\"ts\":1}'\n",
+            "printf '%s\\n' '{\"type\":\"complete\",\"status\":\"review_completed\"}'\n",
+            "exit 2\n",
+        ),
+    );
+    let cr_gate_cfg = dir.path().join("cr-gate.toml");
+    fs::write(
+        &cr_gate_cfg,
+        format!(
+            "schema_version = 1\ndefault_order = [\"cr\"]\n\n[profiles.cr]\nkind = \"coderabbit-cli\"\nbucket = \"cr\"\nargv = [{}, \"review\", \"--agent\", \"--base\", \"{{base}}\"]\n",
+            toml_path(&cr_gate_stub),
+        ),
+    )
+    .unwrap();
+    let gate_out = bin()
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .args([
+            "--json",
+            "--user-config",
+            cr_gate_cfg.to_str().unwrap(),
+            "--state-file",
+            dir.path().join("state-gate.json").to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        exit_status_code(&gate_out),
+        i32::from(exit_code::USAGE_OR_VALIDATION)
+    );
+    let gate_env = parse_envelope(&gate_out);
+    assert_eq!(gate_env["data"]["action"], "gate_failed");
+    assert_eq!(
+        gate_env["data"]["stdout"],
+        "{\"type\":\"heartbeat\",\"ts\":1}\n{\"type\":\"complete\",\"status\":\"review_completed\"}\n"
+    );
+
+    // 6. Non-`coderabbit-cli` profiles keep heartbeat-shaped JSON lines verbatim.
+    let cmd_stub = write_script(
+        dir.path(),
+        "cmd-hb",
+        "printf '%s\\n' '{\"type\":\"heartbeat\",\"ts\":1}'\nprintf '%s\\n' 'review ok'\n",
+    );
+    let cmd_cfg = dir.path().join("cmd.toml");
+    fs::write(
+        &cmd_cfg,
+        format!(
+            "schema_version = 1\ndefault_order = [\"cmd\"]\n\n[profiles.cmd]\nkind = \"command\"\nbucket = \"cmd\"\nargv = [{}]\n",
+            toml_path(&cmd_stub),
+        ),
+    )
+    .unwrap();
+    let cmd_out = bin()
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .args([
+            "--json",
+            "--user-config",
+            cmd_cfg.to_str().unwrap(),
+            "--state-file",
+            dir.path().join("state-cmd.json").to_str().unwrap(),
+            "run",
+            "--base",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exit_status_code(&cmd_out), 0);
+    let cmd_env = parse_envelope(&cmd_out);
+    assert_eq!(cmd_env["data"]["action"], "completed");
+    assert_eq!(
+        cmd_env["data"]["stdout"],
+        "{\"type\":\"heartbeat\",\"ts\":1}\nreview ok\n"
+    );
+}
