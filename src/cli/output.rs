@@ -919,11 +919,20 @@ pub fn write_human_sync_dry_run<W: Write>(
 pub fn write_human_sync_check<W: Write>(out: &mut W, report: &SyncCheckReport) -> io::Result<()> {
     if !report.enabled {
         writeln!(out, "sync disabled")?;
-    } else {
+    } else if report.obsolete_kept.is_empty() {
         writeln!(
             out,
             "sync check: ok (all compiled vendor configs are up to date)"
         )?;
+    } else {
+        writeln!(
+            out,
+            "sync check: ok (all compiled vendor configs are up to date; {} obsolete managed target(s) kept)",
+            report.obsolete_kept.len()
+        )?;
+        for path in &report.obsolete_kept {
+            writeln!(out, "  obsolete kept: {path}")?;
+        }
     }
     out.flush()
 }

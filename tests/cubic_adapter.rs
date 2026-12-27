@@ -676,7 +676,7 @@ reset_day = 1
                 ..
             },
             ..
-        } if provider == &pname("coderabbit") && d == Duration::from_secs(900)
+        } if provider == &pname("coderabbit") && d == Duration::from_secs(895)
     ));
     assert!(matches!(
         r1.cascade,
@@ -1143,4 +1143,132 @@ fn cubic_probe_enforces_baselines_commit_id_and_companion_review() {
             billable_credits: None,
         })
     );
+}
+
+#[test]
+fn cubic_probe_subtracts_elapsed_retry_after_for_comments_and_check_runs() {
+    let adapter = CubicAdapter::with_defaults(pname("cubic"));
+    let t0 = utc(14, 0, 0);
+    let signal_ts = utc(14, 0, 10);
+    let after_5m = utc(14, 5, 10);
+    let after_42m = utc(14, 42, 10);
+    let head = sha('e');
+    let receipt = secondchair::pr::state::PendingReceipt {
+        attempt_id: format_attempt_id(pr(19), &head, 1),
+        pr_number: pr(19),
+        sha: head.clone(),
+        provider: pname("cubic"),
+        provider_kind: ProviderKind::Cubic,
+        trigger_mode: TriggerMode::Comment,
+        attempt: 1,
+        status: AttemptStatus::Pending,
+        pr_author: "dev".to_owned(),
+        dispatched_at: t0,
+        first_in_progress_at: None,
+        trigger_comment_id: Some(10),
+        baseline_check_run_id: None,
+        baseline_status_id: None,
+        baseline_review_id: None,
+        remote_review_id: None,
+        charged_window_start: None,
+        charged_credits: 0,
+        reservation_settled: false,
+    };
+
+    let make_comment_ev = |captured_at| secondchair::pr::PrEvidence {
+        repo: repo(),
+        pr_number: pr(19),
+        head_sha: head.clone(),
+        captured_at,
+        issue_comments: Some(secondchair::pr::PagedResult {
+            items: vec![secondchair::github::GhIssueComment {
+                id: 50,
+                body: "Review rate limited — retry in 12 minutes.".to_owned(),
+                created_at: signal_ts,
+                updated_at: signal_ts,
+                user: Some(secondchair::github::GhActor {
+                    id: 20,
+                    login: DEFAULT_CUBIC_BOT_LOGIN.to_owned(),
+                    user_type: "Bot".to_owned(),
+                }),
+                performed_via_github_app: None,
+            }],
+            truncated: false,
+        }),
+        reviews: Some(secondchair::pr::PagedResult {
+            items: Vec::new(),
+            truncated: false,
+        }),
+        check_runs: Some(secondchair::pr::PagedResult {
+            items: Vec::new(),
+            truncated: false,
+        }),
+        commit_statuses: None,
+        remote_poll: secondchair::pr::RemotePollState::NotRequested,
+    };
+
+    let make_check_ev = |captured_at| secondchair::pr::PrEvidence {
+        repo: repo(),
+        pr_number: pr(19),
+        head_sha: head.clone(),
+        captured_at,
+        issue_comments: Some(secondchair::pr::PagedResult {
+            items: Vec::new(),
+            truncated: false,
+        }),
+        reviews: Some(secondchair::pr::PagedResult {
+            items: Vec::new(),
+            truncated: false,
+        }),
+        check_runs: Some(secondchair::pr::PagedResult {
+            items: vec![secondchair::github::GhCheckRun {
+                id: 60,
+                name: DEFAULT_CUBIC_CHECK_NAME.to_owned(),
+                head_sha: head.clone(),
+                status: "completed".to_owned(),
+                conclusion: Some("success".to_owned()),
+                started_at: Some(t0),
+                completed_at: Some(signal_ts),
+                output_title: Some("Review rate limited — retry in 12 minutes".to_owned()),
+                output_summary: None,
+                app: Some(secondchair::github::GhApp {
+                    id: 20,
+                    slug: DEFAULT_CUBIC_APP_SLUG.to_owned(),
+                }),
+            }],
+            truncated: false,
+        }),
+        commit_statuses: None,
+        remote_poll: secondchair::pr::RemotePollState::NotRequested,
+    };
+
+    for (label, ev_5m, ev_42m) in [
+        (
+            "comment",
+            make_comment_ev(after_5m),
+            make_comment_ev(after_42m),
+        ),
+        (
+            "check_run",
+            make_check_ev(after_5m),
+            make_check_ev(after_42m),
+        ),
+    ] {
+        assert_eq!(
+            adapter.probe(&receipt, &ev_5m),
+            ProbeVerdict::Resolved(AttemptDisposition::QuotaDenied {
+                retry_after: Some(Duration::from_secs(7 * 60)),
+                scope: LimitScope::RollingWindow,
+                reason: "review_rate_limited".to_owned(),
+            }),
+            "{label} at +5m"
+        );
+        assert_eq!(
+            adapter.probe(&receipt, &ev_42m),
+            ProbeVerdict::Resolved(AttemptDisposition::Ineligible {
+                reason: "review_rate_limited".to_owned(),
+            }),
+            "{label} at +42m"
+        );
+    }
 }

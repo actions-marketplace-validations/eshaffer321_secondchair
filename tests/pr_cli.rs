@@ -791,7 +791,14 @@ async fn reconcile_supports_pr_sha_all_pending_dry_run_and_partial_batch_error()
     .unwrap();
     assert_eq!(pr_dry.exit_code(), 0);
     if let CommandReport::Reconcile(outcome) = pr_dry.report {
-        assert!(format!("{outcome:?}").contains("Resolved"));
+        assert!(
+            matches!(
+                outcome.settlement,
+                secondchair::pr::ReconcileSettlement::Resolved { pr_number, .. } if pr_number == pr1
+            ),
+            "expected Resolved settlement for PR #1, got {:?}",
+            outcome.settlement
+        );
     } else {
         panic!("expected Reconcile outcome");
     }

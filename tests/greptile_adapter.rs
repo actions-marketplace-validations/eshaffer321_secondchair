@@ -368,7 +368,6 @@ async fn mount_empty_marker_recovery(server: &MockServer, number: u64) {
         .await;
 }
 
-#[allow(clippy::too_many_arguments)]
 fn make_pending_greptile_state(
     pr_number: u64,
     head: &CommitSha,
@@ -2426,4 +2425,272 @@ async fn test_11_ambiguous_post_and_surviving_submitting_recovery() {
     assert_eq!(gp_sub.consecutive_timeouts, 0);
     assert!(gp_sub.cooldown_until.is_none());
     assert!(gr_sub.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn greptile_provisional_billing_cycle_failed_line_locks_until_monthly_window_bounds() {
+    // Provisional M0.3 template caveat: `FAILED` prose templates remain UNVERIFIED
+    // in `05 §3`; this verifies that `CREDITS_EXHAUSTED — resets in 10 days`
+    // emits `retry_after: None` and locks until `monthly_window_bounds`
+    // (2027-01-01T00:00:00Z) rather than a 24h-clamped human duration.
+    let gh = MockServer::start().await;
+    let gr = MockServer::start().await;
+    let t0 = utc(12, 0, 0);
+    let t1 = utc(12, 1, 0);
+    let clock = StepClock::new(t1);
+    let head = sha('b');
+
+    let initial = make_pending_greptile_state(90, &head, t0, Some("rev-90"), None, 0);
+    let vars = VarBackend::new(Some(&initial));
+    vars.mount(&gh).await;
+    mount_open_pr(&gh, 90, &head).await;
+    mount_empty_marker_recovery(&gh, 90).await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/code-reviews/rev-90"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "rev-90",
+            "status": "FAILED",
+            "failureReason": "CREDITS_EXHAUSTED — resets in 10 days"
+        })))
+        .expect(1)
+        .mount(&gr)
+        .await;
+
+    let adapter = greptile_adapter_for(&gr.uri(), Some("repo-90"), true, None, &clock);
+    let cfg = PrEngineConfig::new(
+        PrEngineRoutingConfig::default(),
+        PrDispatchTriggerConfig::default(),
+        CompactionConfig::default(),
+        vec![ConfiguredPrProvider::new(greptile_policy("greptile", Some(50), 1), adapter).unwrap()],
+    )
+    .unwrap();
+    let (rt, store) = build_harness(&gh.uri(), &clock, TestEnv::with_greptile(GREPTILE_KEY));
+
+    let out = reconcile_pr(
+        &repo(),
+        pr(90),
+        &cfg,
+        &store,
+        &rt,
+        &clock,
+        ReconcileOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        out.settlement,
+        ReconcileSettlement::Resolved {
+            pr_number: pr(90),
+            sha: head,
+            provider: pname("greptile"),
+            disposition: AttemptDisposition::QuotaDenied {
+                retry_after: None,
+                scope: LimitScope::BillingCycle,
+                reason: "billing_cycle_exhausted".to_owned(),
+            },
+        }
+    );
+    let saved = vars.state().unwrap();
+    let gp = &saved.providers[&pname("greptile")];
+    assert_eq!(
+        gp.exhausted_until,
+        Some(Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap())
+    );
+    assert_eq!(
+        gp.exhausted_reason.as_deref(),
+        Some("billing_cycle_exhausted")
+    );
+}
+
+#[tokio::test]
+async fn greptile_429_zero_or_past_retry_after_cascades_without_fallback_cooldown() {
+    // Also verify `Ineligible { reason: "rate_limited" }` survives sanitization.
+    let ineligible_rl = AttemptDisposition::Ineligible {
+        reason: "rate_limited".to_owned(),
+    };
+    assert_eq!(ineligible_rl.sanitized(), ineligible_rl);
+
+    // 1. Trigger 429 with `Retry-After: 0` or past `HTTP-date` emits `Ineligible`
+    //    and cascades cleanly to CodeRabbit with NO 60-minute cooldown installed.
+    for (label, header_val, pr_num) in [
+        ("zero_delta", "0", 91u64),
+        ("past_http_date", "Fri, 18 Dec 2026 11:55:00 GMT", 92u64),
+    ] {
+        let gh = MockServer::start().await;
+        let gr = MockServer::start().await;
+        let t0 = utc(12, 0, 0);
+        let clock = StepClock::new(t0);
+        let head = sha(if pr_num == 91 { 'c' } else { 'd' });
+
+        let vars = VarBackend::new(None);
+        vars.mount(&gh).await;
+        mount_open_pr(&gh, pr_num, &head).await;
+        mount_empty_marker_recovery(&gh, pr_num).await;
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/repos/acme/secondchair/commits/{head}/check-runs"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"check_runs": []})))
+            .mount(&gh)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/repos/acme/secondchair/pulls/{pr_num}/reviews"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&gh)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!(
+                "/repos/acme/secondchair/issues/{pr_num}/comments"
+            )))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": 900 + pr_num,
+                "body": "@coderabbitai review",
+                "created_at": "2026-12-18T12:00:00Z",
+                "updated_at": "2026-12-18T12:00:00Z"
+            })))
+            .expect(1)
+            .mount(&gh)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/code-reviews"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", header_val))
+            .expect(1)
+            .mount(&gr)
+            .await;
+
+        let adapter = greptile_adapter_for(&gr.uri(), Some("repo-91"), true, None, &clock);
+        let cfg = PrEngineConfig::new(
+            PrEngineRoutingConfig::default(),
+            PrDispatchTriggerConfig::default(),
+            CompactionConfig::default(),
+            vec![
+                ConfiguredPrProvider::new(greptile_policy("greptile", None, 1), adapter).unwrap(),
+                ConfiguredPrProvider::new(
+                    coderabbit_policy("coderabbit"),
+                    Arc::new(CodeRabbitAdapter::with_defaults(pname("coderabbit"))),
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let (rt, store) = build_harness(&gh.uri(), &clock, TestEnv::with_greptile(GREPTILE_KEY));
+
+        let report = dispatch_pr(
+            &repo(),
+            pr(pr_num),
+            &cfg,
+            &store,
+            &rt,
+            &clock,
+            DispatchOptions::default(),
+        )
+        .await
+        .unwrap();
+        match report {
+            DispatchReport::Dispatched {
+                receipt, skipped, ..
+            } => {
+                assert_eq!(receipt.provider, pname("coderabbit"), "{label}");
+                assert_eq!(skipped.len(), 1, "{label}");
+                assert_eq!(skipped[0].provider, pname("greptile"), "{label}");
+                assert_eq!(
+                    skipped[0].reason,
+                    secondchair::pr::PrSkipReason::Rejected {
+                        disposition: AttemptDisposition::Ineligible {
+                            reason: "rate_limited".to_owned(),
+                        },
+                    },
+                    "{label}"
+                );
+            }
+            other => panic!("{label}: expected cascade to coderabbit, got {other:?}"),
+        }
+        let saved = vars.state().unwrap();
+        let gp = &saved.providers[&pname("greptile")];
+        assert_eq!(
+            gp.cooldown_until, None,
+            "{label}: must not install cooldown"
+        );
+        assert!(gp.author_cooldowns.is_empty(), "{label}");
+    }
+
+    // 2. Missing `Retry-After` on 429 still emits `QuotaDenied { retry_after: None }`
+    //    and installs the 60-minute fallback cooldown.
+    let gh = MockServer::start().await;
+    let gr = MockServer::start().await;
+    let t0 = utc(12, 0, 0);
+    let clock = StepClock::new(t0);
+    let head = sha('e');
+
+    let vars = VarBackend::new(None);
+    vars.mount(&gh).await;
+    mount_open_pr(&gh, 93, &head).await;
+    mount_empty_marker_recovery(&gh, 93).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/code-reviews"))
+        .respond_with(ResponseTemplate::new(429))
+        .expect(1)
+        .mount(&gr)
+        .await;
+
+    let adapter = greptile_adapter_for(&gr.uri(), Some("repo-93"), true, None, &clock);
+    let cfg = PrEngineConfig::new(
+        PrEngineRoutingConfig::default(),
+        PrDispatchTriggerConfig::default(),
+        CompactionConfig::default(),
+        vec![ConfiguredPrProvider::new(greptile_policy("greptile", None, 1), adapter).unwrap()],
+    )
+    .unwrap();
+    let (rt, store) = build_harness(&gh.uri(), &clock, TestEnv::with_greptile(GREPTILE_KEY));
+
+    let report = dispatch_pr(
+        &repo(),
+        pr(93),
+        &cfg,
+        &store,
+        &rt,
+        &clock,
+        DispatchOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(report, DispatchReport::AllExhausted { .. }));
+    let saved = vars.state().unwrap();
+    let gp = &saved.providers[&pname("greptile")];
+    assert_eq!(gp.cooldown_until, Some(t0 + TimeDelta::minutes(60)));
+    assert_eq!(gp.cooldown_reason.as_deref(), Some("rate_limited"));
+}
+
+#[tokio::test]
+async fn greptile_get_repositories_429_zero_retry_after_emits_ineligible() {
+    let gh = MockServer::start().await;
+    let gr = MockServer::start().await;
+    let clock = StepClock::new(utc(12, 0, 0));
+    Mock::given(method("GET"))
+        .and(path("/v1/repositories"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "0"))
+        .expect(1)
+        .mount(&gr)
+        .await;
+
+    let adapter = greptile_adapter_for(&gr.uri(), None, true, None, &clock);
+    let (rt, _) = build_harness(&gh.uri(), &clock, TestEnv::with_greptile(GREPTILE_KEY));
+    let ctx = PrDispatchContext {
+        repo: repo(),
+        repository_id: REPO_ID,
+        pr_number: pr(94),
+        head_sha: sha('f'),
+        pr_author: "octocat".to_owned(),
+        attempt: 1,
+        attempt_id: format_attempt_id(pr(94), &sha('f'), 1),
+    };
+    assert_eq!(
+        adapter.trigger(&ctx, &rt).await,
+        TriggerResult::Rejected(AttemptDisposition::Ineligible {
+            reason: "rate_limited".to_owned(),
+        })
+    );
 }

@@ -10,7 +10,7 @@ inputs:
     required: false
     default: ${{ github.token }}
   github-write-token:
-    description: GitHub token with Variables (read/write) and Issues (read/write) permissions for state persistence and trigger comments.
+    description: GitHub token with Variables (read/write), Issues (read/write), and Pull requests (read/write) permissions for state persistence and trigger comments (Issues alone returns 403 on PR comments).
     required: true
   event-name:
     description: GitHub event name (typically github.event_name).
@@ -261,7 +261,7 @@ runs:
             target="aarch64-unknown-linux-musl"
             ;;
           *)
-            die "unsupported runner platform for prebuilt binary; only Linux X64 and ARM64 are shipped in v0.1 (set build-from-source: 'true' to compile locally)"
+            die "unsupported runner platform for prebuilt action binary; prebuilt action selection currently supports Linux X64 and ARM64 (macOS aarch64/x86_64 tarballs are also shipped in releases — set build-from-source: 'true' to compile locally)"
             ;;
         esac
 

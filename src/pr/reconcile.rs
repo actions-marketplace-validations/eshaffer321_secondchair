@@ -239,7 +239,10 @@ async fn reconcile_one_pending(
             Some(configured) if !configured.policy().enabled => {
                 Some(EvictionReason::ProviderDisabled)
             }
-            Some(configured) if configured.policy().kind != receipt.provider_kind => {
+            Some(configured)
+                if configured.policy().kind != receipt.provider_kind
+                    || configured.policy().trigger_mode != receipt.trigger_mode =>
+            {
                 Some(EvictionReason::ProviderKindChanged)
             }
             Some(_) => None,

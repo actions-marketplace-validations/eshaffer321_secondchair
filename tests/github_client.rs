@@ -40,11 +40,10 @@ use secondchair::pr::github_var::{
 use secondchair::pr::probe_helpers::{
     RankedSignal, SignalSource, check_run_header_matches_any, check_run_signal_timestamp,
     comment_signal_timestamp, commit_status_description_matches_any,
-    commit_status_signal_timestamp, floor_second, issue_comment_first_line_matches_any,
-    matches_anchored_exact, matches_anchored_prefix, matches_check_run, matches_commit_status,
-    matches_issue_comment, matches_pull_review, parse_retry_after_from_check_run,
-    parse_retry_after_from_comment, parse_retry_after_from_commit_status, review_signal_timestamp,
-    select_winning_verdict, sort_signals,
+    commit_status_signal_timestamp, floor_second, issue_comment_matched_first_line,
+    matches_anchored_prefix, matches_check_run, matches_commit_status, matches_issue_comment,
+    matches_pull_review, parse_retry_after_from_check_run, parse_retry_after_from_commit_status,
+    review_signal_timestamp, select_winning_verdict, sort_signals,
 };
 use secondchair::pr::state::{PendingReceipt, PrState};
 use secondchair::pr::{AttemptDisposition, PrRuntime, ProbeVerdict};
@@ -2281,12 +2280,8 @@ fn probe_helpers_ignore_echoed_rate_limit_in_comment_line_5_and_output_summary()
         user: Some(actor(1, "coderabbitai[bot]", "Bot")),
         performed_via_github_app: None,
     };
-    assert!(!issue_comment_first_line_matches_any(
-        &injected_comment,
-        templates
-    ));
     assert_eq!(
-        parse_retry_after_from_comment(&injected_comment, templates),
+        issue_comment_matched_first_line(&injected_comment, templates),
         None
     );
 
@@ -2300,13 +2295,9 @@ fn probe_helpers_ignore_echoed_rate_limit_in_comment_line_5_and_output_summary()
         user: Some(actor(1, "coderabbitai[bot]", "Bot")),
         performed_via_github_app: None,
     };
-    assert!(issue_comment_first_line_matches_any(
-        &real_comment,
-        templates
-    ));
     assert_eq!(
-        parse_retry_after_from_comment(&real_comment, templates),
-        Some(Duration::from_secs(15 * 60))
+        issue_comment_matched_first_line(&real_comment, templates),
+        Some("Rate limit exceeded: please wait 15 minutes before retrying.")
     );
 
     // Quoted first line does not match anchored template.
@@ -2318,10 +2309,10 @@ fn probe_helpers_ignore_echoed_rate_limit_in_comment_line_5_and_output_summary()
         user: Some(actor(1, "coderabbitai[bot]", "Bot")),
         performed_via_github_app: None,
     };
-    assert!(!issue_comment_first_line_matches_any(
-        &quoted_comment,
-        templates
-    ));
+    assert_eq!(
+        issue_comment_matched_first_line(&quoted_comment, templates),
+        None
+    );
 
     // Echoed text in check run `output_summary` is ignored.
     let mut run = GhCheckRun {
@@ -2371,11 +2362,6 @@ fn probe_helpers_ignore_echoed_rate_limit_in_comment_line_5_and_output_summary()
     assert!(matches_anchored_prefix("rate limit: wait 1m", "rate limit"));
     assert!(!matches_anchored_prefix("rate limitation", "rate limit"));
     assert!(!matches_anchored_prefix("anything", ""));
-    assert!(matches_anchored_exact(
-        "  Review Rate Limited ",
-        "review rate limited"
-    ));
-    assert!(!matches_anchored_exact("anything", ""));
 }
 
 #[test]
@@ -2591,6 +2577,11 @@ fn duration_parser_handles_cues_compounds_rejections_and_24h_clamp() {
         ("2h", Some(7_200)),
         ("1 hr", Some(3_600)),
         ("1h 30m", Some(5_400)),
+        ("1h, 30m", Some(5_400)),
+        ("1h, 30m, 15s", Some(5_415)),
+        ("1h, 30m, 45m", Some(5_400)),
+        ("1h, 2d", Some(3_600)),
+        ("1h 30m, 2h", Some(5_400)),
         ("1h30m", Some(5_400)),
         ("1h2m3s", Some(3_723)),
         ("2 hours, 15 minutes, and 10 seconds", Some(8_110)),
@@ -2600,11 +2591,21 @@ fn duration_parser_handles_cues_compounds_rejections_and_24h_clamp() {
         ("Try again after 90 secs.", Some(90)),
         ("Paused for 3 minutes.", Some(180)),
         ("Retry in 7 minutes.", Some(420)),
+        ("10m.", Some(600)),
+        ("10m)", Some(600)),
+        ("10m—", Some(600)),
+        ("Rate limited. 5m", Some(300)),
+        // Comma-separated non-descending clauses stop cleanly before the comma.
+        ("retry in 5m, 15m rolling window", Some(300)),
+        ("wait 15m, 2h window", Some(900)),
+        ("for 1d window, wait 15 minutes", Some(900)),
+        ("for 1d, 2d, wait 15 minutes", Some(900)),
         // Cue preference over earlier unpreferred duration.
         ("Limit of 3/1h exceeded; wait 20 minutes", Some(1_200)),
         ("10m window hit; in 2m you can retry", Some(120)),
         // `retry in` preferred over earlier weaker cue.
         ("Rate limit reached for 10m, retry in 3m", Some(180)),
+        ("wait 5m, retry in 15m", Some(900)),
         ("3 requests in 1h; retry in 5m", Some(300)),
         // Clamp to 24 hours (86_400 s).
         ("wait 24 hours", Some(86_400)),
@@ -2620,8 +2621,12 @@ fn duration_parser_handles_cues_compounds_rejections_and_24h_clamp() {
         ("wait 000000000000000000000s", None),
         ("wait 0s, retry in 5m", Some(300)),
         // Duplicate units rejected as a whole compound.
+        ("1h 2h", None),
         ("wait 1h 2h", None),
         ("wait 5m 10min", None),
+        ("1h and 2h", None),
+        ("1h, and 2h", None),
+        ("1h, 30m and 45m", None),
         ("wait 1 hour and 2 hours", None),
         ("wait 1h 2m 3h", None),
         ("wait 1h 999999999999999999999999h", None),
@@ -2629,9 +2634,12 @@ fn duration_parser_handles_cues_compounds_rejections_and_24h_clamp() {
         ("no duration here", None),
         ("wait -5m", None),
         ("wait 2.5s", None),
+        (".5m", None),
+        ("wait .5m", None),
         ("v2m", None),
         ("10ms", None),
         ("10mo", None),
+        ("10mé", None),
         ("10m_ago", None),
         ("at 12:30", None),
         // Non-ASCII UTF-8 bytes handled cleanly.
@@ -2650,4 +2658,10 @@ fn duration_parser_handles_cues_compounds_rejections_and_24h_clamp() {
     let mut big = "1h 2h; ".repeat(20_000);
     big.push_str("retry in 42s");
     assert_eq!(parse_human_duration(&big), Some(Duration::from_secs(42)));
+    let mut big_comma = "1h, 2h; ".repeat(20_000);
+    big_comma.push_str("retry in 42s");
+    assert_eq!(
+        parse_human_duration(&big_comma),
+        Some(Duration::from_secs(42))
+    );
 }

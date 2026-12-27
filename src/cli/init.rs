@@ -33,10 +33,8 @@
 //!   after `sync` and surfaces any remaining findings as deduplicated warnings.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
-use std::io::{ErrorKind, Write as _};
-#[cfg(unix)]
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use clap::Args;
@@ -51,10 +49,16 @@ use crate::config::detect::{detect_native_auto_review_for_config, warning_messag
 use crate::config::{REPO_CONFIG_FILENAME, RepoConfig, RepoProviderConfig, resolve_local_profiles};
 use crate::env::EnvLookup;
 use crate::error::{ConfigError, ValidationError};
+use crate::fs_guard::{self, CreatedDirsGuard, FsGuardError, TrackedDir};
+#[cfg(unix)]
+use crate::fs_guard::{FileId, file_id};
 use crate::types::RepoSlug;
 
 /// Relative path to the generated GitHub Actions workflow.
 pub const WORKFLOW_RELATIVE_PATH: &str = ".github/workflows/secondchair.yml";
+
+/// Upper bound on an existing file snapshotted for `--force` rollback (1 MiB).
+const MAX_INIT_SNAPSHOT_BYTES: u64 = 1024 * 1024;
 
 /// Default GitHub repository referenced in generated `.github/workflows/secondchair.yml`.
 pub const DEFAULT_ACTION_REPO: &str = "eshaffer321/secondchair";
@@ -289,7 +293,7 @@ on:
   # Assumes trusted repository writers (a same-repo writer can edit this file on a branch).
   # To route EXTERNAL FORK PRs on a public repo: switch to `pull_request_target:`,
   # add a GitHub Actions event policy allowing it, set `triggers.dispatch.forks = true`,
-  # and remove the same-repo guard below (NEVER check out PR head!).
+  # and remove both same-repo guards below (NEVER check out PR head!).
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   issue_comment:
@@ -394,65 +398,16 @@ fn actions_single_quoted_json(items: &BTreeSet<String>) -> String {
     format!("'{}'", json.replace('\'', "''"))
 }
 
-#[cfg(unix)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileId {
-    dev: u64,
-    ino: u64,
-}
-
-#[cfg(unix)]
-fn file_id(meta: &fs::Metadata) -> FileId {
-    FileId {
-        dev: meta.dev(),
-        ino: meta.ino(),
-    }
-}
-
-#[cfg(not(unix))]
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileId;
-
-struct TrackedDir {
-    path: PathBuf,
-    expected_canonical: PathBuf,
-    id: Option<FileId>,
-    created: bool,
+enum CreatedTarget {
+    None,
+    #[cfg(unix)]
+    Tracked(FileId),
+    Untracked,
 }
 
 /// Runs `secondchair init` inside `repo_root` using the starter `.secondchair.toml`.
 pub fn run_init(repo_root: &Path, args: &InitArgs) -> Result<(InitReport, Vec<String>), CliError> {
     run_init_with_config(repo_root, None, args)
-}
-
-struct CreatedDirsGuard {
-    dirs: Vec<PathBuf>,
-    committed: bool,
-}
-
-impl CreatedDirsGuard {
-    fn new() -> Self {
-        Self {
-            dirs: Vec::new(),
-            committed: false,
-        }
-    }
-
-    fn push(&mut self, dir: PathBuf) {
-        self.dirs.push(dir);
-    }
-
-    fn commit(&mut self) {
-        self.committed = true;
-    }
-}
-
-impl Drop for CreatedDirsGuard {
-    fn drop(&mut self) {
-        if !self.committed {
-            cleanup_created_dirs(&self.dirs);
-        }
-    }
 }
 
 /// Runs `secondchair init` inside `repo_root`, optionally rendering the
@@ -497,7 +452,7 @@ pub(crate) fn run_init_with_context(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[cfg_attr(test, allow(clippy::too_many_arguments))]
 fn run_init_inner(
     repo_root: &Path,
     explicit_config: Option<&Path>,
@@ -592,27 +547,21 @@ fn run_init_inner(
     let mut tracked_dirs: Vec<TrackedDir> = Vec::new();
     let mut workflow_existed = false;
     if !args.no_workflow {
-        let gh_id = preflight_dir(&github_dir, &canonical_root.join(".github"))?;
-        let wf_id = preflight_dir(
+        let gh_tracked =
+            fs_guard::preflight_dir(&github_dir, &canonical_root.join(".github"), false)
+                .map_err(map_preflight_dir_error)?;
+        let wf_tracked = fs_guard::preflight_dir(
             &workflows_dir,
             &canonical_root.join(".github").join("workflows"),
-        )?;
+            false,
+        )
+        .map_err(map_preflight_dir_error)?;
         workflow_existed = preflight_target_file(&workflow_path, args.force)?;
-        if let Some(id) = gh_id {
-            tracked_dirs.push(TrackedDir {
-                path: github_dir.clone(),
-                expected_canonical: canonical_root.join(".github"),
-                id: Some(id),
-                created: false,
-            });
+        if let Some(tracked) = gh_tracked {
+            tracked_dirs.push(tracked);
         }
-        if let Some(id) = wf_id {
-            tracked_dirs.push(TrackedDir {
-                path: workflows_dir.clone(),
-                expected_canonical: canonical_root.join(".github").join("workflows"),
-                id: Some(id),
-                created: false,
-            });
+        if let Some(tracked) = wf_tracked {
+            tracked_dirs.push(tracked);
         }
     }
 
@@ -636,38 +585,43 @@ fn run_init_inner(
         ] {
             let expected_canonical = canonical_root.join(rel);
             if let Some(existing) = tracked_dirs.iter().find(|d| d.path == *dir_path) {
-                verify_tracked_dir(existing)?;
+                fs_guard::verify_tracked_dir(existing).map_err(map_verify_dir_error)?;
             } else {
-                let (id, created) = ensure_dir_no_symlink(dir_path, &expected_canonical)?;
+                let (tracked, created) = ensure_dir_no_symlink(dir_path, &expected_canonical)?;
                 if created {
                     dir_guard.push(dir_path.clone());
                 }
-                tracked_dirs.push(TrackedDir {
-                    path: dir_path.clone(),
-                    expected_canonical,
-                    id,
-                    created,
-                });
+                tracked_dirs.push(tracked);
             }
         }
     }
 
     // Stage, chmod 0o644, and sync all outputs BEFORE replacing any destination.
     let staged_config = match starter_toml {
-        Some(text) => Some(stage_temp_file(
-            &default_config_path,
-            text.as_bytes(),
-            0o644,
-        )?),
+        Some(text) => Some(
+            fs_guard::stage_temp_file(&default_config_path, text.as_bytes(), 0o644).map_err(
+                |source| CliError::InitIo {
+                    path: default_config_path.clone(),
+                    source,
+                },
+            )?,
+        ),
         None => None,
     };
 
     let staged_workflow = match workflow_yaml {
         Some(ref yaml) => {
             for dir in &tracked_dirs {
-                verify_tracked_dir(dir)?;
+                fs_guard::verify_tracked_dir(dir).map_err(map_verify_dir_error)?;
             }
-            Some(stage_temp_file(&workflow_path, yaml.as_bytes(), 0o644)?)
+            Some(
+                fs_guard::stage_temp_file(&workflow_path, yaml.as_bytes(), 0o644).map_err(
+                    |source| CliError::InitIo {
+                        path: workflow_path.clone(),
+                        source,
+                    },
+                )?,
+            )
         }
         None => None,
     };
@@ -685,7 +639,7 @@ fn run_init_inner(
     };
     let backup_workflow = if staged_workflow.is_some() && workflow_existed && sync_stage.is_some() {
         for dir in &tracked_dirs {
-            verify_tracked_dir(dir)?;
+            fs_guard::verify_tracked_dir(dir).map_err(map_verify_dir_error)?;
         }
         Some(snapshot_existing_file(&workflow_path)?)
     } else {
@@ -693,24 +647,24 @@ fn run_init_inner(
     };
 
     // Persist `.secondchair.toml` (when generated).
-    let mut created_config: Option<Option<FileId>> = None;
+    let mut created_config = CreatedTarget::None;
     if let Some(tmp) = staged_config {
-        let persisted_id = persist_staged(&default_config_path, tmp, args.force, &[])?;
+        let persisted = persist_staged(&default_config_path, tmp, args.force, &[])?;
         if !config_existed {
-            created_config = Some(persisted_id);
+            created_config = persisted;
         }
         files_written.push(REPO_CONFIG_FILENAME.to_owned());
     }
 
     // Persist `.github/workflows/secondchair.yml` (rolling back config on failure).
-    let mut created_workflow: Option<Option<FileId>> = None;
+    let mut created_workflow = CreatedTarget::None;
     if let Some(tmp) = staged_workflow {
         #[cfg(test)]
         if let Some(hook) = before_workflow_persist_hook {
             hook();
         }
-        let workflow_id = match persist_staged(&workflow_path, tmp, args.force, &tracked_dirs) {
-            Ok(id) => id,
+        let persisted = match persist_staged(&workflow_path, tmp, args.force, &tracked_dirs) {
+            Ok(target) => target,
             Err(err) => {
                 if let Err(rb) =
                     rollback_init_file(&default_config_path, backup_config, created_config, &[])
@@ -721,7 +675,7 @@ fn run_init_inner(
             }
         };
         if !workflow_existed {
-            created_workflow = Some(workflow_id);
+            created_workflow = persisted;
         }
         files_written.push(WORKFLOW_RELATIVE_PATH.to_owned());
     }
@@ -889,75 +843,45 @@ fn explicit_config_matches_workflow(
     false
 }
 
-fn preflight_dir(path: &Path, expected_canonical: &Path) -> Result<Option<FileId>, CliError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(CliError::SymlinkRefused {
-                    path: path.to_path_buf(),
-                });
-            }
-            if !meta.file_type().is_dir() {
-                return Err(CliError::OverwriteRefused {
-                    path: path.to_path_buf(),
-                });
-            }
-            let canonical = fs::canonicalize(path).map_err(|_| CliError::SymlinkRefused {
-                path: path.to_path_buf(),
-            })?;
-            if canonical != expected_canonical {
-                return Err(CliError::SymlinkRefused {
-                    path: path.to_path_buf(),
-                });
-            }
-            #[cfg(unix)]
-            return Ok(Some(file_id(&meta)));
-            #[cfg(not(unix))]
-            return Ok(Some(FileId));
+fn map_preflight_dir_error(err: FsGuardError) -> CliError {
+    match err {
+        FsGuardError::SymlinkRefused { path } | FsGuardError::NotFound { path } => {
+            CliError::SymlinkRefused { path }
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(CliError::InitIo {
-            path: path.to_path_buf(),
-            source,
-        }),
+        FsGuardError::NotDirectory { path } | FsGuardError::NotRegularFile { path } => {
+            CliError::OverwriteRefused { path }
+        }
+        FsGuardError::TooLarge { path, max_bytes } => CliError::InitIo {
+            path,
+            source: std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!("entry exceeds {max_bytes}-byte limit"),
+            ),
+        },
+        FsGuardError::Io { path, source } => CliError::InitIo { path, source },
     }
 }
 
-fn verify_tracked_dir(dir: &TrackedDir) -> Result<(), CliError> {
-    let meta = fs::symlink_metadata(&dir.path).map_err(|_| CliError::SymlinkRefused {
-        path: dir.path.clone(),
-    })?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Err(CliError::SymlinkRefused {
-            path: dir.path.clone(),
-        });
-    }
-    #[cfg(unix)]
-    if let Some(expected_id) = dir.id
-        && file_id(&meta) != expected_id
-    {
-        return Err(CliError::SymlinkRefused {
-            path: dir.path.clone(),
-        });
-    }
-    let canonical = fs::canonicalize(&dir.path).map_err(|_| CliError::SymlinkRefused {
-        path: dir.path.clone(),
-    })?;
-    if canonical != dir.expected_canonical {
-        return Err(CliError::SymlinkRefused {
-            path: dir.path.clone(),
-        });
-    }
-    let _ = dir.created;
-    Ok(())
+fn map_verify_dir_error(err: FsGuardError) -> CliError {
+    let path = match err {
+        FsGuardError::SymlinkRefused { path }
+        | FsGuardError::NotRegularFile { path }
+        | FsGuardError::NotDirectory { path }
+        | FsGuardError::TooLarge { path, .. }
+        | FsGuardError::NotFound { path }
+        | FsGuardError::Io { path, .. } => path,
+    };
+    CliError::SymlinkRefused { path }
 }
 
 fn ensure_dir_no_symlink(
     path: &Path,
     expected_canonical: &Path,
-) -> Result<(Option<FileId>, bool), CliError> {
-    if let Some(id) = preflight_dir(path, expected_canonical)? {
-        return Ok((Some(id), false));
+) -> Result<(TrackedDir, bool), CliError> {
+    if let Some(tracked) =
+        fs_guard::preflight_dir(path, expected_canonical, false).map_err(map_preflight_dir_error)?
+    {
+        return Ok((tracked, false));
     }
     let created = match fs::create_dir(path) {
         Ok(()) => true,
@@ -969,14 +893,12 @@ fn ensure_dir_no_symlink(
             });
         }
     };
-    let id = preflight_dir(path, expected_canonical)?;
-    Ok((id, created))
-}
-
-fn cleanup_created_dirs(created_dirs: &[PathBuf]) {
-    for dir in created_dirs.iter().rev() {
-        let _ = fs::remove_dir(dir);
-    }
+    let tracked = fs_guard::preflight_dir(path, expected_canonical, false)
+        .map_err(map_preflight_dir_error)?
+        .ok_or_else(|| CliError::SymlinkRefused {
+            path: path.to_path_buf(),
+        })?;
+    Ok((tracked, created))
 }
 
 /// Checks `path` with `symlink_metadata`, returning `Ok(true)` if an existing
@@ -1004,58 +926,34 @@ fn preflight_target_file(path: &Path, force: bool) -> Result<bool, CliError> {
     }
 }
 
-fn stage_temp_file(
-    path: &Path,
-    contents: &[u8],
-    _unix_mode: u32,
-) -> Result<NamedTempFile, CliError> {
-    let parent: PathBuf = path
-        .parent()
-        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-
-    let mut tmp = NamedTempFile::new_in(&parent).map_err(|source| CliError::InitIo {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    tmp.write_all(contents).map_err(|source| CliError::InitIo {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    #[cfg(unix)]
-    tmp.as_file()
-        .set_permissions(fs::Permissions::from_mode(_unix_mode))
-        .map_err(|source| CliError::InitIo {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(|source| CliError::InitIo {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    Ok(tmp)
-}
-
 fn snapshot_existing_file(path: &Path) -> Result<NamedTempFile, CliError> {
-    let meta = fs::symlink_metadata(path).map_err(|source| CliError::InitIo {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(CliError::SymlinkRefused {
-            path: path.to_path_buf(),
-        });
-    }
-    let bytes = fs::read(path).map_err(|source| CliError::InitIo {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let verified = fs_guard::read_verified_bounded(path, MAX_INIT_SNAPSHOT_BYTES).map_err(
+        |err| match err {
+            FsGuardError::SymlinkRefused { path }
+            | FsGuardError::NotRegularFile { path }
+            | FsGuardError::NotDirectory { path } => CliError::SymlinkRefused { path },
+            FsGuardError::TooLarge { path, max_bytes } => CliError::InitIo {
+                path,
+                source: std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("existing file exceeds {max_bytes}-byte snapshot limit"),
+                ),
+            },
+            FsGuardError::NotFound { path } => CliError::InitIo {
+                path,
+                source: std::io::Error::from(ErrorKind::NotFound),
+            },
+            FsGuardError::Io { path, source } => CliError::InitIo { path, source },
+        },
+    )?;
     #[cfg(unix)]
-    let mode = meta.mode() & 0o777;
+    let mode = verified.mode;
     #[cfg(not(unix))]
     let mode = 0o644;
-    stage_temp_file(path, &bytes, mode)
+    fs_guard::stage_temp_file(path, &verified.bytes, mode).map_err(|source| CliError::InitIo {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 fn persist_staged(
@@ -1063,16 +961,22 @@ fn persist_staged(
     tmp: NamedTempFile,
     force: bool,
     tracked_dirs: &[TrackedDir],
-) -> Result<Option<FileId>, CliError> {
+) -> Result<CreatedTarget, CliError> {
     for dir in tracked_dirs {
-        verify_tracked_dir(dir)?;
+        fs_guard::verify_tracked_dir(dir).map_err(map_verify_dir_error)?;
     }
     let _ = preflight_target_file(path, force)?;
 
     #[cfg(unix)]
-    let tmp_id = tmp.as_file().metadata().ok().map(|m| file_id(&m));
+    let created = tmp
+        .as_file()
+        .metadata()
+        .ok()
+        .map_or(CreatedTarget::Untracked, |m| {
+            CreatedTarget::Tracked(file_id(&m))
+        });
     #[cfg(not(unix))]
-    let tmp_id = None;
+    let created = CreatedTarget::Untracked;
 
     if force {
         tmp.persist(path).map_err(|err| CliError::InitIo {
@@ -1096,9 +1000,9 @@ fn persist_staged(
     }
 
     if let Some(parent) = path.parent() {
-        sync_parent_dir(parent);
+        fs_guard::sync_parent_dir(parent);
     }
-    Ok(tmp_id)
+    Ok(created)
 }
 
 enum RollbackFailure {
@@ -1159,48 +1063,55 @@ impl RollbackFailure {
     }
 }
 
-fn retain_backup(mut bak: NamedTempFile) -> Option<PathBuf> {
+fn retain_backup(mut bak: NamedTempFile) -> PathBuf {
     bak.disable_cleanup(true);
-    Some(match bak.keep() {
+    match bak.keep() {
         Ok((_, p)) => p,
         Err(keep_err) => keep_err.file.path().to_path_buf(),
-    })
+    }
 }
 
 fn rollback_init_file(
     path: &Path,
     backup: Option<NamedTempFile>,
-    created: Option<Option<FileId>>,
+    created: CreatedTarget,
     tracked_dirs: &[TrackedDir],
 ) -> Result<(), RollbackFailure> {
     let dir_err = tracked_dirs
         .iter()
-        .find_map(|dir| verify_tracked_dir(dir).err());
+        .find_map(|dir| fs_guard::verify_tracked_dir(dir).err());
     if let Some(bak) = backup {
         if let Some(err) = dir_err {
             return Err(RollbackFailure::RestoreFailed {
                 path: path.to_path_buf(),
                 error: std::io::Error::other(err.to_string()),
-                backup_path: retain_backup(bak),
+                backup_path: Some(retain_backup(bak)),
+            });
+        }
+        if let Err(err) = preflight_target_file(path, true) {
+            return Err(RollbackFailure::RestoreFailed {
+                path: path.to_path_buf(),
+                error: std::io::Error::other(err.to_string()),
+                backup_path: Some(retain_backup(bak)),
             });
         }
         return match bak.persist(path) {
             Ok(_) => {
                 if let Some(parent) = path.parent() {
-                    sync_parent_dir(parent);
+                    fs_guard::sync_parent_dir(parent);
                 }
                 Ok(())
             }
             Err(persist_err) => Err(RollbackFailure::RestoreFailed {
                 path: path.to_path_buf(),
                 error: persist_err.error,
-                backup_path: retain_backup(persist_err.file),
+                backup_path: Some(retain_backup(persist_err.file)),
             }),
         };
     }
-    let Some(created_id) = created else {
+    if matches!(created, CreatedTarget::None) {
         return Ok(());
-    };
+    }
     if let Some(err) = dir_err {
         return Err(RollbackFailure::Partial {
             path: path.to_path_buf(),
@@ -1208,7 +1119,7 @@ fn rollback_init_file(
         });
     }
     #[cfg(unix)]
-    if let Some(id) = created_id {
+    if let CreatedTarget::Tracked(id) = created {
         return match remove_file_if_id_matches(path, id) {
             Ok(RemovedOrMissing::Removed | RemovedOrMissing::Missing) => Ok(()),
             Ok(RemovedOrMissing::Replaced) => Err(RollbackFailure::Partial {
@@ -1223,7 +1134,6 @@ fn rollback_init_file(
             }),
         };
     }
-    let _ = created_id;
     Err(RollbackFailure::Partial {
         path: path.to_path_buf(),
         detail: None,
@@ -1272,18 +1182,11 @@ fn remove_file_if_id_matches(
     Ok(RemovedOrMissing::Removed)
 }
 
-#[cfg(unix)]
-fn sync_parent_dir(dir: &Path) {
-    if let Ok(handle) = File::open(dir) {
-        let _ = handle.sync_all();
-    }
-}
-
-#[cfg(not(unix))]
-fn sync_parent_dir(_dir: &Path) {}
-
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
     use tempfile::tempdir;
 
     use super::*;
@@ -2191,5 +2094,84 @@ app_slug = "my-cr"
         assert!(!bad_dir.path().join(".github").exists());
         assert!(is_valid_action_ref("v0.1.0-alpha.3"));
         assert!(is_valid_action_ref(sha));
+    }
+
+    #[test]
+    fn snapshot_existing_file_rejects_oversized_and_preserves_mode() {
+        let dir = tempdir().unwrap();
+        let oversized = dir.path().join("oversized.toml");
+        let max_len = usize::try_from(MAX_INIT_SNAPSHOT_BYTES).unwrap();
+        fs::write(&oversized, vec![b'x'; max_len + 1]).unwrap();
+        let err = snapshot_existing_file(&oversized).unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert!(matches!(
+            err,
+            CliError::InitIo { ref source, .. } if source.kind() == ErrorKind::InvalidData
+        ));
+
+        let regular = dir.path().join("existing.toml");
+        fs::write(&regular, b"orig-content").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&regular, fs::Permissions::from_mode(0o600)).unwrap();
+        let snap = snapshot_existing_file(&regular).unwrap();
+        assert_eq!(fs::read(snap.path()).unwrap(), b"orig-content");
+        #[cfg(unix)]
+        assert_eq!(
+            snap.as_file().metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_existing_file_rejects_non_regular_and_rollback_refuses_symlink() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+
+        // FIFO must fail immediately with exit 3 (`SymlinkRefused`) without blocking.
+        let fifo = dir.path().join("pipe.toml");
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success(), "mkfifo failed");
+        let fifo_err = snapshot_existing_file(&fifo).unwrap_err();
+        assert_eq!(fifo_err.exit_code(), 3);
+        assert!(matches!(fifo_err, CliError::SymlinkRefused { .. }));
+
+        // Directory also fails with exit 3 (`SymlinkRefused`).
+        let sub = dir.path().join("dir.toml");
+        fs::create_dir(&sub).unwrap();
+        let dir_err = snapshot_existing_file(&sub).unwrap_err();
+        assert_eq!(dir_err.exit_code(), 3);
+        assert!(matches!(dir_err, CliError::SymlinkRefused { .. }));
+
+        // Symlink placed at target path before rollback must NOT be silently replaced,
+        // and the backup file must be retained on disk with original contents.
+        let victim = outside.path().join("victim.toml");
+        fs::write(&victim, "victim-untouched").unwrap();
+        let target = dir.path().join(REPO_CONFIG_FILENAME);
+        let backup = fs_guard::stage_temp_file(&target, b"orig-backup", 0o644).unwrap();
+        symlink(&victim, &target).unwrap();
+
+        let Err(err) = rollback_init_file(&target, Some(backup), CreatedTarget::None, &[]) else {
+            panic!("rollback must refuse to overwrite a symlink");
+        };
+        let RollbackFailure::RestoreFailed {
+            backup_path: Some(retained_path),
+            ..
+        } = err
+        else {
+            panic!("expected RestoreFailed with retained backup_path");
+        };
+        assert!(
+            fs::symlink_metadata(&target)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "victim-untouched");
+        assert_eq!(fs::read_to_string(&retained_path).unwrap(), "orig-backup");
+        let _ = fs::remove_file(&retained_path);
     }
 }

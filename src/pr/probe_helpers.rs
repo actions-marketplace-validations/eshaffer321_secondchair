@@ -395,14 +395,6 @@ pub fn first_non_empty_line(text: &str) -> Option<&str> {
     text.lines().map(str::trim).find(|line| !line.is_empty())
 }
 
-/// Returns `true` when trimmed `text` equals trimmed `expected` (ASCII
-/// case-insensitive). Empty `expected` never matches.
-#[must_use]
-pub fn matches_anchored_exact(text: &str, expected: &str) -> bool {
-    let pat = expected.trim();
-    !pat.is_empty() && text.trim().eq_ignore_ascii_case(pat)
-}
-
 /// Returns `true` when trimmed `text` starts with trimmed `prefix` (ASCII
 /// case-insensitive).
 ///
@@ -474,13 +466,6 @@ pub fn issue_comment_matched_first_line<'a>(
     matches_any_anchored_prefix(line, prefixes).then_some(line)
 }
 
-/// Returns `true` if the first non-empty line of `comment.body` matches any
-/// anchored prefix in `prefixes`. Never inspects later lines.
-#[must_use]
-pub fn issue_comment_first_line_matches_any(comment: &GhIssueComment, prefixes: &[&str]) -> bool {
-    issue_comment_matched_first_line(comment, prefixes).is_some()
-}
-
 /// Inspects **only** `status.description` against anchored `prefixes`, returning
 /// the trimmed description when it matches.
 #[must_use]
@@ -497,18 +482,6 @@ pub fn commit_status_matched_description<'a>(
 #[must_use]
 pub fn commit_status_description_matches_any(status: &GhCommitStatus, prefixes: &[&str]) -> bool {
     commit_status_matched_description(status, prefixes).is_some()
-}
-
-/// Parses a clamped `retry_after` duration from the first non-empty line of
-/// `comment.body`, **only** when that line matches an anchored template in
-/// `prefixes` (`04 §1.2`–`§1.3`).
-#[must_use]
-pub fn parse_retry_after_from_comment(
-    comment: &GhIssueComment,
-    prefixes: &[&str],
-) -> Option<Duration> {
-    let line = issue_comment_matched_first_line(comment, prefixes)?;
-    parse_human_duration(line)
 }
 
 /// Parses a clamped `retry_after` duration from `run.name` or

@@ -27,6 +27,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::compiler::VendorConfigKind;
 use crate::env::EnvLookup;
 use crate::error::{ConfigError, ValidationError};
+use crate::fs_guard::{self, FsGuardError};
 use crate::github::client::{
     DEFAULT_GITHUB_API_BASE_URL, DEFAULT_GITHUB_API_VERSION, DEFAULT_MAX_GITHUB_PAGES,
     GitHubClientConfig, ValidatedGitHubClientConfig, parse_base_url, redact_url_for_debug,
@@ -79,6 +80,9 @@ pub const SUPPORTED_CODERABBIT_SCHEMA_VERSIONS_LABEL: &str = "2 or 3";
 
 /// Default filename for repository-scoped configuration.
 pub const REPO_CONFIG_FILENAME: &str = ".secondchair.toml";
+
+/// Upper bound on repository configuration file size read by [`RepoConfig::load`] (1 MiB).
+pub const MAX_REPO_CONFIG_BYTES: u64 = 1024 * 1024;
 
 /// Default fallback cooldown duration in minutes when a vendor omits retry timing.
 pub const DEFAULT_COOLDOWN_MINUTES_FALLBACK: u64 = 60;
@@ -755,18 +759,41 @@ impl RepoConfig {
 
     /// Reads, parses, and validates a [`RepoConfig`] from disk with sanitized errors.
     ///
-    /// Refuses symlinks (including dangling symlinks) with
-    /// [`ConfigError::SymlinkRefused`] so a repository cannot point
-    /// `.secondchair.toml` at an arbitrary file outside the checkout.
+    /// Refuses symlinks (including dangling symlinks and TOCTOU swaps) with
+    /// [`ConfigError::SymlinkRefused`], rejects non-regular files (such as
+    /// FIFOs and directories) without blocking, and caps reads at
+    /// [`MAX_REPO_CONFIG_BYTES`] (1 MiB) before UTF-8/TOML parsing.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
-        let path = path.as_ref();
-        let meta = fs::symlink_metadata(path).map_err(|source| map_io_error(path, source))?;
-        if meta.file_type().is_symlink() {
-            return Err(ConfigError::SymlinkRefused {
-                path: path.to_path_buf(),
-            });
+        Self::load_inner(
+            path.as_ref(),
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn load_inner(
+        path: &Path,
+        #[cfg(test)] before_open_hook: Option<&dyn Fn()>,
+    ) -> Result<Self, ConfigError> {
+        #[cfg(test)]
+        let verified = match before_open_hook {
+            Some(hook) => {
+                fs_guard::read_verified_bounded_with_hook(path, MAX_REPO_CONFIG_BYTES, hook)
+            }
+            None => fs_guard::read_verified_bounded(path, MAX_REPO_CONFIG_BYTES),
         }
-        let raw_text = read_config_file(path)?;
+        .map_err(map_fs_guard_error)?;
+        #[cfg(not(test))]
+        let verified = fs_guard::read_verified_bounded(path, MAX_REPO_CONFIG_BYTES)
+            .map_err(map_fs_guard_error)?;
+
+        let raw_text = String::from_utf8(verified.bytes).map_err(|_| ConfigError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                ErrorKind::InvalidData,
+                "repository configuration file is not valid UTF-8",
+            ),
+        })?;
         let raw: RawRepoConfig = toml::from_str(&raw_text).map_err(|err| {
             ConfigError::from_toml_error(Some(path.to_path_buf()), &raw_text, &err)
         })?;
@@ -2918,6 +2945,30 @@ fn map_io_error(path: &Path, source: std::io::Error) -> ConfigError {
     }
 }
 
+fn map_fs_guard_error(err: FsGuardError) -> ConfigError {
+    match err {
+        FsGuardError::NotFound { path } => ConfigError::NotFound { path },
+        FsGuardError::SymlinkRefused { path } => ConfigError::SymlinkRefused { path },
+        FsGuardError::NotRegularFile { path } | FsGuardError::NotDirectory { path } => {
+            ConfigError::Io {
+                path,
+                source: std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "repository configuration path must refer to a regular file",
+                ),
+            }
+        }
+        FsGuardError::TooLarge { path, max_bytes } => ConfigError::Io {
+            path,
+            source: std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!("repository configuration file exceeds {max_bytes}-byte size limit"),
+            ),
+        },
+        FsGuardError::Io { path, source } => map_io_error(&path, source),
+    }
+}
+
 fn default_coderabbit_argv() -> Vec<String> {
     DEFAULT_CODERABBIT_ARGV
         .iter()
@@ -3729,6 +3780,80 @@ hourly_cap = 0
         let user_link = outside.path().join("config.toml");
         symlink(&dotfiles_cfg, &user_link).unwrap();
         assert!(UserConfig::load(&user_link).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_config_rejects_fifo_non_regular_and_toctou_swaps() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let outside = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+
+        // FIFO must fail immediately without blocking.
+        let fifo = repo.path().join("pipe.toml");
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success(), "mkfifo failed");
+        let fifo_err = RepoConfig::load(&fifo).unwrap_err();
+        assert_eq!(fifo_err.exit_code(), 2);
+        assert!(matches!(
+            fifo_err,
+            ConfigError::Io { ref source, .. } if source.kind() == ErrorKind::InvalidData
+        ));
+
+        // Directory is not a regular file.
+        let sub = repo.path().join("dir.toml");
+        fs::create_dir(&sub).unwrap();
+        let dir_err = RepoConfig::load(&sub).unwrap_err();
+        assert_eq!(dir_err.exit_code(), 2);
+        assert!(matches!(
+            dir_err,
+            ConfigError::Io { ref source, .. } if source.kind() == ErrorKind::InvalidData
+        ));
+
+        // TOCTOU swap to a symlink pointing to another regular file.
+        let victim = outside.path().join("victim.toml");
+        fs::write(&victim, "schema_version = 1\n").unwrap();
+        let swapped = repo.path().join("swapped.toml");
+        fs::write(&swapped, "schema_version = 1\n").unwrap();
+        let swap_hook = || {
+            fs::remove_file(&swapped).unwrap();
+            symlink(&victim, &swapped).unwrap();
+        };
+        let swap_err = RepoConfig::load_inner(&swapped, Some(&swap_hook)).unwrap_err();
+        assert_eq!(swap_err.exit_code(), 2);
+        assert!(matches!(swap_err, ConfigError::SymlinkRefused { .. }));
+
+        // TOCTOU swap to a dangling symlink must return `SymlinkRefused`, not `NotFound`.
+        let dangling_swap = repo.path().join("dangling-swap.toml");
+        fs::write(&dangling_swap, "schema_version = 1\n").unwrap();
+        let dangling_target = outside.path().join("missing.toml");
+        let dangling_hook = || {
+            fs::remove_file(&dangling_swap).unwrap();
+            symlink(&dangling_target, &dangling_swap).unwrap();
+        };
+        let dangling_err =
+            RepoConfig::load_inner(&dangling_swap, Some(&dangling_hook)).unwrap_err();
+        assert_eq!(dangling_err.exit_code(), 2);
+        assert!(matches!(dangling_err, ConfigError::SymlinkRefused { .. }));
+    }
+
+    #[test]
+    fn repo_config_rejects_oversized_file() {
+        let dir = tempdir().unwrap();
+        let oversized = dir.path().join(REPO_CONFIG_FILENAME);
+        let max_len = usize::try_from(MAX_REPO_CONFIG_BYTES).unwrap();
+        let mut content = b"schema_version = 1\n# ".to_vec();
+        content.resize(max_len + 1, b'a');
+        fs::write(&oversized, content).unwrap();
+
+        let err = RepoConfig::load(&oversized).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(matches!(
+            err,
+            ConfigError::Io { ref source, .. } if source.kind() == ErrorKind::InvalidData
+        ));
     }
 
     #[cfg(not(windows))]

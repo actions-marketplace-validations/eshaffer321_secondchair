@@ -732,6 +732,11 @@ fn transitions_and_runtime_never_leak_secrets_into_state_or_debug() {
         );
         if let ReconcileSettlement::Resolved { disposition, .. } = &rec.outcome.settlement {
             assert_eq!(disposition, &disp.sanitized());
+        } else {
+            panic!(
+                "expected Resolved settlement, got {:?}",
+                rec.outcome.settlement
+            );
         }
     }
     let raw_amb = TriggerResult::Ambiguous {
