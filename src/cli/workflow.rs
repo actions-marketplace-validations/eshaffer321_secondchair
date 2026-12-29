@@ -44,7 +44,7 @@ pub const DEFAULT_CHECKOUT_TAG_COMMENT: &str = "Node 24; pin to full commit SHA 
 pub const DEFAULT_ACTION_TAG_COMMENT: &str = "pin to full commit SHA in production";
 
 /// Legacy alpha.1/alpha.2 placeholder action repo upgraded to [`DEFAULT_ACTION_REPO`].
-const LEGACY_PLACEHOLDER_ACTION_REPO: &str = "<owner>/secondchair";
+pub(crate) const LEGACY_PLACEHOLDER_ACTION_REPO: &str = "<owner>/secondchair";
 
 /// Managed `actions/checkout` `with.ref` expression (never checks out PR head).
 const MANAGED_CHECKOUT_REF: &str = "${{ github.event.repository.default_branch }}";
@@ -256,10 +256,188 @@ pub fn is_commit_sha(raw: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Parsed `vX.Y.Z[-prerelease]` tag supporting SemVer 2.0.0 comparison without
+/// external crates or fixed-width integer limits (matching `action.yml`'s `tag_re`).
+#[derive(Debug, Clone)]
+pub(crate) struct SemVerTag {
+    pub(crate) major: String,
+    pub(crate) minor: String,
+    pub(crate) patch: String,
+    pub(crate) prerelease: Option<String>,
+    pub(crate) raw: String,
+}
+
+impl PartialEq for SemVerTag {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for SemVerTag {}
+
+/// Compares two non-empty ASCII digit strings numerically without fixed-width limits.
+fn compare_ascii_uint(a: &str, b: &str) -> std::cmp::Ordering {
+    let a_norm = a.trim_start_matches('0');
+    let b_norm = b.trim_start_matches('0');
+    a_norm
+        .len()
+        .cmp(&b_norm.len())
+        .then_with(|| a_norm.cmp(b_norm))
+}
+
+impl Ord for SemVerTag {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        compare_ascii_uint(&self.major, &other.major)
+            .then_with(|| compare_ascii_uint(&self.minor, &other.minor))
+            .then_with(|| compare_ascii_uint(&self.patch, &other.patch))
+            .then_with(|| match (&self.prerelease, &other.prerelease) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => compare_prerelease(a, b),
+            })
+    }
+}
+
+impl PartialOrd for SemVerTag {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut a_parts = a.split('.');
+    let mut b_parts = b.split('.');
+    loop {
+        match (a_parts.next(), b_parts.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(ai), Some(bi)) => {
+                let a_num = !ai.is_empty() && ai.bytes().all(|b| b.is_ascii_digit());
+                let b_num = !bi.is_empty() && bi.bytes().all(|b| b.is_ascii_digit());
+                let ord = match (a_num, b_num) {
+                    (true, true) => compare_ascii_uint(ai, bi),
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (false, false) => ai.cmp(bi),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+/// Parses a `vX.Y.Z` (with optional `-prerelease`) Git tag per `action.yml`'s
+/// `tag_re` contract.
+#[must_use]
+pub(crate) fn parse_semver_tag(raw: &str) -> Option<SemVerTag> {
+    let rest = raw.strip_prefix('v')?;
+    let (core, pre) = match rest.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (rest, None),
+    };
+    let mut parts = core.split('.');
+    let major_s = parts.next()?;
+    let minor_s = parts.next()?;
+    let patch_s = parts.next()?;
+    if parts.next().is_some()
+        || [major_s, minor_s, patch_s]
+            .iter()
+            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    if let Some(prerelease) = pre
+        && !prerelease.split('.').all(|ident| {
+            !ident.is_empty()
+                && ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return None;
+    }
+    Some(SemVerTag {
+        major: major_s.to_owned(),
+        minor: minor_s.to_owned(),
+        patch: patch_s.to_owned(),
+        prerelease: pre.map(str::to_owned),
+        raw: raw.to_owned(),
+    })
+}
+
+/// Extracts the first valid `vX.Y.Z[-prerelease]` tag token from a `uses:`
+/// trailing inline comment (e.g. `# v0.3.0`), returning `None` if no valid
+/// SemVer tag is present.
+#[must_use]
+pub(crate) fn extract_semver_tag_from_comment(comment: &str) -> Option<SemVerTag> {
+    comment.split_ascii_whitespace().find_map(|tok| {
+        let trimmed = tok.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';' | ':' | '.'));
+        parse_semver_tag(trimmed)
+    })
+}
+
+/// Matches `action.yml`'s `sha_re` and `tag_re` contracts so `init` never emits
+/// a ref that `action.yml` refuses at runtime (also reused by `doctor`).
+#[must_use]
+pub(crate) fn is_valid_action_ref(raw: &str) -> bool {
+    is_commit_sha(raw) || parse_semver_tag(raw).is_some()
+}
+
+/// Returns `true` when `raw` is a safe `actions/checkout` ref suitable for
+/// echoing in diagnostics (a full commit SHA, a SemVer tag `vX.Y.Z[-pre]`, or
+/// a major/minor tag like `v4` / `v6` / `v6.1`).
+#[must_use]
+pub(crate) fn is_safe_checkout_ref(raw: &str) -> bool {
+    if is_valid_action_ref(raw) {
+        return true;
+    }
+    let Some(rest) = raw.strip_prefix('v') else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    match (parts.next(), parts.next()) {
+        (None, None) => true,
+        (Some(second), None) => !second.is_empty() && second.bytes().all(|b| b.is_ascii_digit()),
+        _ => false,
+    }
+}
+
 /// Extracts all lint warning/error messages from `findings`.
 #[must_use]
 pub fn lint_messages(findings: &[WorkflowLintFinding]) -> Vec<String> {
     findings.iter().map(|f| f.message.clone()).collect()
+}
+
+/// Standalone Non-Goal #8 fork-checkout check (`pull_request_target` paired
+/// with PR-head checkout in `actions/checkout`), usable even when
+/// `.secondchair.toml` is absent or invalid.
+#[must_use]
+pub fn lint_workflow_fork_checkout(workflow: &ScannedWorkflow) -> Option<WorkflowLintFinding> {
+    let has_prt = workflow.on_events.contains("pull_request_target");
+    if has_prt && workflow_has_pr_head_checkout(workflow) {
+        Some(WorkflowLintFinding {
+            path: WORKFLOW_RELATIVE_PATH.to_owned(),
+            severity: WorkflowLintSeverity::Error,
+            kind: WorkflowLintKind::PullRequestTargetChecksOutPrHead,
+            message: format!(
+                "UNSAFE FORK CHECKOUT (Non-Goal #8): `{WORKFLOW_RELATIVE_PATH}` triggers on `pull_request_target` and checks out PR head (`head.sha` / `head.ref`) in `actions/checkout`; pin `ref: {MANAGED_CHECKOUT_REF}` instead"
+            ),
+        })
+    } else {
+        None
+    }
 }
 
 /// Shared fork-safety and trigger-mode lint across `.github/workflows/secondchair.yml`
@@ -280,15 +458,8 @@ pub fn lint_workflow_and_config(
     let has_pr = workflow.on_events.contains("pull_request");
     let has_prt = workflow.on_events.contains("pull_request_target");
 
-    if has_prt && workflow_has_pr_head_checkout(workflow) {
-        findings.push(WorkflowLintFinding {
-            path: WORKFLOW_RELATIVE_PATH.to_owned(),
-            severity: WorkflowLintSeverity::Error,
-            kind: WorkflowLintKind::PullRequestTargetChecksOutPrHead,
-            message: format!(
-                "UNSAFE FORK CHECKOUT (Non-Goal #8): `{WORKFLOW_RELATIVE_PATH}` triggers on `pull_request_target` and checks out PR head (`head.sha` / `head.ref`) in `actions/checkout`; pin `ref: {MANAGED_CHECKOUT_REF}` instead"
-            ),
-        });
+    if let Some(err_finding) = lint_workflow_fork_checkout(workflow) {
+        findings.push(err_finding);
     }
 
     if config.triggers.dispatch.forks && has_pr && !has_prt {
@@ -338,7 +509,7 @@ fn workflow_has_pr_head_checkout(workflow: &ScannedWorkflow) -> bool {
     false
 }
 
-fn is_checkout_action(target: &str) -> bool {
+pub(crate) fn is_checkout_action(target: &str) -> bool {
     target.eq_ignore_ascii_case(DEFAULT_CHECKOUT_ACTION)
         || target
             .get(..DEFAULT_CHECKOUT_ACTION.len() + 1)
@@ -2216,7 +2387,11 @@ fn parse_uses_value(raw_rhs: &str) -> Result<ScannedUses, WorkflowScanError> {
     let (val_part, raw_comment) = split_yaml_value_and_comment(raw_rhs);
     validate_yaml_value(val_part)?;
     let spec = unquote_yaml_scalar(val_part);
-    if spec.is_empty() || spec.chars().any(char::is_whitespace) {
+    if spec.is_empty()
+        || spec.chars().any(|ch| {
+            ch.is_whitespace() || ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}')
+        })
+    {
         return Err(WorkflowScanError::UnsupportedYamlSyntax(
             "invalid `uses:` action specification",
         ));

@@ -22,6 +22,13 @@ Use `secondchair` with `--json` for structured output (logs stay on `stderr`; st
   ```bash
   secondchair status --repo <owner/repo> --json
   ```
+- **Run read-only health check (local, repo, and optional remote GitHub):**
+  ```bash
+  secondchair doctor --json
+  secondchair doctor --skip-versions --json
+  secondchair doctor --repo <owner/repo> --pr <N> --json
+  ```
+  Read-only (`secondchair doctor` itself performs zero writes; default `--version` probes invoke trusted configured executables, so pass `--skip-versions` to spawn zero subprocesses). Verifies user config permissions (`0600` recommended; symlinked dotfiles allowed), profile executables on `PATH`, `api_key_env_set` (`true`/`false` when `api_key_env` is configured, omitted otherwise), local state & non-blocking `try_lock` health, `.secondchair.toml`, `sync --check` (incl. obsolete entries), native auto-review findings, workflow pins/template/fork-safety lint, and optional `GET`-only GitHub endpoint/scope hints + `SECONDCHAIR_STATE` budget-tier checks. Exits `0` when clean or warnings-only, `1` if any check fails.
 - **Check vendor config drift (no writes):**
   ```bash
   secondchair sync --check --json
@@ -32,8 +39,8 @@ Use `secondchair` with `--json` for structured output (logs stay on `stderr`; st
 
 | Code | Meaning | Action |
 | :---: | :--- | :--- |
-| `0` | Success | Read `data` and address any review findings. |
-| `1` | Runtime / I/O / state conflict | Report `error.message` and stop. |
+| `0` | Success (incl. clean or warning-only `doctor`) | Read `data` and address any review findings or warnings. |
+| `1` | Runtime / I/O / state conflict / `doctor` failure | Report `error.message` (or failed `doctor` checks in `data.checks`) and stop. |
 | `2` | Usage/config error or `--gate` failure | Fix the code (if gate failure) or report config error. |
 | `3` | Overwrite or symlink refusal (`run`/`init`/`sync`) | Do **not** retry with `--force` without asking the user. |
 | `4` | Sync drift (`sync --check`) | Report drifted files; run `sync --dry-run` or ask before applying. |

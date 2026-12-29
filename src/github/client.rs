@@ -74,6 +74,8 @@ const MAX_SAME_HOST_REDIRECTS: usize = 5;
 const MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 const HINT_FORBIDDEN_DEFAULT: &str = "missing required repository or token permissions";
+const HINT_FORBIDDEN_PULLS_READ: &str =
+    "token lacks `Pull requests: read` repository permission (or repository access)";
 const HINT_FORBIDDEN_USER: &str = "authenticated user endpoint is not available for GitHub App installation tokens; configure routing.trusted_marker_authors";
 const HINT_FORBIDDEN_VARIABLES: &str =
     "token lacks `Actions variables` repository permission (read and write)";
@@ -268,6 +270,15 @@ impl ValidatedGitHubClientConfig {
     #[must_use]
     pub const fn max_pages(&self) -> usize {
         self.max_pages
+    }
+
+    /// Returns a clone capped at `max_pages` (clamped to `1..=50`), used by
+    /// lightweight read-only probes such as `secondchair doctor`.
+    #[must_use]
+    pub(crate) fn with_max_pages(&self, max_pages: usize) -> Self {
+        let mut cloned = self.clone();
+        cloned.max_pages = max_pages.clamp(MIN_MAX_GITHUB_PAGES, MAX_MAX_GITHUB_PAGES);
+        cloned
     }
 }
 
@@ -972,6 +983,35 @@ impl GitHubReadHttpClient {
             core: GitHubHttpCore::new(config, token)?,
         })
     }
+
+    /// Strictly read-only, single-page probe fetching at most 1 pull request
+    /// (`GET /repos/{owner}/{repo}/pulls?state=all&per_page=1`) to check PR
+    /// read endpoint reachability (surfacing `403` `Pull requests: read` hints
+    /// on private repos, though public repos allow unauthenticated reads) and
+    /// discover a commit SHA for optional Checks API read probing without
+    /// requiring `--pr`.
+    pub(crate) async fn probe_latest_pull_request(
+        &self,
+        repo: &RepoSlug,
+    ) -> Result<Option<GhPullRequest>, GitHubError> {
+        let url = self
+            .core
+            .endpoint_url(&["repos", repo.owner(), repo.name(), "pulls"])?;
+        let query = [("state", "all"), ("per_page", "1")];
+        let (items, _, _) = self
+            .core
+            .get_json::<Vec<WirePullRequest>>(
+                url,
+                &query,
+                HINT_FORBIDDEN_PULLS_READ,
+                "probe_latest_pull_request",
+            )
+            .await?;
+        match items.into_iter().next() {
+            Some(wire) => Ok(Some(wire.into_normalized()?)),
+            None => Ok(None),
+        }
+    }
 }
 
 #[async_trait]
@@ -987,7 +1027,7 @@ impl GitHubReadClient for GitHubReadHttpClient {
                 .endpoint_url(&["repos", repo.owner(), repo.name(), "pulls", &pr_str])?;
         let (wire, _, _) = self
             .core
-            .get_json::<WirePullRequest>(url, &[], HINT_FORBIDDEN_DEFAULT, "get_pull_request")
+            .get_json::<WirePullRequest>(url, &[], HINT_FORBIDDEN_PULLS_READ, "get_pull_request")
             .await?;
         let pr = wire.into_normalized()?;
         if pr.number != pr_number {
@@ -1173,6 +1213,34 @@ impl GitHubWriteHttpClient {
         Ok(Self {
             core: GitHubHttpCore::new(config, token)?,
         })
+    }
+
+    /// Strictly read-only, single-page collection probe
+    /// (`GET /repos/{owner}/{repo}/actions/variables?per_page=1`) used to
+    /// distinguish an absent variable from missing repository or
+    /// `Actions variables` access when `GET .../variables/{name}` returns 404.
+    pub(crate) async fn probe_actions_variables_access(
+        &self,
+        repo: &RepoSlug,
+    ) -> Result<(), GitHubError> {
+        let url = self.core.endpoint_url(&[
+            "repos",
+            repo.owner(),
+            repo.name(),
+            "actions",
+            "variables",
+        ])?;
+        let query = [("per_page", "1")];
+        let (_wire, _, _) = self
+            .core
+            .get_json::<WireActionsVariableList>(
+                url,
+                &query,
+                HINT_FORBIDDEN_VARIABLES,
+                "probe_actions_variables_access",
+            )
+            .await?;
+        Ok(())
     }
 }
 
@@ -1641,6 +1709,13 @@ fn parse_wire_sha(raw: &str) -> Result<CommitSha, GitHubError> {
 }
 
 // --- Private wire DTOs for GitHub REST JSON ---
+
+#[derive(Deserialize)]
+struct WireActionsVariableList {
+    #[serde(default)]
+    #[allow(dead_code)]
+    total_count: Option<u64>,
+}
 
 #[derive(Deserialize)]
 struct WireAuthenticatedUser {
