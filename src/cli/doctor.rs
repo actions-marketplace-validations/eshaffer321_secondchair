@@ -1111,6 +1111,7 @@ async fn inspect_local_profiles(
         instructions: Vec::new(),
         prepend_coderabbit_yaml: false,
         greptile_instructions: None,
+        review_ignore: Vec::new(),
     };
 
     let mut reports = Vec::with_capacity(user.profiles.len());
