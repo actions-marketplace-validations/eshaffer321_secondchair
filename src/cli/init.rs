@@ -40,9 +40,17 @@ use std::path::{Path, PathBuf};
 use clap::Args;
 use tempfile::NamedTempFile;
 
-use crate::cli::output::InitReport;
+use crate::cli::output::{InitMode, InitReport};
+use crate::cli::workflow::{
+    DEFAULT_ACTION_TAG_COMMENT, DEFAULT_CHECKOUT_ACTION, DEFAULT_CHECKOUT_REF,
+    DEFAULT_CHECKOUT_TAG_COMMENT, DEFAULT_WORKFLOW_CRON, ManagedWorkflowState,
+    WORKFLOW_TEMPLATE_HEADER, WORKFLOW_TEMPLATE_VERSION, WorkflowLintSeverity, WorkflowTriggerMode,
+    is_commit_sha, lint_messages, lint_workflow_and_config, resolve_preserved_action_uses,
+    resolve_preserved_checkout_uses, scan_workflow, validate_managed_workflow,
+};
 use crate::cli::{CliError, load_optional_user_config};
 use crate::clock::{Clock, SystemClock};
+use crate::compiler::emitters::unified_diff;
 use crate::compiler::lockfile::{SYNC_LOCK_RELATIVE_PATH, preflight_apply_targets};
 use crate::compiler::{SyncApplyOptions, SyncPlan, apply_sync_tracking, plan_sync};
 use crate::config::detect::{detect_native_auto_review_for_config, warning_messages};
@@ -70,25 +78,62 @@ pub const DEFAULT_ACTION_REF: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 /// Warning reminding operators to pin action references to full commit SHAs.
 #[must_use]
 pub fn workflow_pin_warning(action_repo: &str, action_ref: &str) -> String {
-    if is_commit_sha(action_ref) {
-        "replace `actions/checkout@v6` in `.github/workflows/secondchair.yml` with a full commit SHA before enabling in production".to_owned()
-    } else {
-        format!(
-            "replace `{action_repo}@{action_ref}` and `actions/checkout@v6` in `.github/workflows/secondchair.yml` with full commit SHAs before enabling in production"
-        )
+    workflow_pin_warning_for_pins(DEFAULT_CHECKOUT_REF, action_repo, action_ref)
+        .expect("default checkout tag always produces a pin warning")
+}
+
+/// Optional warning reminding operators to pin any unpinned `uses:` tag
+/// references (`actions/checkout` and/or `secondchair`) to full commit SHAs.
+/// Returns `None` when both references are already pinned to full commit SHAs.
+#[must_use]
+pub fn workflow_pin_warning_for_pins(
+    checkout_ref: &str,
+    action_repo: &str,
+    action_ref: &str,
+) -> Option<String> {
+    let checkout_pinned = is_commit_sha(checkout_ref);
+    let action_pinned = is_commit_sha(action_ref);
+    match (checkout_pinned, action_pinned) {
+        (true, true) => None,
+        (false, true) => Some(format!(
+            "replace `{DEFAULT_CHECKOUT_ACTION}@{checkout_ref}` in `{WORKFLOW_RELATIVE_PATH}` with a full commit SHA before enabling in production"
+        )),
+        (true, false) => Some(format!(
+            "replace `{action_repo}@{action_ref}` in `{WORKFLOW_RELATIVE_PATH}` with a full commit SHA before enabling in production"
+        )),
+        (false, false) => Some(format!(
+            "replace `{action_repo}@{action_ref}` and `{DEFAULT_CHECKOUT_ACTION}@{checkout_ref}` in `{WORKFLOW_RELATIVE_PATH}` with full commit SHAs before enabling in production"
+        )),
     }
 }
 
 /// Arguments for `secondchair init`.
-#[derive(Debug, Args)]
+#[derive(Debug, Default, Args)]
 pub struct InitArgs {
     /// Overwrite existing `.secondchair.toml` and workflow files.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["upgrade_workflow", "check_workflow"])]
     pub force: bool,
 
     /// Write `.secondchair.toml` only; skip `.github/workflows/secondchair.yml`.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["upgrade_workflow", "check_workflow"])]
     pub no_workflow: bool,
+
+    /// Non-destructively upgrade `.github/workflows/secondchair.yml` from `.secondchair.toml`,
+    /// preserving full-SHA `uses:` pins and trigger mode (`pull_request` vs `pull_request_target`)
+    /// and backing up the previous workflow to `.bak.<unix>`.
+    #[arg(long, conflicts_with_all = ["check_workflow", "no_workflow", "force"])]
+    pub upgrade_workflow: bool,
+
+    /// Read-only check verifying `.github/workflows/secondchair.yml` matches the current template
+    /// and `.secondchair.toml` (exits `4` on drift, `3` on symlink, unsafe fork checkout, or
+    /// unmanaged edits).
+    #[arg(long, conflicts_with_all = ["upgrade_workflow", "no_workflow", "force", "dry_run"])]
+    pub check_workflow: bool,
+
+    /// With `--upgrade-workflow`, emit a unified diff of planned workflow changes without writing
+    /// files or creating directories.
+    #[arg(long, requires = "upgrade_workflow", conflicts_with = "check_workflow")]
+    pub dry_run: bool,
 
     /// GitHub repository (`owner/repo`) referenced by `uses:` in the generated workflow.
     #[arg(long, value_name = "OWNER/REPO")]
@@ -98,13 +143,6 @@ pub struct InitArgs {
     /// referenced by `uses:` in the generated workflow (defaults to `v<cli-version>`).
     #[arg(long, value_name = "REF")]
     pub action_ref: Option<String>,
-}
-
-fn is_commit_sha(raw: &str) -> bool {
-    matches!(raw.len(), 40 | 64)
-        && raw
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Matches `action.yml`'s `sha_re` and `tag_re` contracts so `init` never emits
@@ -148,19 +186,31 @@ fn is_valid_action_ref(raw: &str) -> bool {
     }
 }
 
-fn resolve_action_target(args: &InitArgs) -> Result<(String, String), ValidationError> {
+fn validate_optional_action_overrides(
+    args: &InitArgs,
+) -> Result<(Option<String>, Option<String>), ValidationError> {
     let repo = match args.action_repo.as_deref() {
-        Some(raw) => RepoSlug::try_from(raw)
-            .map_err(|_| ValidationError::InvalidActionRepo)?
-            .to_string(),
-        None => DEFAULT_ACTION_REPO.to_owned(),
+        Some(raw) => Some(
+            RepoSlug::try_from(raw)
+                .map_err(|_| ValidationError::InvalidActionRepo)?
+                .to_string(),
+        ),
+        None => None,
     };
     let ref_name = match args.action_ref.as_deref() {
-        Some(raw) if is_valid_action_ref(raw) => raw.to_owned(),
+        Some(raw) if is_valid_action_ref(raw) => Some(raw.to_owned()),
         Some(_) => return Err(ValidationError::InvalidActionRef),
-        None => DEFAULT_ACTION_REF.to_owned(),
+        None => None,
     };
     Ok((repo, ref_name))
+}
+
+fn resolve_action_target(args: &InitArgs) -> Result<(String, String), ValidationError> {
+    let (repo, ref_name) = validate_optional_action_overrides(args)?;
+    Ok((
+        repo.unwrap_or_else(|| DEFAULT_ACTION_REPO.to_owned()),
+        ref_name.unwrap_or_else(|| DEFAULT_ACTION_REF.to_owned()),
+    ))
 }
 
 /// Starter v0.1 `.secondchair.toml` template matching `docs/design/02-config-and-compiler.md` §3.
@@ -245,6 +295,17 @@ pub fn render_workflow(config: &RepoConfig) -> String {
     render_workflow_with_action(config, DEFAULT_ACTION_REPO, DEFAULT_ACTION_REF)
 }
 
+/// Rendering options for [`render_workflow_with_options`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowRenderOptions<'a> {
+    pub action_repo: &'a str,
+    pub action_ref: &'a str,
+    pub action_comment: Option<&'a str>,
+    pub checkout_ref: &'a str,
+    pub checkout_comment: Option<&'a str>,
+    pub trigger_mode: WorkflowTriggerMode,
+}
+
 /// Renders `.github/workflows/secondchair.yml` targeting an explicit
 /// `action_repo@action_ref` (validated by callers before writing).
 #[must_use]
@@ -252,6 +313,26 @@ pub fn render_workflow_with_action(
     config: &RepoConfig,
     action_repo: &str,
     action_ref: &str,
+) -> String {
+    render_workflow_with_options(
+        config,
+        &WorkflowRenderOptions {
+            action_repo,
+            action_ref,
+            action_comment: None,
+            checkout_ref: DEFAULT_CHECKOUT_REF,
+            checkout_comment: None,
+            trigger_mode: WorkflowTriggerMode::PullRequest,
+        },
+    )
+}
+
+/// Renders `.github/workflows/secondchair.yml` (template v2) with explicit
+/// trigger mode and action/checkout pin preservation options.
+#[must_use]
+pub fn render_workflow_with_options(
+    config: &RepoConfig,
+    opts: &WorkflowRenderOptions<'_>,
 ) -> String {
     let var_name = &config.state.variable_name;
 
@@ -284,18 +365,53 @@ pub fn render_workflow_with_action(
         section
     };
 
-    format!(
-        r#"name: secondchair
-
-on:
-  # Default: `pull_request` works on private and public repos (GitHub blocked
+    let (pr_trigger_block, pr_if_prefix, pr_review_guard) = match opts.trigger_mode {
+        WorkflowTriggerMode::PullRequest => (
+            r#"  # Default: `pull_request` works on private and public repos (GitHub blocked
   # `pull_request_target` by default on public repos effective Dec 2, 2026).
   # Assumes trusted repository writers (a same-repo writer can edit this file on a branch).
   # To route EXTERNAL FORK PRs on a public repo: switch to `pull_request_target:`,
   # add a GitHub Actions event policy allowing it, set `triggers.dispatch.forks = true`,
   # and remove both same-repo guards below (NEVER check out PR head!).
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review]"#,
+            r#"      (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.actor != 'dependabot[bot]') ||
+      github.event_name == 'pull_request_target' ||"#,
+            "        github.event.pull_request.head.repo.full_name == github.repository &&\n",
+        ),
+        WorkflowTriggerMode::PullRequestTarget => (
+            r#"  # Configured for `pull_request_target` to route external fork PRs (requires a GitHub
+  # Actions event policy on public repos and `triggers.dispatch.forks = true`).
+  # NEVER check out PR head (`head.sha` / `head.ref`) in `actions/checkout`!
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]"#,
+            r#"      (github.event_name == 'pull_request_target' &&
+        github.actor != 'dependabot[bot]') ||"#,
+            "",
+        ),
+    };
+
+    let checkout_uses_line = format_uses_line(
+        DEFAULT_CHECKOUT_ACTION,
+        opts.checkout_ref,
+        opts.checkout_comment,
+        DEFAULT_CHECKOUT_TAG_COMMENT,
+    );
+    let action_uses_line = format_uses_line(
+        opts.action_repo,
+        opts.action_ref,
+        opts.action_comment,
+        DEFAULT_ACTION_TAG_COMMENT,
+    );
+
+    format!(
+        r#"{WORKFLOW_TEMPLATE_HEADER}
+name: secondchair
+
+on:
+{pr_trigger_block}
   issue_comment:
     types: [created, edited]
   pull_request_review:
@@ -303,8 +419,9 @@ on:
   check_run:
     types: [completed]
   schedule:
-    # Auto-disabled after 60 days of inactivity on public repos; may be delayed under load.
-    - cron: "*/15 * * * *"
+    # Auto-disabled after 60 days of inactivity on public repos; off-minute schedule
+    # avoids top-of-quarter-hour contention, though GitHub `schedule` offers no hard SLA.
+    - cron: "{DEFAULT_WORKFLOW_CRON}"
   workflow_dispatch:
     inputs:
       mode:
@@ -337,10 +454,7 @@ jobs:
     # omits variables from `vars` if combined org+repo variables exceed 256 KB; run
     # `workflow_dispatch` if needed.
     if: >-
-      (github.event_name == 'pull_request' &&
-        github.event.pull_request.head.repo.full_name == github.repository &&
-        github.actor != 'dependabot[bot]') ||
-      github.event_name == 'pull_request_target' ||
+{pr_if_prefix}
       (github.event_name == 'issue_comment' &&
         github.event.issue.pull_request != null &&
         github.event.comment.user.type == 'Bot' &&
@@ -352,8 +466,7 @@ jobs:
             vars.{var_name} != '' &&
             !contains(vars.{var_name}, '"pending_dispatches":{{}}')))) ||
       (github.event_name == 'pull_request_review' &&
-        github.event.pull_request.head.repo.full_name == github.repository &&
-        github.event.review.user.type == 'Bot' &&
+{pr_review_guard}        github.event.review.user.type == 'Bot' &&
         contains(fromJSON({bot_logins_json}), github.event.review.user.login)) ||
       (github.event_name == 'check_run' &&
         contains(fromJSON({app_slugs_json}), github.event.check_run.app.slug)) ||
@@ -368,14 +481,14 @@ jobs:
       queue: max
 
     steps:
-      - uses: actions/checkout@v6 # Node 24; pin to full commit SHA in production
+      - uses: {checkout_uses_line}
         with:
           ref: ${{{{ github.event.repository.default_branch }}}}
           sparse-checkout: .secondchair.toml
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
-      - uses: {action_repo}@{action_ref} # pin to full commit SHA in production
+      - uses: {action_uses_line}
         with:
           github-read-token: ${{{{ github.token }}}}
           github-write-token: ${{{{ secrets.SECONDCHAIR_GITHUB_TOKEN }}}}
@@ -388,6 +501,32 @@ jobs:
           reset-clear-pending: ${{{{ inputs.clear_pending }}}}
 {env_section}"#
     )
+}
+
+fn is_safe_inline_comment(comment: &str) -> bool {
+    let trimmed = comment.trim();
+    !trimmed.is_empty()
+        && !trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
+fn format_uses_line(
+    target: &str,
+    git_ref: &str,
+    preserved_comment: Option<&str>,
+    default_tag_comment: &str,
+) -> String {
+    if is_commit_sha(git_ref) {
+        match preserved_comment.map(str::trim) {
+            Some(comment) if is_safe_inline_comment(comment) => {
+                format!("{target}@{git_ref} # {comment}")
+            }
+            _ => format!("{target}@{git_ref}"),
+        }
+    } else {
+        format!("{target}@{git_ref} # {default_tag_comment}")
+    }
 }
 
 /// Encodes a deterministic set of strings as a single-quoted GitHub Actions
@@ -463,6 +602,18 @@ fn run_init_inner(
     #[cfg(test)] before_workflow_persist_hook: Option<&dyn Fn()>,
     #[cfg(test)] before_sync_hook: Option<&dyn Fn()>,
 ) -> Result<(InitReport, Vec<String>), CliError> {
+    if args.upgrade_workflow || args.check_workflow {
+        return run_workflow_lifecycle(
+            repo_root,
+            explicit_config,
+            args,
+            clock,
+            #[cfg(test)]
+            after_preflight_hook,
+            #[cfg(test)]
+            before_workflow_persist_hook,
+        );
+    }
     if explicit_config.is_some() && args.no_workflow {
         return Err(ValidationError::InitConfigWithNoWorkflow.into());
     }
@@ -744,6 +895,12 @@ fn run_init_inner(
     // settings that remain active (e.g. `sync.enabled = false`, explicit
     // `triggers.vendor_native.auto_review = true`, or legacy `greptile.json`).
     let findings = detect_native_auto_review_for_config(repo_root, Some(&config));
+    let workflow_lint = match workflow_yaml.as_deref() {
+        Some(yaml) => scan_workflow(yaml)
+            .map(|scanned| lint_workflow_and_config(&scanned, &config))
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
     let mut seen_warnings = BTreeSet::new();
     let mut warnings = Vec::new();
     let mut push_unique = |msg: String| {
@@ -757,8 +914,15 @@ fn run_init_inner(
     for msg in warning_messages(&findings) {
         push_unique(msg);
     }
+    for msg in lint_messages(&workflow_lint) {
+        push_unique(msg);
+    }
     if !args.no_workflow {
-        push_unique(workflow_pin_warning(&action_repo, &action_ref));
+        if let Some(pin_warning) =
+            workflow_pin_warning_for_pins(DEFAULT_CHECKOUT_REF, &action_repo, &action_ref)
+        {
+            push_unique(pin_warning);
+        }
         if let Some(explicit) = explicit_config
             && fs::canonicalize(explicit).ok().as_ref()
                 != Some(&canonical_root.join(REPO_CONFIG_FILENAME))
@@ -787,8 +951,506 @@ fn run_init_inner(
         enabled_providers,
         findings,
         sync: sync_report,
+        mode: Some(InitMode::Init),
+        dry_run: None,
+        workflow_template_version: (!args.no_workflow).then_some(WORKFLOW_TEMPLATE_VERSION),
+        workflow_trigger_mode: (!args.no_workflow).then_some(WorkflowTriggerMode::PullRequest),
+        workflow_backup: None,
+        workflow_diff: None,
+        workflow_lint,
     };
     Ok((report, warnings))
+}
+
+#[cfg_attr(test, allow(clippy::too_many_arguments))]
+fn run_workflow_lifecycle(
+    repo_root: &Path,
+    explicit_config: Option<&Path>,
+    args: &InitArgs,
+    clock: &dyn Clock,
+    #[cfg(test)] after_preflight_hook: Option<&dyn Fn()>,
+    #[cfg(test)] before_workflow_persist_hook: Option<&dyn Fn()>,
+) -> Result<(InitReport, Vec<String>), CliError> {
+    let (cli_action_repo, cli_action_ref) = validate_optional_action_overrides(args)?;
+
+    let canonical_root = fs::canonicalize(repo_root).map_err(|source| CliError::InitIo {
+        path: repo_root.to_path_buf(),
+        source,
+    })?;
+    let default_config_path = repo_root.join(REPO_CONFIG_FILENAME);
+    let config_path = explicit_config.unwrap_or(&default_config_path);
+    let github_dir = repo_root.join(".github");
+    let workflows_dir = github_dir.join("workflows");
+    let workflow_path = workflows_dir.join("secondchair.yml");
+    let expected_canonical_workflow = canonical_root
+        .join(".github")
+        .join("workflows")
+        .join("secondchair.yml");
+
+    // Pre-flight `.github`, `.github/workflows`, and `.github/workflows/secondchair.yml`
+    // symlink status BEFORE checking config/workflow path equivalence so a symlinked
+    // workflow pointing to `.secondchair.toml` always exits 3 (`SymlinkRefused`), not 2.
+    let mut tracked_dirs: Vec<TrackedDir> = Vec::new();
+    if let Some(tracked) =
+        fs_guard::preflight_dir(&github_dir, &canonical_root.join(".github"), false)
+            .map_err(map_preflight_dir_error)?
+    {
+        tracked_dirs.push(tracked);
+    }
+    if let Some(tracked) = fs_guard::preflight_dir(
+        &workflows_dir,
+        &canonical_root.join(".github").join("workflows"),
+        false,
+    )
+    .map_err(map_preflight_dir_error)?
+    {
+        tracked_dirs.push(tracked);
+    }
+
+    let workflow_meta = match fs::symlink_metadata(&workflow_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CliError::SymlinkRefused {
+                    path: workflow_path,
+                });
+            }
+            if !meta.file_type().is_file() {
+                return Err(CliError::OverwriteRefused {
+                    path: workflow_path,
+                });
+            }
+            Some(meta)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(source) => {
+            return Err(CliError::InitIo {
+                path: workflow_path,
+                source,
+            });
+        }
+    };
+
+    let config = RepoConfig::load(config_path).map_err(|err| match err {
+        ConfigError::SymlinkRefused { path } => CliError::SymlinkRefused { path },
+        other => CliError::Config(other),
+    })?;
+    if explicit_config_matches_workflow(config_path, &workflow_path, &expected_canonical_workflow) {
+        return Err(ValidationError::InitConfigConflictsWithWorkflow.into());
+    }
+
+    // Read verified workflow contents (when present) without following symlinks.
+    #[cfg(unix)]
+    let mut existing_file_id: Option<FileId> = None;
+    let existing = match workflow_meta {
+        Some(meta) => {
+            let canon = fs::canonicalize(&workflow_path).map_err(|_| CliError::SymlinkRefused {
+                path: workflow_path.clone(),
+            })?;
+            fs_guard::verify_canonical_entry(
+                &workflow_path,
+                &meta,
+                &canon,
+                &expected_canonical_workflow,
+                false,
+            )
+            .map_err(|_| CliError::SymlinkRefused {
+                path: workflow_path.clone(),
+            })?;
+            #[cfg(unix)]
+            {
+                existing_file_id = Some(file_id(&meta));
+            }
+            for dir in &tracked_dirs {
+                fs_guard::verify_tracked_dir(dir).map_err(map_verify_dir_error)?;
+            }
+            let verified = fs_guard::read_verified_bounded(&workflow_path, MAX_INIT_SNAPSHOT_BYTES)
+                .map_err(map_workflow_read_error)?;
+            for dir in &tracked_dirs {
+                fs_guard::verify_tracked_dir(dir).map_err(map_verify_dir_error)?;
+            }
+            let text = String::from_utf8(verified.bytes.clone()).map_err(|_| {
+                CliError::UnmanagedWorkflow {
+                    path: workflow_path.clone(),
+                    reason: "workflow file is not valid UTF-8",
+                }
+            })?;
+            Some((verified, text))
+        }
+        None => None,
+    };
+
+    let (
+        desired_yaml,
+        trigger_mode,
+        checkout_ref,
+        action_repo,
+        action_ref,
+        workflow_lint,
+        managed_state,
+    ) = match existing.as_ref() {
+        None => {
+            if args.check_workflow {
+                return Err(CliError::WorkflowDrift {
+                    path: workflow_path,
+                    reason: "workflow file does not exist",
+                });
+            }
+            let repo = cli_action_repo.unwrap_or_else(|| DEFAULT_ACTION_REPO.to_owned());
+            let r = cli_action_ref.unwrap_or_else(|| DEFAULT_ACTION_REF.to_owned());
+            let rendered = render_workflow_with_action(&config, &repo, &r);
+            let lint = scan_workflow(&rendered)
+                .map(|scanned| lint_workflow_and_config(&scanned, &config))
+                .unwrap_or_default();
+            (
+                rendered,
+                WorkflowTriggerMode::PullRequest,
+                DEFAULT_CHECKOUT_REF.to_owned(),
+                repo,
+                r,
+                lint,
+                None,
+            )
+        }
+        Some((_, existing_text)) => {
+            let scanned =
+                scan_workflow(existing_text).map_err(|err| CliError::UnmanagedWorkflow {
+                    path: workflow_path.clone(),
+                    reason: err.reason(),
+                })?;
+            // Enforce Non-Goal #8 fork-safety lint BEFORE managed-anchor checks so
+            // dangerous `pull_request_target` + PR-head checkout always fails loudly.
+            let lint = lint_workflow_and_config(&scanned, &config);
+            if let Some(err_finding) = lint
+                .iter()
+                .find(|f| f.severity == WorkflowLintSeverity::Error)
+            {
+                return Err(CliError::UnsafeWorkflow {
+                    path: workflow_path,
+                    message: err_finding.message.clone(),
+                });
+            }
+            let managed = validate_managed_workflow(&scanned, &config).map_err(|reason| {
+                CliError::UnmanagedWorkflow {
+                    path: workflow_path.clone(),
+                    reason,
+                }
+            })?;
+            let (checkout_ref, checkout_comment) =
+                resolve_preserved_checkout_uses(&managed.checkout_uses);
+            let (action_repo, action_ref, action_comment) = resolve_preserved_action_uses(
+                &managed.action_uses,
+                cli_action_repo.as_deref(),
+                cli_action_ref.as_deref(),
+                DEFAULT_ACTION_REF,
+            );
+            let rendered = render_workflow_with_options(
+                &config,
+                &WorkflowRenderOptions {
+                    action_repo: &action_repo,
+                    action_ref: &action_ref,
+                    action_comment: action_comment.as_deref(),
+                    checkout_ref: &checkout_ref,
+                    checkout_comment: checkout_comment.as_deref(),
+                    trigger_mode: managed.trigger_mode,
+                },
+            );
+            (
+                rendered,
+                managed.trigger_mode,
+                checkout_ref,
+                action_repo,
+                action_ref,
+                lint,
+                Some(managed),
+            )
+        }
+    };
+
+    let mut seen_warnings = BTreeSet::new();
+    let mut warnings = Vec::new();
+    let mut push_unique = |msg: String| {
+        if seen_warnings.insert(msg.clone()) {
+            warnings.push(msg);
+        }
+    };
+    for msg in lint_messages(&workflow_lint) {
+        push_unique(msg);
+    }
+    if let Some(pin_warning) =
+        workflow_pin_warning_for_pins(&checkout_ref, &action_repo, &action_ref)
+    {
+        push_unique(pin_warning);
+    }
+    if let Some(explicit) = explicit_config
+        && fs::canonicalize(explicit).ok().as_ref()
+            != Some(&canonical_root.join(REPO_CONFIG_FILENAME))
+    {
+        push_unique(
+            "custom `--config` path differs from `.secondchair.toml`; update `sparse-checkout` in `.github/workflows/secondchair.yml` if needed"
+                .to_owned(),
+        );
+    }
+
+    let enabled_providers: Vec<_> = config
+        .providers
+        .iter()
+        .filter(|p| p.enabled())
+        .map(|p| p.name().clone())
+        .collect();
+
+    // Read-only `--check-workflow`.
+    if args.check_workflow {
+        let (_, existing_text) = existing
+            .as_ref()
+            .expect("missing workflow already returned WorkflowDrift");
+        if existing_text != &desired_yaml {
+            return Err(CliError::WorkflowDrift {
+                path: workflow_path,
+                reason: workflow_drift_reason(managed_state.as_ref()),
+            });
+        }
+        return Ok((
+            InitReport {
+                repo_root: repo_root.display().to_string(),
+                config_path: config_path.display().to_string(),
+                workflow_path: Some(workflow_path.display().to_string()),
+                files_written: Vec::new(),
+                overwrote: false,
+                state_variable_name: config.state.variable_name,
+                enabled_providers,
+                findings: Vec::new(),
+                sync: None,
+                mode: Some(InitMode::CheckWorkflow),
+                dry_run: None,
+                workflow_template_version: Some(WORKFLOW_TEMPLATE_VERSION),
+                workflow_trigger_mode: Some(trigger_mode),
+                workflow_backup: None,
+                workflow_diff: None,
+                workflow_lint,
+            },
+            warnings,
+        ));
+    }
+
+    // Read-only `--upgrade-workflow --dry-run`.
+    if args.dry_run {
+        let existing_text = existing.as_ref().map(|(_, text)| text.as_str());
+        let diff = unified_diff(WORKFLOW_RELATIVE_PATH, existing_text, Some(&desired_yaml));
+        return Ok((
+            InitReport {
+                repo_root: repo_root.display().to_string(),
+                config_path: config_path.display().to_string(),
+                workflow_path: Some(workflow_path.display().to_string()),
+                files_written: Vec::new(),
+                overwrote: false,
+                state_variable_name: config.state.variable_name,
+                enabled_providers,
+                findings: Vec::new(),
+                sync: None,
+                mode: Some(InitMode::UpgradeWorkflow),
+                dry_run: Some(true),
+                workflow_template_version: Some(WORKFLOW_TEMPLATE_VERSION),
+                workflow_trigger_mode: Some(trigger_mode),
+                workflow_backup: None,
+                workflow_diff: Some(diff),
+                workflow_lint,
+            },
+            warnings,
+        ));
+    }
+
+    // No-op when existing workflow already matches desired v2 output.
+    if let Some((_, existing_text)) = existing.as_ref()
+        && existing_text == &desired_yaml
+    {
+        return Ok((
+            InitReport {
+                repo_root: repo_root.display().to_string(),
+                config_path: config_path.display().to_string(),
+                workflow_path: Some(workflow_path.display().to_string()),
+                files_written: Vec::new(),
+                overwrote: false,
+                state_variable_name: config.state.variable_name,
+                enabled_providers,
+                findings: Vec::new(),
+                sync: None,
+                mode: Some(InitMode::UpgradeWorkflow),
+                dry_run: None,
+                workflow_template_version: Some(WORKFLOW_TEMPLATE_VERSION),
+                workflow_trigger_mode: Some(trigger_mode),
+                workflow_backup: None,
+                workflow_diff: None,
+                workflow_lint,
+            },
+            warnings,
+        ));
+    }
+
+    #[cfg(test)]
+    if let Some(hook) = after_preflight_hook {
+        hook();
+    }
+
+    // Declared BEFORE staged temp file so temp file drops before `dir_guard`
+    // cleans up any newly created empty directories on failure.
+    let mut dir_guard = CreatedDirsGuard::new();
+    for (dir_path, rel) in [
+        (&github_dir, Path::new(".github")),
+        (&workflows_dir, Path::new(".github/workflows")),
+    ] {
+        let expected_canonical = canonical_root.join(rel);
+        if let Some(existing_dir) = tracked_dirs.iter().find(|d| d.path == *dir_path) {
+            fs_guard::verify_tracked_dir(existing_dir).map_err(map_verify_dir_error)?;
+        } else {
+            let (tracked, created) = ensure_dir_no_symlink(dir_path, &expected_canonical)?;
+            if created {
+                dir_guard.push(dir_path.clone());
+            }
+            tracked_dirs.push(tracked);
+        }
+    }
+
+    for dir in &tracked_dirs {
+        fs_guard::verify_tracked_dir(dir).map_err(map_verify_dir_error)?;
+    }
+    let staged = fs_guard::stage_temp_file(&workflow_path, desired_yaml.as_bytes(), 0o644)
+        .map_err(|source| CliError::InitIo {
+            path: workflow_path.clone(),
+            source,
+        })?;
+
+    // Write exclusive `create_new` backup `<workflow>.bak.<unix>` BEFORE
+    // atomically replacing the existing workflow — re-verifying tracked dirs,
+    // non-symlink identity, and captured snapshot bytes first so a concurrent
+    // swap or edit never writes a stale/orphaned `.bak.<unix>` file.
+    let existed = existing.is_some();
+    let backup_rel = if let Some((existing_verified, _)) = existing.as_ref() {
+        verify_workflow_snapshot_unchanged(
+            &workflow_path,
+            &existing_verified.bytes,
+            &tracked_dirs,
+            #[cfg(unix)]
+            existing_file_id,
+        )?;
+        let unix_ts = clock.now().timestamp().max(0);
+        let rel = fs_guard::create_exclusive_backup(
+            repo_root,
+            &workflow_path,
+            WORKFLOW_RELATIVE_PATH,
+            existing_verified,
+            unix_ts,
+        )
+        .map_err(map_workflow_read_error)?;
+        Some(rel)
+    } else {
+        None
+    };
+
+    #[cfg(test)]
+    if let Some(hook) = before_workflow_persist_hook {
+        hook();
+    }
+    if let Some((existing_verified, _)) = existing.as_ref() {
+        verify_workflow_snapshot_unchanged(
+            &workflow_path,
+            &existing_verified.bytes,
+            &tracked_dirs,
+            #[cfg(unix)]
+            existing_file_id,
+        )?;
+    }
+    let _ = persist_staged(&workflow_path, staged, existed, &tracked_dirs)?;
+    dir_guard.commit();
+
+    Ok((
+        InitReport {
+            repo_root: repo_root.display().to_string(),
+            config_path: config_path.display().to_string(),
+            workflow_path: Some(workflow_path.display().to_string()),
+            files_written: vec![WORKFLOW_RELATIVE_PATH.to_owned()],
+            overwrote: existed,
+            state_variable_name: config.state.variable_name,
+            enabled_providers,
+            findings: Vec::new(),
+            sync: None,
+            mode: Some(InitMode::UpgradeWorkflow),
+            dry_run: None,
+            workflow_template_version: Some(WORKFLOW_TEMPLATE_VERSION),
+            workflow_trigger_mode: Some(trigger_mode),
+            workflow_backup: backup_rel,
+            workflow_diff: None,
+            workflow_lint,
+        },
+        warnings,
+    ))
+}
+
+fn verify_workflow_snapshot_unchanged(
+    workflow_path: &Path,
+    expected_bytes: &[u8],
+    tracked_dirs: &[TrackedDir],
+    #[cfg(unix)] expected_file_id: Option<FileId>,
+) -> Result<(), CliError> {
+    for dir in tracked_dirs {
+        fs_guard::verify_tracked_dir(dir).map_err(map_verify_dir_error)?;
+    }
+    let current = fs_guard::read_verified_bounded(workflow_path, MAX_INIT_SNAPSHOT_BYTES)
+        .map_err(map_workflow_read_error)?;
+    #[cfg(unix)]
+    if let Some(expected_id) = expected_file_id {
+        let post_meta =
+            fs::symlink_metadata(workflow_path).map_err(|_| CliError::SymlinkRefused {
+                path: workflow_path.to_path_buf(),
+            })?;
+        if post_meta.file_type().is_symlink() || !post_meta.file_type().is_file() {
+            return Err(CliError::SymlinkRefused {
+                path: workflow_path.to_path_buf(),
+            });
+        }
+        if file_id(&post_meta) != expected_id && current.bytes == expected_bytes {
+            return Err(CliError::UnmanagedWorkflow {
+                path: workflow_path.to_path_buf(),
+                reason: "workflow file was replaced concurrently during upgrade",
+            });
+        }
+    }
+    if current.bytes != expected_bytes {
+        return Err(CliError::UnmanagedWorkflow {
+            path: workflow_path.to_path_buf(),
+            reason: "workflow changed concurrently during upgrade",
+        });
+    }
+    Ok(())
+}
+
+fn workflow_drift_reason(managed: Option<&ManagedWorkflowState>) -> &'static str {
+    match managed.and_then(|m| m.template_version) {
+        None | Some(1) => {
+            "workflow uses legacy template v1 (missing v2 header and/or off-minute schedule)"
+        }
+        Some(_) => "workflow contents differ from rendered v2 template for `.secondchair.toml`",
+    }
+}
+
+fn map_workflow_read_error(err: FsGuardError) -> CliError {
+    match err {
+        FsGuardError::SymlinkRefused { path } => CliError::SymlinkRefused { path },
+        FsGuardError::NotRegularFile { path } | FsGuardError::NotDirectory { path } => {
+            CliError::OverwriteRefused { path }
+        }
+        FsGuardError::TooLarge { path, max_bytes } => CliError::InitIo {
+            path,
+            source: std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!("existing workflow exceeds {max_bytes}-byte limit"),
+            ),
+        },
+        FsGuardError::NotFound { path } => CliError::InitIo {
+            path,
+            source: std::io::Error::from(ErrorKind::NotFound),
+        },
+        FsGuardError::Io { path, source } => CliError::InitIo { path, source },
+    }
 }
 
 /// Rejects an explicit `--config` path that resolves to any planned `sync`
@@ -822,21 +1484,27 @@ fn explicit_config_matches_workflow(
     workflow_path: &Path,
     expected_canonical_workflow: &Path,
 ) -> bool {
+    let workflow_is_symlink = fs::symlink_metadata(workflow_path)
+        .ok()
+        .is_some_and(|m| m.file_type().is_symlink());
     if let Ok(explicit_canon) = fs::canonicalize(explicit) {
         if explicit_canon == expected_canonical_workflow {
             return true;
         }
-        if let Ok(workflow_canon) = fs::canonicalize(workflow_path)
+        if !workflow_is_symlink
+            && let Ok(workflow_canon) = fs::canonicalize(workflow_path)
             && explicit_canon == workflow_canon
         {
             return true;
         }
     }
     #[cfg(unix)]
-    if let (Ok(em), Ok(wm)) = (
-        fs::symlink_metadata(explicit),
-        fs::symlink_metadata(workflow_path),
-    ) && file_id(&em) == file_id(&wm)
+    if !workflow_is_symlink
+        && let (Ok(em), Ok(wm)) = (
+            fs::symlink_metadata(explicit),
+            fs::symlink_metadata(workflow_path),
+        )
+        && file_id(&em) == file_id(&wm)
     {
         return true;
     }
@@ -1210,6 +1878,9 @@ mod tests {
         assert_eq!(cfg.providers.len(), 2);
 
         let yaml = render_workflow(&cfg);
+        assert!(yaml.starts_with("# secondchair-workflow-template: v2\nname: secondchair\n"));
+        assert!(yaml.contains("- cron: \"7,22,37,52 * * * *\"\n"));
+        assert!(!yaml.contains("*/15 * * * *"));
         assert!(yaml.contains("  issue_comment:\n    types: [created, edited]\n"));
         assert_eq!(yaml.matches("vars.SECONDCHAIR_STATE != ''").count(), 2);
         assert_eq!(
@@ -1327,8 +1998,7 @@ app_slug = "disabled-cubic"
             &InitArgs {
                 force: false,
                 no_workflow: false,
-                action_repo: None,
-                action_ref: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1432,8 +2102,7 @@ enabled = true
             &InitArgs {
                 force: false,
                 no_workflow: false,
-                action_repo: None,
-                action_ref: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1481,8 +2150,7 @@ enabled = true
             &InitArgs {
                 force: false,
                 no_workflow: false,
-                action_repo: None,
-                action_ref: None,
+                ..Default::default()
             },
         )
         .unwrap_err();
@@ -1496,8 +2164,7 @@ enabled = true
             &InitArgs {
                 force: false,
                 no_workflow: true,
-                action_repo: None,
-                action_ref: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1520,8 +2187,7 @@ enabled = true
             &InitArgs {
                 force: true,
                 no_workflow: false,
-                action_repo: None,
-                action_ref: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1561,8 +2227,7 @@ app_slug = "my-cr"
             &InitArgs {
                 force: true,
                 no_workflow: true,
-                action_repo: None,
-                action_ref: None,
+                ..Default::default()
             },
         )
         .unwrap_err();
@@ -1574,8 +2239,7 @@ app_slug = "my-cr"
             &InitArgs {
                 force: true,
                 no_workflow: false,
-                action_repo: None,
-                action_ref: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1604,8 +2268,7 @@ app_slug = "my-cr"
             &InitArgs {
                 force: true,
                 no_workflow: false,
-                action_repo: None,
-                action_ref: None,
+                ..Default::default()
             },
         )
         .unwrap_err();
@@ -1623,8 +2286,7 @@ app_slug = "my-cr"
             &InitArgs {
                 force: true,
                 no_workflow: false,
-                action_repo: None,
-                action_ref: None,
+                ..Default::default()
             },
         )
         .unwrap_err();
@@ -1643,8 +2305,7 @@ app_slug = "my-cr"
             &InitArgs {
                 force: true,
                 no_workflow: false,
-                action_repo: None,
-                action_ref: None,
+                ..Default::default()
             },
         )
         .unwrap_err();
@@ -1661,8 +2322,7 @@ app_slug = "my-cr"
             &InitArgs {
                 force: true,
                 no_workflow: false,
-                action_repo: None,
-                action_ref: None,
+                ..Default::default()
             },
         )
         .unwrap_err();
@@ -1687,8 +2347,7 @@ app_slug = "my-cr"
             &InitArgs {
                 force: false,
                 no_workflow: false,
-                action_repo: None,
-                action_ref: None,
+                ..Default::default()
             },
             &SystemClock,
             Some(&swap_hook),
@@ -1712,8 +2371,7 @@ app_slug = "my-cr"
             &InitArgs {
                 force: true,
                 no_workflow: false,
-                action_repo: None,
-                action_ref: None,
+                ..Default::default()
             },
         )
         .unwrap_err();
@@ -1732,8 +2390,7 @@ app_slug = "my-cr"
             &InitArgs {
                 force: true,
                 no_workflow: false,
-                action_repo: None,
-                action_ref: None,
+                ..Default::default()
             },
         )
         .unwrap_err();
@@ -1769,8 +2426,7 @@ app_slug = "my-cr"
             &InitArgs {
                 force: true,
                 no_workflow: false,
-                action_repo: None,
-                action_ref: None,
+                ..Default::default()
             },
             &SystemClock,
             None,
@@ -1804,8 +2460,7 @@ app_slug = "my-cr"
             &InitArgs {
                 force: true,
                 no_workflow: false,
-                action_repo: None,
-                action_ref: None,
+                ..Default::default()
             },
             &SystemClock,
             None,
@@ -1849,8 +2504,7 @@ app_slug = "my-cr"
             &InitArgs {
                 force: false,
                 no_workflow: false,
-                action_repo: None,
-                action_ref: None,
+                ..Default::default()
             },
             &SystemClock,
             None,
@@ -1894,8 +2548,7 @@ app_slug = "my-cr"
             &InitArgs {
                 force: true,
                 no_workflow: false,
-                action_repo: None,
-                action_ref: None,
+                ..Default::default()
             },
         )
         .unwrap_err();
@@ -1924,8 +2577,7 @@ app_slug = "my-cr"
             &InitArgs {
                 force: false,
                 no_workflow: false,
-                action_repo: None,
-                action_ref: None,
+                ..Default::default()
             },
             &SystemClock,
             None,
@@ -1958,8 +2610,7 @@ app_slug = "my-cr"
             &InitArgs {
                 force: true,
                 no_workflow: false,
-                action_repo: None,
-                action_ref: None,
+                ..Default::default()
             },
             &SystemClock,
             None,
@@ -1993,8 +2644,7 @@ app_slug = "my-cr"
             &InitArgs {
                 force: false,
                 no_workflow: false,
-                action_repo: None,
-                action_ref: None,
+                ..Default::default()
             },
         )
         .unwrap_err();
@@ -2034,10 +2684,9 @@ app_slug = "my-cr"
         let (report, warnings) = run_init(
             dir.path(),
             &InitArgs {
-                force: false,
-                no_workflow: false,
                 action_repo: Some("fork-owner/secondchair".to_owned()),
                 action_ref: Some(sha.to_owned()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2053,10 +2702,8 @@ app_slug = "my-cr"
             let err = run_init(
                 bad_dir.path(),
                 &InitArgs {
-                    force: false,
-                    no_workflow: false,
                     action_repo: Some(bad_repo.to_owned()),
-                    action_ref: None,
+                    ..Default::default()
                 },
             )
             .unwrap_err();
@@ -2077,10 +2724,8 @@ app_slug = "my-cr"
             let err = run_init(
                 bad_dir.path(),
                 &InitArgs {
-                    force: false,
-                    no_workflow: false,
-                    action_repo: None,
                     action_ref: Some(bad_ref.to_owned()),
+                    ..Default::default()
                 },
             )
             .unwrap_err();
@@ -2173,5 +2818,544 @@ app_slug = "my-cr"
         assert_eq!(fs::read_to_string(&victim).unwrap(), "victim-untouched");
         assert_eq!(fs::read_to_string(&retained_path).unwrap(), "orig-backup");
         let _ = fs::remove_file(&retained_path);
+    }
+
+    #[test]
+    fn upgrade_and_check_workflow_preserve_sha_pins_and_trigger_mode_and_backup_exclusively() {
+        use crate::clock::test_support::FixedClock;
+        use chrono::TimeZone;
+
+        let checkout_sha = "d23441a48e516b6c34aea4fa41551a30e30af803";
+        let action_sha = "e04269220b5d1945ee5afe0d9aa89ac2e300feea";
+        let clock = FixedClock::new(
+            chrono::Utc
+                .with_ymd_and_hms(2026, 12, 28, 12, 0, 0)
+                .unwrap(),
+        );
+        let expected_ts = clock.now().timestamp();
+
+        // 1. v1 `pull_request` workflow with full 40-char SHA pins & inline version comments.
+        let dir = tempdir().unwrap();
+        let cfg_text = render_starter_repo_config();
+        fs::write(dir.path().join(REPO_CONFIG_FILENAME), cfg_text).unwrap();
+        let wf_dir = dir.path().join(".github/workflows");
+        fs::create_dir_all(&wf_dir).unwrap();
+        let wf_path = wf_dir.join("secondchair.yml");
+        let cfg = RepoConfig::from_toml_str(cfg_text).unwrap();
+        let v1_pinned = render_workflow(&cfg)
+            .strip_prefix("# secondchair-workflow-template: v2\n")
+            .unwrap()
+            .replace(
+                &format!("- cron: \"{DEFAULT_WORKFLOW_CRON}\""),
+                "- cron: \"*/15 * * * *\"",
+            )
+            .replace(
+                "uses: actions/checkout@v6 # Node 24; pin to full commit SHA in production",
+                &format!("uses: actions/checkout@{checkout_sha} # v6.1.0"),
+            )
+            .replace(
+                &format!("uses: {DEFAULT_ACTION_REPO}@{DEFAULT_ACTION_REF} # pin to full commit SHA in production"),
+                &format!("uses: {DEFAULT_ACTION_REPO}@{action_sha} # v0.2.3"),
+            );
+        fs::write(&wf_path, &v1_pinned).unwrap();
+
+        // `--check-workflow` reports exit 4 drift with zero writes.
+        let drift_err = run_init_with_context(
+            dir.path(),
+            None,
+            None,
+            &InitArgs {
+                check_workflow: true,
+                ..Default::default()
+            },
+            &clock,
+        )
+        .unwrap_err();
+        assert_eq!(drift_err.exit_code(), 4);
+        assert!(matches!(drift_err, CliError::WorkflowDrift { .. }));
+        assert_eq!(fs::read_to_string(&wf_path).unwrap(), v1_pinned);
+        assert_eq!(fs::read_dir(&wf_dir).unwrap().count(), 1);
+
+        // `--upgrade-workflow --dry-run` emits unified diff with zero writes.
+        let (dry_report, dry_warnings) = run_init_with_context(
+            dir.path(),
+            None,
+            None,
+            &InitArgs {
+                upgrade_workflow: true,
+                dry_run: true,
+                ..Default::default()
+            },
+            &clock,
+        )
+        .unwrap();
+        assert_eq!(dry_report.mode, Some(InitMode::UpgradeWorkflow));
+        assert_eq!(dry_report.dry_run, Some(true));
+        assert!(dry_report.files_written.is_empty());
+        assert!(dry_report.workflow_backup.is_none());
+        let diff = dry_report.workflow_diff.as_deref().unwrap();
+        assert!(diff.contains("--- a/.github/workflows/secondchair.yml"));
+        assert!(diff.contains("+++ b/.github/workflows/secondchair.yml"));
+        assert!(diff.contains("+# secondchair-workflow-template: v2"));
+        assert!(diff.contains("-    - cron: \"*/15 * * * *\""));
+        assert!(diff.contains(&format!("+    - cron: \"{DEFAULT_WORKFLOW_CRON}\"")));
+        // Both actions are pinned to full SHAs -> no pin warning!
+        assert!(
+            !dry_warnings.iter().any(|w| w.contains("commit SHA")),
+            "unexpected pin warning when both SHAs are pinned: {dry_warnings:?}"
+        );
+        assert_eq!(fs::read_to_string(&wf_path).unwrap(), v1_pinned);
+        assert_eq!(fs::read_dir(&wf_dir).unwrap().count(), 1);
+
+        // Real `--upgrade-workflow` writes exclusive `.bak.<unix>` and upgrades atomically.
+        let (up_report, up_warnings) = run_init_with_context(
+            dir.path(),
+            None,
+            None,
+            &InitArgs {
+                upgrade_workflow: true,
+                ..Default::default()
+            },
+            &clock,
+        )
+        .unwrap();
+        assert_eq!(up_report.files_written, vec![WORKFLOW_RELATIVE_PATH]);
+        assert!(up_report.overwrote);
+        let expected_bak = format!("{WORKFLOW_RELATIVE_PATH}.bak.{expected_ts}");
+        assert_eq!(
+            up_report.workflow_backup.as_deref(),
+            Some(expected_bak.as_str())
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join(&expected_bak)).unwrap(),
+            v1_pinned
+        );
+        let upgraded = fs::read_to_string(&wf_path).unwrap();
+        assert!(upgraded.starts_with("# secondchair-workflow-template: v2\n"));
+        assert!(upgraded.contains(&format!("- cron: \"{DEFAULT_WORKFLOW_CRON}\"")));
+        assert!(upgraded.contains(&format!("uses: actions/checkout@{checkout_sha} # v6.1.0")));
+        assert!(upgraded.contains(&format!(
+            "uses: {DEFAULT_ACTION_REPO}@{action_sha} # v0.2.3"
+        )));
+        assert!(up_warnings.is_empty(), "warnings={up_warnings:?}");
+
+        // `--check-workflow` with explicit `--action-ref <same-sha>` preserves inline comment
+        // and exits 0 (no false drift).
+        let (same_sha_chk, _) = run_init_with_context(
+            dir.path(),
+            None,
+            None,
+            &InitArgs {
+                check_workflow: true,
+                action_ref: Some(action_sha.to_owned()),
+                ..Default::default()
+            },
+            &clock,
+        )
+        .unwrap();
+        assert_eq!(same_sha_chk.mode, Some(InitMode::CheckWorkflow));
+
+        // `--check-workflow` now exits 0, and re-running `--upgrade-workflow` is a clean no-op
+        // creating no second backup.
+        let (chk_report, _) = run_init_with_context(
+            dir.path(),
+            None,
+            None,
+            &InitArgs {
+                check_workflow: true,
+                ..Default::default()
+            },
+            &clock,
+        )
+        .unwrap();
+        assert_eq!(chk_report.mode, Some(InitMode::CheckWorkflow));
+        assert_eq!(
+            chk_report.workflow_trigger_mode,
+            Some(WorkflowTriggerMode::PullRequest)
+        );
+        let (noop_report, _) = run_init_with_context(
+            dir.path(),
+            None,
+            None,
+            &InitArgs {
+                upgrade_workflow: true,
+                ..Default::default()
+            },
+            &clock,
+        )
+        .unwrap();
+        assert!(noop_report.files_written.is_empty());
+        assert!(noop_report.workflow_backup.is_none());
+        assert_eq!(fs::read_dir(&wf_dir).unwrap().count(), 2);
+
+        // 2. v1 `pull_request_target` workflow preserves `pull_request_target` and warns on
+        //    `forks = false`, or stays clean when `forks = true`.
+        let prt_dir = tempdir().unwrap();
+        let forks_cfg = "schema_version = 1\n[triggers.dispatch]\nforks = true\n[[providers]]\nname = \"cr\"\nkind = \"coderabbit\"\n";
+        fs::write(prt_dir.path().join(REPO_CONFIG_FILENAME), forks_cfg).unwrap();
+        let prt_wf_dir = prt_dir.path().join(".github/workflows");
+        fs::create_dir_all(&prt_wf_dir).unwrap();
+        let prt_wf_path = prt_wf_dir.join("secondchair.yml");
+        let parsed_forks = RepoConfig::from_toml_str(forks_cfg).unwrap();
+        let v1_prt = render_workflow(&parsed_forks)
+            .strip_prefix("# secondchair-workflow-template: v2\n")
+            .unwrap()
+            .replace("  pull_request:\n", "  pull_request_target:\n")
+            .replace(
+                &format!("- cron: \"{DEFAULT_WORKFLOW_CRON}\""),
+                "- cron: \"*/15 * * * *\"",
+            )
+            .replace(
+                "uses: actions/checkout@v6 # Node 24; pin to full commit SHA in production",
+                &format!("uses: actions/checkout@{checkout_sha}"),
+            );
+        fs::write(&prt_wf_path, &v1_prt).unwrap();
+
+        let (prt_up, prt_warnings) = run_init_with_context(
+            prt_dir.path(),
+            None,
+            None,
+            &InitArgs {
+                upgrade_workflow: true,
+                ..Default::default()
+            },
+            &clock,
+        )
+        .unwrap();
+        assert_eq!(
+            prt_up.workflow_trigger_mode,
+            Some(WorkflowTriggerMode::PullRequestTarget)
+        );
+        assert!(prt_up.workflow_lint.is_empty());
+        // Checkout is pinned, secondchair is tag -> only secondchair pin warning!
+        assert!(
+            prt_warnings
+                .iter()
+                .any(|w| w.contains(DEFAULT_ACTION_REPO) && !w.contains("actions/checkout"))
+        );
+        let upgraded_prt = fs::read_to_string(&prt_wf_path).unwrap();
+        assert!(upgraded_prt.contains("  pull_request_target:\n"));
+        assert!(!upgraded_prt.contains("  pull_request:\n"));
+        assert!(upgraded_prt.contains(&format!("uses: actions/checkout@{checkout_sha}\n")));
+
+        // Subsequent `--check-workflow` on upgraded `pull_request_target` workflow is clean!
+        run_init_with_context(
+            prt_dir.path(),
+            None,
+            None,
+            &InitArgs {
+                check_workflow: true,
+                ..Default::default()
+            },
+            &clock,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn upgrade_and_check_fail_closed_on_unmanaged_edits_and_unsafe_fork_checkout() {
+        let dir = tempdir().unwrap();
+        let cfg_text = render_starter_repo_config();
+        fs::write(dir.path().join(REPO_CONFIG_FILENAME), cfg_text).unwrap();
+        let cfg = RepoConfig::from_toml_str(cfg_text).unwrap();
+        let wf_dir = dir.path().join(".github/workflows");
+        fs::create_dir_all(&wf_dir).unwrap();
+        let wf_path = wf_dir.join("secondchair.yml");
+        let base_wf = render_workflow(&cfg);
+
+        // 1. Unrecognized job -> exit 3, file untouched, no backup.
+        let with_extra_job = format!(
+            "{base_wf}\n  custom:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v6\n"
+        );
+        fs::write(&wf_path, &with_extra_job).unwrap();
+        for args in [
+            InitArgs {
+                upgrade_workflow: true,
+                ..Default::default()
+            },
+            InitArgs {
+                check_workflow: true,
+                ..Default::default()
+            },
+        ] {
+            let err = run_init(dir.path(), &args).unwrap_err();
+            assert_eq!(err.exit_code(), 3);
+            assert!(matches!(err, CliError::UnmanagedWorkflow { .. }));
+            assert_eq!(fs::read_to_string(&wf_path).unwrap(), with_extra_job);
+            assert_eq!(fs::read_dir(&wf_dir).unwrap().count(), 1);
+        }
+
+        // 2. Custom `run:` step -> exit 3, file untouched, no backup.
+        let with_run_step = format!("{base_wf}\n      - run: echo custom-check\n");
+        fs::write(&wf_path, &with_run_step).unwrap();
+        for args in [
+            InitArgs {
+                upgrade_workflow: true,
+                ..Default::default()
+            },
+            InitArgs {
+                check_workflow: true,
+                ..Default::default()
+            },
+        ] {
+            let err = run_init(dir.path(), &args).unwrap_err();
+            assert_eq!(err.exit_code(), 3);
+            assert!(matches!(err, CliError::UnmanagedWorkflow { .. }));
+            assert_eq!(fs::read_to_string(&wf_path).unwrap(), with_run_step);
+            assert_eq!(fs::read_dir(&wf_dir).unwrap().count(), 1);
+        }
+
+        // 3. `pull_request_target` + `head.sha` checkout -> loud UnsafeWorkflow (exit 3), zero writes.
+        let unsafe_wf = base_wf
+            .replace("  pull_request:\n", "  pull_request_target:\n")
+            .replace(
+                "ref: ${{ github.event.repository.default_branch }}",
+                "ref: ${{ github.event.pull_request.head.sha }}",
+            );
+        fs::write(&wf_path, &unsafe_wf).unwrap();
+        for args in [
+            InitArgs {
+                upgrade_workflow: true,
+                ..Default::default()
+            },
+            InitArgs {
+                check_workflow: true,
+                ..Default::default()
+            },
+        ] {
+            let err = run_init(dir.path(), &args).unwrap_err();
+            assert_eq!(err.exit_code(), 3);
+            assert!(matches!(err, CliError::UnsafeWorkflow { .. }));
+            assert!(err.to_string().contains("Non-Goal #8"));
+            assert_eq!(fs::read_to_string(&wf_path).unwrap(), unsafe_wf);
+            assert_eq!(fs::read_dir(&wf_dir).unwrap().count(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workflow_lifecycle_refuses_symlink_to_config_with_exit_3_and_post_preflight_swap_before_backup()
+     {
+        use std::os::unix::fs::symlink;
+
+        // 1. Symlinked workflow pointing directly to `.secondchair.toml` must exit 3 (`SymlinkRefused`),
+        //    NOT exit 2 (`InitConfigConflictsWithWorkflow`).
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join(REPO_CONFIG_FILENAME);
+        fs::write(&cfg_path, render_starter_repo_config()).unwrap();
+        let wf_dir = dir.path().join(".github/workflows");
+        fs::create_dir_all(&wf_dir).unwrap();
+        let wf_path = wf_dir.join("secondchair.yml");
+        symlink(&cfg_path, &wf_path).unwrap();
+
+        for args in [
+            InitArgs {
+                check_workflow: true,
+                ..Default::default()
+            },
+            InitArgs {
+                upgrade_workflow: true,
+                ..Default::default()
+            },
+        ] {
+            let err = run_init(dir.path(), &args).unwrap_err();
+            assert_eq!(err.exit_code(), 3);
+            assert!(matches!(err, CliError::SymlinkRefused { .. }));
+        }
+
+        // 2. Post-preflight swap of `workflow_path` to a symlink must refuse with exit 3 BEFORE
+        //    creating any orphaned `.bak.<unix>` file.
+        let dir2 = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let victim = outside.path().join("victim.yml");
+        fs::write(&victim, "untouched\n").unwrap();
+        let starter = render_starter_repo_config();
+        fs::write(dir2.path().join(REPO_CONFIG_FILENAME), starter).unwrap();
+        let wf_dir2 = dir2.path().join(".github/workflows");
+        fs::create_dir_all(&wf_dir2).unwrap();
+        let wf_path2 = wf_dir2.join("secondchair.yml");
+        let cfg = RepoConfig::from_toml_str(starter).unwrap();
+        let v1_wf = render_workflow(&cfg)
+            .strip_prefix("# secondchair-workflow-template: v2\n")
+            .unwrap()
+            .replace(
+                &format!("- cron: \"{DEFAULT_WORKFLOW_CRON}\""),
+                "- cron: \"*/15 * * * *\"",
+            );
+        fs::write(&wf_path2, &v1_wf).unwrap();
+
+        let swap_wf = || {
+            fs::remove_file(&wf_path2).unwrap();
+            symlink(&victim, &wf_path2).unwrap();
+        };
+        let swap_err = run_init_inner(
+            dir2.path(),
+            None,
+            None,
+            &InitArgs {
+                upgrade_workflow: true,
+                ..Default::default()
+            },
+            &SystemClock,
+            Some(&swap_wf),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(swap_err.exit_code(), 3);
+        assert!(matches!(swap_err, CliError::SymlinkRefused { .. }));
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched\n");
+        let entries: Vec<_> = fs::read_dir(&wf_dir2)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries,
+            vec!["secondchair.yml"],
+            "expected zero orphaned backup files after symlink swap, found {entries:?}"
+        );
+    }
+
+    #[test]
+    fn render_workflow_rejects_control_and_line_separator_chars_in_uses_comments() {
+        let cfg = RepoConfig::from_toml_str(render_starter_repo_config()).unwrap();
+        let sha = "e04269220b5d1945ee5afe0d9aa89ac2e300feea";
+
+        for bad_comment in [
+            "v0.3.0\n      - run: echo pwned",
+            "v0.3.0\r\n      - run: echo pwned",
+            "v0.3.0\u{0085}injected",
+            "v0.3.0\u{2028}injected",
+            "v0.3.0\u{2029}injected",
+            "v0.3.0\tcomment",
+            "   ",
+        ] {
+            let rendered = render_workflow_with_options(
+                &cfg,
+                &WorkflowRenderOptions {
+                    trigger_mode: WorkflowTriggerMode::PullRequest,
+                    checkout_ref: sha,
+                    checkout_comment: Some(bad_comment),
+                    action_repo: DEFAULT_ACTION_REPO,
+                    action_ref: sha,
+                    action_comment: Some(bad_comment),
+                },
+            );
+            assert!(
+                rendered.contains(&format!("      - uses: {DEFAULT_CHECKOUT_ACTION}@{sha}\n")),
+                "expected unsafe checkout comment {bad_comment:?} to be omitted"
+            );
+            assert!(
+                rendered.contains(&format!("      - uses: {DEFAULT_ACTION_REPO}@{sha}\n")),
+                "expected unsafe action comment {bad_comment:?} to be omitted"
+            );
+            assert!(
+                !rendered.contains("echo pwned") && !rendered.contains("injected"),
+                "unsafe comment content leaked into rendered workflow"
+            );
+        }
+
+        let safe = render_workflow_with_options(
+            &cfg,
+            &WorkflowRenderOptions {
+                trigger_mode: WorkflowTriggerMode::PullRequest,
+                checkout_ref: sha,
+                checkout_comment: Some(" v6.1.0 "),
+                action_repo: DEFAULT_ACTION_REPO,
+                action_ref: sha,
+                action_comment: Some("v0.3.0"),
+            },
+        );
+        assert!(safe.contains(&format!(
+            "      - uses: {DEFAULT_CHECKOUT_ACTION}@{sha} # v6.1.0\n"
+        )));
+        assert!(safe.contains(&format!(
+            "      - uses: {DEFAULT_ACTION_REPO}@{sha} # v0.3.0\n"
+        )));
+    }
+
+    #[test]
+    fn upgrade_workflow_aborts_without_clobbering_concurrent_edits() {
+        let starter = render_starter_repo_config();
+        let cfg = RepoConfig::from_toml_str(starter).unwrap();
+        let v1_wf = render_workflow(&cfg)
+            .strip_prefix("# secondchair-workflow-template: v2\n")
+            .unwrap()
+            .replace(
+                &format!("- cron: \"{DEFAULT_WORKFLOW_CRON}\""),
+                "- cron: \"*/15 * * * *\"",
+            );
+        let concurrent_edit = format!("{v1_wf}\n# concurrent user edit\n");
+
+        // 1. Concurrent in-place edit after preflight aborts BEFORE writing any `.bak.<unix>`.
+        let dir1 = tempdir().unwrap();
+        fs::write(dir1.path().join(REPO_CONFIG_FILENAME), starter).unwrap();
+        let wf_dir1 = dir1.path().join(".github/workflows");
+        fs::create_dir_all(&wf_dir1).unwrap();
+        let wf_path1 = wf_dir1.join("secondchair.yml");
+        fs::write(&wf_path1, &v1_wf).unwrap();
+
+        let edit_before_backup = || {
+            fs::write(&wf_path1, &concurrent_edit).unwrap();
+        };
+        let err1 = run_init_inner(
+            dir1.path(),
+            None,
+            None,
+            &InitArgs {
+                upgrade_workflow: true,
+                ..Default::default()
+            },
+            &SystemClock,
+            Some(&edit_before_backup),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err1.exit_code(), 3);
+        assert!(matches!(err1, CliError::UnmanagedWorkflow { .. }));
+        assert_eq!(fs::read_to_string(&wf_path1).unwrap(), concurrent_edit);
+        let entries1: Vec<_> = fs::read_dir(&wf_dir1)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries1,
+            vec!["secondchair.yml"],
+            "expected no backup when workflow changed before backup, found {entries1:?}"
+        );
+
+        // 2. Concurrent in-place edit between backup and persist aborts BEFORE replacing workflow.
+        let dir2 = tempdir().unwrap();
+        fs::write(dir2.path().join(REPO_CONFIG_FILENAME), starter).unwrap();
+        let wf_dir2 = dir2.path().join(".github/workflows");
+        fs::create_dir_all(&wf_dir2).unwrap();
+        let wf_path2 = wf_dir2.join("secondchair.yml");
+        fs::write(&wf_path2, &v1_wf).unwrap();
+
+        let edit_before_persist = || {
+            fs::write(&wf_path2, &concurrent_edit).unwrap();
+        };
+        let err2 = run_init_inner(
+            dir2.path(),
+            None,
+            None,
+            &InitArgs {
+                upgrade_workflow: true,
+                ..Default::default()
+            },
+            &SystemClock,
+            None,
+            Some(&edit_before_persist),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err2.exit_code(), 3);
+        assert!(matches!(err2, CliError::UnmanagedWorkflow { .. }));
+        assert_eq!(
+            fs::read_to_string(&wf_path2).unwrap(),
+            concurrent_edit,
+            "concurrent edit must not be clobbered by upgrade"
+        );
     }
 }
