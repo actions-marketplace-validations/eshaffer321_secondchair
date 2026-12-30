@@ -30,9 +30,11 @@ Walk the user through setup step by step. Run `secondchair <cmd> --help` if unsu
      ```
 4. **Verify:**
    ```bash
+   secondchair doctor --json
    secondchair run --dry-run --json
    secondchair status --json
    ```
+   `doctor` itself performs zero writes (use `--skip-versions` to avoid spawning CLI `--version` probes). Once both `GITHUB_TOKEN` (for PR and Checks read probes) and `SECONDCHAIR_GITHUB_TOKEN` (for `Actions variables` / `SECONDCHAIR_STATE` and `GET /user`) are exported, add `--repo <owner/repo> [--pr <N>]` to verify `Actions variables` access, `SECONDCHAIR_STATE` budget tier, and PR/Checks reachability (note: `Checks: read` probing requires at least one existing PR or `--pr <N>`, and public repos allow read access without proving private token scopes).
 
 ## 2. Repo Setup (once per repository, optional for local-only use)
 

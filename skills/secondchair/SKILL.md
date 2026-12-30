@@ -11,9 +11,10 @@ Use `secondchair` with `--json` for structured output (logs stay on `stderr`; st
 
 - **Local review (Pass 1 before a PR):**
   ```bash
-  secondchair run --base <base> --json
+  git fetch origin <default-branch>
+  secondchair run --base origin/<default-branch> --json
   ```
-  Omit `--base` to default to `origin/HEAD` → `main` → `master`. Add `--dry-run` to preview without running a subprocess or writing state. On successful `--json` runs, `coderabbit-cli` `"type": "heartbeat"` NDJSON frames are stripped from `data.stdout` by default (pass `--raw-stdout` to preserve them), and when `data.stdout` is still non-empty after stripping, `data.stderr` is cleared by default (keeping noisy CLI traces such as Codex tool logs out of context; failures and stderr-only successes keep `stderr`, and `--include-stderr` opts back in). Pass `--fresh` to request an uncached review (`coderabbit-cli` deduplicates `--fresh`; `agy-cli` is natively fresh with no warning; `greptile-cli` ignores `--fresh` with a warning) or repeatable repo-relative `--instructions <path>` (e.g., V3 `.coderabbit/instructions/*.md`) for `coderabbit-cli`, `greptile-cli`, and `agy-cli` profiles — for `coderabbit-cli`, `.coderabbit.yaml` is prepended automatically when present as a regular file; for `greptile-cli`, `.coderabbit.yaml` is excluded and validated contents (`<= 2,000` UTF-16 code units) are passed inline as `--instructions=<TEXT>` (visible to local process inspection — do not pass secret-bearing files), or omitted with a warning when oversized or invalid; for `agy-cli`, `.coderabbit.yaml` is excluded and validated UTF-8 contents (up to a `256 KiB` cumulative budget) are injected into the review prompt with no warning. No `-c`/`--config` alias exists, symlinks/traversal are refused, and fallback `command` profiles ignore both flags with a warning.
+  Run `git fetch origin <default-branch>` first so `--base` diffs against the live remote default branch rather than a stale local tracking ref (in single-branch clones, fetch with `+refs/heads/<default-branch>:refs/remotes/origin/<default-branch>` to update `origin/<default-branch>`). Omit `--base` to default to `origin/HEAD` → `main` → `master`. Add `--dry-run` to preview without running a subprocess or writing state. On successful `--json` runs, `coderabbit-cli` `"type": "heartbeat"` NDJSON frames are stripped from `data.stdout` by default (pass `--raw-stdout` to preserve them), and when `data.stdout` is still non-empty after stripping, `data.stderr` is cleared by default (keeping noisy CLI traces such as Codex tool logs out of context; failures and stderr-only successes keep `stderr`, and `--include-stderr` opts back in). Pass `--fresh` to request an uncached review (`coderabbit-cli` deduplicates `--fresh`; `agy-cli` is natively fresh with no warning; `greptile-cli` ignores `--fresh` with a warning) or repeatable repo-relative `--instructions <path>` (e.g., V3 `.coderabbit/instructions/*.md`) for `coderabbit-cli`, `greptile-cli`, and `agy-cli` profiles — for `coderabbit-cli`, `.coderabbit.yaml` is prepended automatically when present as a regular file; for `greptile-cli`, `.coderabbit.yaml` is excluded and validated contents (`<= 2,000` UTF-16 code units) are passed inline as `--instructions=<TEXT>` (visible to local process inspection — do not pass secret-bearing files), or omitted with a warning when oversized or invalid; for `agy-cli`, `.coderabbit.yaml` is excluded and validated UTF-8 contents (up to a `256 KiB` cumulative budget) are injected into the review prompt with no warning. No `-c`/`--config` alias exists, symlinks/traversal are refused, and fallback `command` profiles ignore both flags with a warning.
 - **Check local quota buckets & cooldowns:**
   ```bash
   secondchair status --json
@@ -22,6 +23,13 @@ Use `secondchair` with `--json` for structured output (logs stay on `stderr`; st
   ```bash
   secondchair status --repo <owner/repo> --json
   ```
+- **Run read-only health check (local, repo, and optional remote GitHub):**
+  ```bash
+  secondchair doctor --json
+  secondchair doctor --skip-versions --json
+  secondchair doctor --repo <owner/repo> --pr <N> --json
+  ```
+  Read-only (`secondchair doctor` itself performs zero writes; default `--version` probes invoke trusted configured executables, so pass `--skip-versions` to spawn zero subprocesses). Verifies user config permissions (`0600` recommended; symlinked dotfiles allowed), profile executables on `PATH`, `api_key_env_set` (`true`/`false` when `api_key_env` is configured, omitted otherwise), local state & non-blocking `try_lock` health, `.secondchair.toml`, `sync --check` (incl. obsolete entries), native auto-review findings, workflow pins/template/fork-safety lint, and optional `GET`-only GitHub endpoint/scope hints + `SECONDCHAIR_STATE` budget-tier checks. Exits `0` when clean or warnings-only, `1` if any check fails.
 - **Check vendor config drift (no writes):**
   ```bash
   secondchair sync --check --json
@@ -32,8 +40,8 @@ Use `secondchair` with `--json` for structured output (logs stay on `stderr`; st
 
 | Code | Meaning | Action |
 | :---: | :--- | :--- |
-| `0` | Success | Read `data` and address any review findings. |
-| `1` | Runtime / I/O / state conflict | Report `error.message` and stop. |
+| `0` | Success (incl. clean or warning-only `doctor`) | Read `data` and address any review findings or warnings. |
+| `1` | Runtime / I/O / state conflict / `doctor` failure | Report `error.message` (or failed `doctor` checks in `data.checks`) and stop. |
 | `2` | Usage/config error or `--gate` failure | Fix the code (if gate failure) or report config error. |
 | `3` | Overwrite or symlink refusal (`run`/`init`/`sync`) | Do **not** retry with `--force` without asking the user. |
 | `4` | Sync drift (`sync --check`) | Report drifted files; run `sync --dry-run` or ask before applying. |

@@ -62,6 +62,7 @@ Run in any git checkout (no `.secondchair.toml` or GitHub token required):
 secondchair run --dry-run                   # preview readiness; no subprocess or state write
 secondchair run --base main                 # review diff (default --base: origin/HEAD, main, master)
 secondchair status                          # inspect local quota buckets and cooldowns
+secondchair doctor                          # read-only local + repo health check (add --repo for GitHub checks)
 secondchair reset --bucket coderabbit-cli   # clear cooldowns (add --clear-reservations for active ones)
 ```
 
@@ -112,7 +113,7 @@ flowchart TD
 
 ## Supported Reviewers
 
-Release: `v0.4.1`. Live verification status separates real vendor captures from synthetic `wiremock` or unit tests.
+Release: `v0.6.1`. Live verification status separates real vendor captures from synthetic `wiremock` or unit tests.
 
 | Mode | Kind | Transport & Key Behavior | Status |
 | :--- | :--- | :--- | :--- |
@@ -140,7 +141,7 @@ secondchair init --upgrade-workflow --dry-run
 secondchair init --upgrade-workflow
 ```
 
-`init` emits `# secondchair-workflow-template: v2`, defaults to `eshaffer321/secondchair@v0.4.1` and `actions/checkout@v6` (`--action-ref` accepts `vX.Y.Z` with optional prerelease, or a `40`/`64`-char hex commit SHA), and warns to pin both to full commit SHAs before production use. Note that `action.yml` downloads prebuilt binaries only for `Linux:X64` (`x86_64-unknown-linux-musl`) and `Linux:ARM64` (`aarch64-unknown-linux-musl`); other runner platforms (including macOS) require `build-from-source: "true"`. The generated workflow uses `concurrency` (`queue: max`, `cancel-in-progress: false`) and an off-minute `"7,22,37,52 * * * *"` reconciliation schedule (GitHub `schedule` still offers no hard SLA). `--upgrade-workflow` and `--check-workflow` fail closed (exit `3`) on unmanaged edits (unrecognized jobs, custom `run:` steps) and loudly reject unsafe `pull_request_target` + PR-head checkouts (`head.sha`/`head.ref`).
+`init` emits `# secondchair-workflow-template: v2`, defaults to `eshaffer321/secondchair@v0.6.1` and `actions/checkout@v6` (`--action-ref` accepts `vX.Y.Z` with optional prerelease, or a `40`/`64`-char hex commit SHA), and warns to pin both to full commit SHAs before production use. Note that `action.yml` downloads prebuilt binaries only for `Linux:X64` (`x86_64-unknown-linux-musl`) and `Linux:ARM64` (`aarch64-unknown-linux-musl`); other runner platforms (including macOS) require `build-from-source: "true"`. The generated workflow uses `concurrency` (`queue: max`, `cancel-in-progress: false`) and an off-minute `"7,22,37,52 * * * *"` reconciliation schedule (GitHub `schedule` still offers no hard SLA). `--upgrade-workflow` and `--check-workflow` fail closed (exit `3`) on unmanaged edits (unrecognized jobs, custom `run:` steps) and loudly reject unsafe `pull_request_target` + PR-head checkouts (`head.sha`/`head.ref`).
 
 Configure repository secrets ([ADR-003](docs/design/05-adrs-and-open-questions.md#adr-003--dual-token-github-authentication)):
 
@@ -205,13 +206,14 @@ Global: `--config <PATH>` · `--user-config <PATH>` · `--state-file <PATH>` · 
 | `reconcile` | `--repo <OWNER/REPO> (--pr <NUMBER> \| --sha <SHA> \| --all-pending) [--dry-run]` |
 | `init` | `[--force] [--no-workflow] [--upgrade-workflow [--dry-run]] [--check-workflow] [--action-repo <OWNER/REPO>] [--action-ref <REF>]` |
 | `sync` | `[--check [--fail-on-obsolete]] [--dry-run] [--force [--backup]] [--prune]` |
+| `doctor` | `[--repo <OWNER/REPO> [--pr <NUMBER>]] [--skip-versions]` |
 
 ### Exit Codes
 
 | Code | Meaning |
 | :---: | :--- |
-| `0` | Success (incl. `review_skipped`, `AlreadyCompleted`, `Unconfirmed`, `Waiting`, clean `sync --check` / `init --check-workflow`, default CI `dispatch` exhaustion) |
-| `1` | Runtime, I/O, state conflict, `BudgetExceeded`, or symlinked `local-state.json`/`.lock` |
+| `0` | Success (incl. `review_skipped`, `AlreadyCompleted`, `Unconfirmed`, `Waiting`, clean `sync --check` / `init --check-workflow`, clean/warning-only `doctor`, default CI `dispatch` exhaustion) |
+| `1` | Runtime, I/O, state conflict, `BudgetExceeded`, symlinked `local-state.json`/`.lock`, or failing `doctor` checks |
 | `2` | Usage/config error (incl. symlinked `.secondchair.toml`), remote write outside `GITHUB_ACTIONS=true`, or local `GateFailed` |
 | `3` | Overwrite, symlink, unmanaged workflow, or unsafe fork-checkout refusal in `init`, `sync`, or `run --instructions`/`.coderabbit.yaml` |
 | `4` | Drift detected (`sync --check`, incl. `--fail-on-obsolete`, or `init --check-workflow`) |
@@ -223,7 +225,7 @@ Global: `--config <PATH>` · `--user-config <PATH>` · `--state-file <PATH>` · 
 ### Hardening Details
 
 - **`--instructions` contract:** `coderabbit-cli` passes `-c` (prepending regular `.coderabbit.yaml`, refusing symlinks); `greptile-cli` excludes `.coderabbit.yaml`, caps reads at `128 KiB` and `<= 2,000` UTF-16 code units, and passes inline `--instructions=<TEXT>` (visible to local process inspection; warns and omits on content/size/read errors, exits `3` on symlink races); `agy-cli` excludes `.coderabbit.yaml` and validates UTF-8 up to `256 KiB`; `command` warns and ignores `--fresh`/`--instructions`.
-- **Subprocess & secret hygiene ([ADR-011](docs/design/05-adrs-and-open-questions.md#adr-011--structured-coderabbit-cli---agent-env_clear--process-group-kill), [ADR-014](docs/design/05-adrs-and-open-questions.md#adr-014--redact-before-truncate-using-profile-allowlisted-env-values)):** `env_clear()` plus `PATH`, `HOME`, `USER`, `LANG`, `TERM`, `TMPDIR`, `LC_*`, `XDG_*`, `env_passthrough`, and `api_key_env`; `10 MiB` per-stream output cap; `2 MiB` default `git_diff` stdin cap (up to `64 MiB`); Unix `kill_process_group` on timeout/cancel. Successful `run --json` clears `data.stderr` when `stdout` has non-whitespace content (override with `--include-stderr`) and strips `coderabbit-cli` NDJSON `heartbeat` frames (override with `--raw-stdout`). On `FailedTransient`, strips ANSI/control/bidi chars and redacts `api_key_env` (always) and `env_passthrough` (excluding ASCII case-insensitive `"0"`, `"1"`, `"true"`, `"false"`) before truncating to a `4,096`-byte UTF-8-safe tail. `FORBIDDEN_SHELLS` is a guardrail, not a sandbox.
+- **Subprocess & secret hygiene ([ADR-011](docs/design/05-adrs-and-open-questions.md#adr-011--structured-coderabbit-cli---agent-env_clear--process-group-kill), [ADR-014](docs/design/05-adrs-and-open-questions.md#adr-014--redact-before-truncate-using-profile-allowlisted-env-values)):** `env_clear()` plus `PATH`, `HOME`, `USER`, `LANG`, `TERM`, `TMPDIR`, `LC_*`, `XDG_*`, `env_passthrough`, and `api_key_env`; `10 MiB` per-stream output cap; `2 MiB` default `git_diff` stdin cap (up to `64 MiB`) with `[review].ignore` exclusions and automatic whole-file omission when a per-file diff exceeds `256 KiB` or a hunk line exceeds `16 KiB` (`64 MiB` raw drain cap, sanitized warnings on `stderr`/`--json` on successful collection); Unix `kill_process_group` on timeout/cancel. Successful `run --json` clears `data.stderr` when `stdout` has non-whitespace content (override with `--include-stderr`) and strips `coderabbit-cli` NDJSON `heartbeat` frames (override with `--raw-stdout`). On `FailedTransient`, strips ANSI/control/bidi chars and redacts `api_key_env` (always) and `env_passthrough` (excluding ASCII case-insensitive `"0"`, `"1"`, `"true"`, `"false"`) before truncating to a `4,096`-byte UTF-8-safe tail. `FORBIDDEN_SHELLS` is a guardrail, not a sandbox.
 - **`action.yml` supply chain:** `shell: bash` with zero `${{` in `run:`. Verifies `gh attestation verify` against `--repo`, `--signer-workflow`, and `--source-digest` (plus `--source-ref` on tags); fails closed when `gh` is absent unless `allow-unattested-checksum: "true"` is paired with a pinned non-symlink `SHA256SUMS` inside `github.action_path`. Never falls back to checksums after a failed attestation. Probes use `filter=all` and `since - 1s` ([ADR-010](docs/design/05-adrs-and-open-questions.md#adr-010--anchored-templates-same-endpoint-ties--since---1s)).
 
 </details>

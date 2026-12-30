@@ -9,6 +9,7 @@
 pub mod agy_cli;
 pub mod coderabbit_cli;
 pub mod command;
+pub mod diff_filter;
 pub mod greptile_cli;
 pub mod state;
 pub mod subprocess;
@@ -32,6 +33,7 @@ use crate::error::{StateError, exit_code};
 use crate::local::agy_cli::{AgyCliAdapter, QUOTA_FLOOR_REACHED_REASON};
 use crate::local::coderabbit_cli::{CodeRabbitCliAdapter, PAID_CREDITS_CONFIRMATION_REASON};
 use crate::local::command::CommandAdapter;
+use crate::local::diff_filter::DiffFilterSummary;
 use crate::local::greptile_cli::{GreptileCliAdapter, GreptileInstructionsPlan};
 use crate::local::state::{
     BucketCandidate, CooldownReason, CooldownSpec, FileLocalStore, ReservationSettlement,
@@ -64,6 +66,7 @@ pub struct LocalRuntime {
     pub instructions: Vec<String>,
     pub prepend_coderabbit_yaml: bool,
     pub greptile_instructions: Option<GreptileInstructionsPlan>,
+    pub review_ignore: Vec<String>,
 }
 
 impl fmt::Debug for LocalRuntime {
@@ -77,6 +80,7 @@ impl fmt::Debug for LocalRuntime {
             .field("instructions_count", &self.instructions.len())
             .field("prepend_coderabbit_yaml", &self.prepend_coderabbit_yaml)
             .field("greptile_instructions", &self.greptile_instructions)
+            .field("review_ignore_count", &self.review_ignore.len())
             .field("env", &"[REDACTED]")
             .finish()
     }
@@ -126,6 +130,16 @@ pub trait LocalAdapter: Send + Sync {
     fn profile_id(&self) -> &ProviderName;
     fn bucket(&self) -> &BucketId;
     async fn run(&self, rt: &LocalRuntime, timeout: Duration) -> LocalOutcome;
+
+    /// Executes this adapter and returns optional diff-filter metadata and
+    /// non-fatal warnings alongside the [`LocalOutcome`].
+    async fn run_with_context(
+        &self,
+        rt: &LocalRuntime,
+        timeout: Duration,
+    ) -> (LocalOutcome, Option<DiffFilterSummary>, Vec<String>) {
+        (self.run(rt, timeout).await, None, Vec::new())
+    }
 }
 
 /// Constructs the concrete [`LocalAdapter`] corresponding to `profile`.
@@ -212,6 +226,10 @@ pub struct LocalAttemptRecord {
     pub profile: ProviderName,
     pub bucket: BucketId,
     pub outcome: LocalAttemptOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_filter: Option<DiffFilterSummary>,
+    #[serde(skip)]
+    pub(crate) diff_warnings: Vec<String>,
 }
 
 /// Structured, exit-code-mappable report returned by [`run_local`].
@@ -278,6 +296,29 @@ impl LocalRunReport {
     /// Returns the [`ExitCode`] corresponding to [`Self::exit_code`].
     pub fn process_exit_code(&self) -> ExitCode {
         ExitCode::from(self.exit_code())
+    }
+
+    /// Returns deduplicated diff-filter warnings recorded across executed
+    /// attempts in first-seen order.
+    #[must_use]
+    pub fn diff_warnings(&self) -> Vec<String> {
+        let attempts = match self {
+            Self::Completed { attempts, .. }
+            | Self::GateFailed { attempts, .. }
+            | Self::AllExhausted { attempts, .. }
+            | Self::AllFailed { attempts, .. } => attempts.as_slice(),
+            Self::DryRunSelected { .. } | Self::DryRunAllExhausted { .. } => &[],
+        };
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for attempt in attempts {
+            for warning in &attempt.diff_warnings {
+                if seen.insert(warning.clone()) {
+                    out.push(warning.clone());
+                }
+            }
+        }
+        out
     }
 }
 
@@ -398,7 +439,7 @@ pub(crate) async fn run_local_with_adapters(
             "executing reserved local profile"
         );
 
-        let outcome = adapter.run(rt, timeout).await;
+        let (outcome, diff_filter, diff_warnings) = adapter.run_with_context(rt, timeout).await;
 
         match outcome {
             LocalOutcome::Completed {
@@ -433,6 +474,8 @@ pub(crate) async fn run_local_with_adapters(
                         reused,
                         review_skipped,
                     },
+                    diff_filter,
+                    diff_warnings,
                 });
                 return Ok(LocalRunReport::Completed {
                     profile: profile_id,
@@ -474,6 +517,8 @@ pub(crate) async fn run_local_with_adapters(
                         exit_code: code,
                         duration_ms,
                     },
+                    diff_filter,
+                    diff_warnings,
                 });
                 return Ok(LocalRunReport::GateFailed {
                     profile: profile_id,
@@ -519,6 +564,8 @@ pub(crate) async fn run_local_with_adapters(
                         cooldown_until,
                         reason,
                     },
+                    diff_filter,
+                    diff_warnings,
                 });
             }
             LocalOutcome::FailedTransient {
@@ -562,6 +609,8 @@ pub(crate) async fn run_local_with_adapters(
                         stderr,
                         stderr_truncated,
                     },
+                    diff_filter,
+                    diff_warnings,
                 });
             }
             LocalOutcome::FailedConfig { reason } => {
@@ -582,6 +631,8 @@ pub(crate) async fn run_local_with_adapters(
                     profile: profile_id,
                     bucket,
                     outcome: LocalAttemptOutcome::FailedConfig { reason },
+                    diff_filter,
+                    diff_warnings,
                 });
             }
         }
@@ -644,7 +695,10 @@ fn is_trivial_passthrough_value(value: &str) -> bool {
         .any(|trivial| value.eq_ignore_ascii_case(trivial))
 }
 
-fn collect_redaction_needles(profile: &LocalProfileConfig, env: &dyn EnvLookup) -> Vec<String> {
+pub(crate) fn collect_redaction_needles(
+    profile: &LocalProfileConfig,
+    env: &dyn EnvLookup,
+) -> Vec<String> {
     let mut needles = BTreeSet::new();
     if let Some(key) = profile.api_key_env()
         && let Some(value) = env.get(key)
@@ -746,7 +800,11 @@ fn tail_char_boundary(text: &str, max_bytes: usize) -> usize {
 /// spans into one `[REDACTED]` marker (so overlapping secrets leave no
 /// unmatched suffix), never re-scans inserted `[REDACTED]` markers, and keeps
 /// only the UTF-8-safe trailing `max_bytes` bytes in bounded memory.
-fn redact_and_tail_bounded(input: &str, needles: &[String], max_bytes: usize) -> (String, bool) {
+pub(crate) fn redact_and_tail_bounded(
+    input: &str,
+    needles: &[String],
+    max_bytes: usize,
+) -> (String, bool) {
     if input.is_empty() {
         return (String::new(), false);
     }
@@ -1017,6 +1075,7 @@ mod tests {
             instructions: Vec::new(),
             prepend_coderabbit_yaml: false,
             greptile_instructions: None,
+            review_ignore: Vec::new(),
         }
     }
 
@@ -1434,6 +1493,7 @@ mod tests {
     async fn runtime_debug_redacts_env_and_report_serializes_cleanly() {
         let dir = tempdir().unwrap();
         let secret = "sk-runtime-debug-secret";
+        let ignore_secret = "sk-ignore-pattern-secret/**";
         let rt = LocalRuntime {
             worktree_root: dir.path().to_path_buf(),
             base_ref: "main".to_owned(),
@@ -1444,10 +1504,13 @@ mod tests {
             instructions: vec![".coderabbit/instructions/sk-secret.md".to_owned()],
             prepend_coderabbit_yaml: false,
             greptile_instructions: None,
+            review_ignore: vec![ignore_secret.to_owned()],
         };
         let debug = format!("{rt:?}");
         assert!(!debug.contains(secret));
         assert!(!debug.contains("sk-secret.md"));
+        assert!(!debug.contains(ignore_secret));
+        assert!(debug.contains("review_ignore_count: 1"));
 
         let report = LocalRunReport::DryRunAllExhausted {
             skipped: vec![LocalSkippedProfile {
